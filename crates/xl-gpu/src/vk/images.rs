@@ -2782,6 +2782,10 @@ fn check_final(gpu: &Gpu, image: &Image) -> bool {
 #[cfg(not(windows))]
 fn drop_final_watches(gpu: &Gpu) {
     static DROPPED: AtomicU64 = AtomicU64::new(0);
+    // One at a time: a caller returns with the watches of every range
+    // made final before its call dropped, whoever took them.
+    static ONE: Mutex<()> = Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     let mut placed = crate::streamed::take_placed();
     placed.extend(crate::mips::take_placed());
     let mut images: Vec<Arc<Image>> = Vec::new();
