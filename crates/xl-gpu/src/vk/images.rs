@@ -5051,6 +5051,9 @@ pub(crate) mod tests {
         assert_eq!(written_generation(at, size), Some((g, 0)));
         // The GPU writes some of it: final no more, loaded at its next check.
         gpu_wrote(0, vec![(base + 0x100, base + 0x200)]);
+        // (The writes are handed over in order: other tests' queued ahead
+        // of this one are done first.)
+        super::super::record::wait_for(gpu, super::super::record::submitted());
         gpu_writes_done(gpu);
         assert_eq!(crate::streamed::final_over(at, size), None);
         load(gpu, &image);
