@@ -99,6 +99,7 @@ mod safecopy;
 #[cfg(windows)]
 mod sampler;
 pub mod shader_cache;
+pub mod mips;
 pub mod streamed;
 mod texevents;
 #[cfg(windows)]

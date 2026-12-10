@@ -20,6 +20,7 @@ pub(crate) fn write_from(at: *mut u8, data: &[u8]) -> bool {
     }
     // A write of ours into memory final from its placement ends that.
     crate::streamed::written(at as u64, data.len() as u64);
+    crate::mips::written(at as u64, data.len() as u64);
     let local = libc::iovec { iov_base: data.as_ptr() as *mut _, iov_len: data.len() };
     let remote = libc::iovec { iov_base: at.cast(), iov_len: data.len() };
     // SAFETY: a write into our own process that fails instead of faulting
