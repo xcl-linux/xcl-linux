@@ -2952,7 +2952,7 @@ mod tests {
             return xl_vk::skip_test(name, why);
         }
         let (heap, start) = crate::descriptor::test_view_heap(100_000);
-        let m = mirror(gpu, heap).expect("a mirror");
+        let m = test_mirror_of(gpu, heap);
         assert!(m.tracked.is_some(), "the heap's memory is tracked");
         assert_eq!({ crate::dirty::poll(); m.sync(gpu) }, (0, 100_000), "the first sync reads it whole");
         // The heap's first and last pages are shared with other memory
@@ -2997,7 +2997,7 @@ mod tests {
         const N: u32 = 100_000;
         let (heap, start) = crate::descriptor::test_view_heap(N);
         assert!(xl_nt::marks::adopt_now(start, N), "no other heap adopted in this process");
-        let m = mirror(gpu, heap).expect("a mirror");
+        let m = test_mirror_of(gpu, heap);
         assert!(m.marked, "marked");
         assert_eq!(m.sync(gpu), (0, N), "the first sync reads it whole");
         // (Its pages, if watched, are handed out by a poll only: another
@@ -3181,7 +3181,62 @@ mod tests {
     fn test_mirror(gpu: &Gpu, count: u32) -> (Arc<VkHeap>, u64) {
         crate::vk_memory::install();
         let (heap, start) = crate::descriptor::test_view_heap(count);
-        (mirror(gpu, heap).expect("a mirror"), start)
+        (test_mirror_of(gpu, heap), start)
+    }
+
+    /// Tests that hold mirrors at once, at most. A view mirror's buffer is
+    /// 288 MiB, and a process's descriptor buffers all lie in 4 GiB (RADV
+    /// gives them memory of 32-bit addresses only): past about a dozen
+    /// mirrors at once the next one is refused (out of device memory). A
+    /// test holds two at most, and the shared ones (`ahead_mirror`, the
+    /// empty heaps) stay for the run.
+    const MIRROR_TESTS: u32 = 4;
+
+    /// Tests holding mirrors now ([`MIRROR_TESTS`] at most), and their
+    /// turns.
+    static MIRROR_GATE: (Mutex<u32>, std::sync::Condvar) = (Mutex::new(0), std::sync::Condvar::new());
+
+    /// A test thread's turn to hold mirrors, and the mirrors it made: when
+    /// the test ends (its thread exits, passed or failed) those nothing
+    /// else holds are let go of, and the turn passes on.
+    struct MirrorTurn {
+        made: Vec<std::sync::Weak<VkHeap>>,
+    }
+
+    impl Drop for MirrorTurn {
+        fn drop(&mut self) {
+            for m in self.made.drain(..).filter_map(|w| w.upgrade()) {
+                // Only the map and `m` hold it: the test's own.
+                if Arc::strong_count(&m) == 2 {
+                    let_go_mirror(m);
+                }
+            }
+            let (n, turns) = &MIRROR_GATE;
+            *n.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
+            turns.notify_one();
+        }
+    }
+
+    thread_local! {
+        /// This test thread's [`MirrorTurn`], taken at its first mirror. (Run
+        /// one at a time, on one thread, the tests share one turn.)
+        static TURN: std::cell::RefCell<Option<MirrorTurn>> = const { std::cell::RefCell::new(None) };
+    }
+
+    /// The mirror of test heap `heap`, made in this test's turn
+    /// ([`MIRROR_TESTS`]).
+    fn test_mirror_of(gpu: &Gpu, heap: This) -> Arc<VkHeap> {
+        TURN.with_borrow_mut(|turn| {
+            if turn.is_none() {
+                let (n, turns) = &MIRROR_GATE;
+                let mut n = turns.wait_while(n.lock().unwrap_or_else(|e| e.into_inner()), |n| *n >= MIRROR_TESTS).unwrap_or_else(|e| e.into_inner());
+                *n += 1;
+                *turn = Some(MirrorTurn { made: Vec::new() });
+            }
+            let m = mirror(gpu, heap).expect("a mirror");
+            turn.as_mut().expect("a turn").made.push(Arc::downgrade(&m));
+            m
+        })
     }
 
     /// Lets go of a test's mirror: its buffers are freed (test processes
