@@ -11,23 +11,25 @@
 //! build (1.0.2.1) these are.
 //!
 //! Each fill is detoured ([`xl_nt::detour`]): after the title's own fill the
-//! table's slots are mirrored at once, on the thread that filled it, when
-//! the heap's mirror is not busy ([`super::heaps::table_filled`]). The
-//! marks the fill's hooked stores left on its slots (`xl_nt::title_patch`)
-//! are cleared before they are read, so the sync before the next
-//! submission does not visit them again: the table's slot writes leave the
-//! submitting thread for the many threads that fill. A table the fill
-//! could not mirror (the heap busy: a sync, another thread's fill) keeps
-//! its marks and is mirrored by that sync, as before.
+//! table is captured whole on the thread that filled it
+//! ([`super::heaps::table_filled`], `heaps::VkHeap::fill`): each slot is
+//! given the id of what was made of its record, found in a cache many
+//! threads read at once (made there if new), and its marks are cleared, so
+//! the sync before the next submission does not visit it again. A table in
+//! pages a sync is reading, or filled while the ids are swept, keeps its
+//! marks and is mirrored by the next sync, as before.
 //!
-//! `XEL_VK_TABLE_FILLS=1` detours the fills; off by default until the
-//! game shows it pays. On the bench (`heaps` `table_fill_cost`, frames of
-//! 166k slot writes in tables of 8 to 64) a table mirrored at its fill
-//! costs about a third more than in the sync (per-call locking and
-//! setup), and the heap's mirror is one: fills on 4 to 8 threads at once
-//! find it busy for most tables, which the sync then mirrors as before
-//! (submitting thread 17.1 ms a frame with no fill mirrored; 0.0 ms with
-//! one filling thread, 23 ms on it; 14.8 ms with four, 5.7 ms on them).
+//! `XEL_VK_TABLE_FILLS=1` detours the fills (off by default until the game
+//! shows it pays); `=locked` mirrors them the first way, on the filling
+//! thread only when the heap's one mirror lock is free (`VkHeap::capture`).
+//! On the bench (`heaps` `table_fill_cost`, frames of 166k slot writes in
+//! tables of 8 to 64, filled on 1 to 8 threads while the last submission
+//! syncs; CPU time, a loaded machine): the submitting thread's 17-45 ms a
+//! frame go to 0.03-0.09 ms with every table captured, for 28-60 ms of the
+//! fill threads' CPU (about 1.5 times the sync's per slot: each thread
+//! looks records up in caches of its own); `=locked` left 76-97% of the
+//! tables to the sync with 4 or 8 threads. Needs `XEL_VK_SLOT_INDEX` (the
+//! default): without a table of slot indices every table is the sync's.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
@@ -41,11 +43,41 @@ static PLACED: AtomicBool = AtomicBool::new(false);
 pub(crate) static SEEN: AtomicU64 = AtomicU64::new(0);
 pub(crate) static MIRRORED: AtomicU64 = AtomicU64::new(0);
 
-/// `XEL_VK_TABLE_FILLS=1`: tables are mirrored as they are filled where
-/// they can be; else by the syncs alone.
+/// How filled tables are mirrored (`XEL_VK_TABLE_FILLS`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Mode {
+    /// `0`: by the syncs alone (the fills not detoured).
+    Off,
+    /// `1`: captured whole by the filling threads at once
+    /// (`heaps::VkHeap::fill`).
+    Captured,
+    /// `locked`: mirrored on the filling thread when the heap's mirror is
+    /// free (`heaps::VkHeap::capture`, the first way, for comparison).
+    Locked,
+}
+
+fn mode() -> Mode {
+    static MODE: std::sync::OnceLock<Mode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("XEL_VK_TABLE_FILLS").as_deref().map(str::trim) {
+        Ok("0") | Ok("off") => Mode::Off,
+        Ok("locked") => Mode::Locked,
+        Ok(_) => Mode::Captured,
+        Err(_) => DEFAULT,
+    })
+}
+
+/// [`mode`] with no `XEL_VK_TABLE_FILLS`.
+const DEFAULT: Mode = Mode::Off;
+
+/// Whether tables are mirrored as they are filled where they can be; else
+/// by the syncs alone.
 pub(crate) fn on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("XEL_VK_TABLE_FILLS").is_ok_and(|v| v.trim() == "1"))
+    mode() != Mode::Off
+}
+
+/// `XEL_VK_TABLE_FILLS=locked`.
+pub(crate) fn locked() -> bool {
+    mode() == Mode::Locked
 }
 
 /// The table's size in slots, from its layout (title data: a 16-bit count
