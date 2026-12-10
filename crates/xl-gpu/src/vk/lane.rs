@@ -31,6 +31,10 @@ enum Work {
     /// once the GPU has run every submission made before it; the queue's
     /// later work waits for it.
     Call(Box<dyn FnOnce() + Send>),
+    /// The title's page moves on the GPU's timeline ([`remap`]): the CPU's
+    /// mappings change when its turn comes; the GPU's binds, which the
+    /// closure returns, are queued behind the work submitted before them.
+    Remap(Box<dyn FnOnce() -> Vec<crate::vk_memory::Run> + Send>),
     /// A present, once everything given before it has been submitted
     /// (but queues held behind a value not there yet).
     Present(Box<dyn FnOnce() + Send>),
@@ -180,7 +184,8 @@ impl Lane {
         }
         for j in &self.jobs {
             match &j.work {
-                Work::Call(_) => return None,
+                // (Until it has run: its moves change what is read.)
+                Work::Call(_) | Work::Remap(_) => return None,
                 Work::Run { lists, from, ahead, .. } if ahead.on && !ahead.all && self.busy != Some(j.queue) => {
                     return Some((ahead.id, lists.clone(), *from));
                 }
@@ -284,6 +289,65 @@ pub(crate) fn call(gpu: &'static Gpu, queue: usize, f: Box<dyn FnOnce() + Send>)
     start(gpu);
     lane().jobs.push_back(Job { queue, work: Work::Call(f) });
     WAKE.notify_all();
+}
+
+/// `XEL_VK_PAGEMAP_WAIT=full`: the title's page moves wait on the lane's
+/// thread for the GPU to have run everything submitted before them
+/// ([`call`]), as before. Otherwise ([`remap`], the default) only the
+/// GPU's binds wait, on the GPU's timeline. Full also with card copies
+/// (`XEL_VK_CARD=1`), which bind pages of their own while moves are made.
+pub(crate) fn pagemap_full() -> bool {
+    static FULL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FULL.get_or_init(|| std::env::var("XEL_VK_PAGEMAP_WAIT").is_ok_and(|v| v.trim() == "full")) || super::cache::on()
+}
+
+/// The title's page moves (`CopyPageMappings`), in `queue`'s order without
+/// a wait for the GPU: when the queue's work before them has been
+/// submitted, `f` moves the CPU's pages and returns the GPU's binds
+/// ([`crate::vk_memory::binds_of`]), which are queued on the GPU's
+/// timeline behind every submission made so far, and every later
+/// submission waits for them (`record::bind_in_order`). The work before
+/// them reads the pages as they were; the work after, as they are now.
+pub(crate) fn remap(gpu: &'static Gpu, queue: usize, f: Box<dyn FnOnce() -> Vec<crate::vk_memory::Run> + Send>) {
+    #[cfg(test)]
+    if broken_order() {
+        // The moves made at the call, out of the queue's order.
+        let runs = f();
+        let _ = super::record::bind_in_order(gpu, &runs);
+        return;
+    }
+    start(gpu);
+    lane().jobs.push_back(Job { queue, work: Work::Remap(f) });
+    WAKE.notify_all();
+}
+
+/// Tests, `XEL_TEST_BREAK_PAGEMAP=1`: [`remap`] moves the pages at the
+/// call, out of the queue's order (to see the ordering tests fail).
+#[cfg(test)]
+fn broken_order() -> bool {
+    std::env::var("XEL_TEST_BREAK_PAGEMAP").is_ok_and(|v| v == "1")
+}
+
+/// The lane's time in page moves (`Call`s and `Remap`s): how many, their
+/// total and the longest (from the job taken to the lane going on).
+static MOVES: Mutex<(u64, std::time::Duration, std::time::Duration)> = Mutex::new((0, std::time::Duration::ZERO, std::time::Duration::ZERO));
+
+/// The lane's time in page moves so far: count, total, longest.
+pub(crate) fn page_moves_took() -> (u64, std::time::Duration, std::time::Duration) {
+    *MOVES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn moved(took: std::time::Duration, full: bool) {
+    let (n, total) = {
+        let mut m = MOVES.lock().unwrap_or_else(|e| e.into_inner());
+        m.0 += 1;
+        m.1 += took;
+        m.2 = m.2.max(took);
+        (m.0, m.1)
+    };
+    if n.is_power_of_two() {
+        tracing::info!(moves = n, this_ms = took.as_secs_f64() * 1e3, mean_ms = total.as_secs_f64() * 1e3 / n as f64, full, "lane: page moves (CopyPageMappings) took");
+    }
 }
 
 /// Runs `f` (the present of a frame) once what was given before it has
@@ -416,11 +480,25 @@ fn serve(gpu: &'static Gpu) {
         match job.work {
             Work::Signal { fence, value } => super::completion::signal(fence as This, value),
             Work::Call(f) => {
+                let began = std::time::Instant::now();
                 super::timing::event("lane: a call begins, queue", queue as u64, 0);
                 super::record::wait_for(gpu, super::record::submitted());
                 super::timing::event("lane: a call's wait for the GPU ends, queue", queue as u64, 0);
                 f();
                 super::timing::event("lane: a call ends, queue", queue as u64, 0);
+                moved(began.elapsed(), true);
+            }
+            Work::Remap(f) => {
+                let began = std::time::Instant::now();
+                super::timing::event("lane: page moves begin, queue", queue as u64, 0);
+                let runs = f();
+                if !runs.is_empty()
+                    && let Err(e) = super::record::bind_in_order(gpu, &runs)
+                {
+                    tracing::error!("binding title memory on the GPU: {e:#}");
+                }
+                super::timing::event("lane: page moves end, queue, runs", queue as u64, runs.len() as u64);
+                moved(began.elapsed(), false);
             }
             Work::Present(f) => {
                 f();

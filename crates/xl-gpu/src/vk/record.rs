@@ -1412,7 +1412,7 @@ impl Replay<'_> {
             let cbs: Vec<vk::CommandBuffer> = ahead.as_ref().map(super::ahead::Taken::cb).into_iter().chain([self.cb]).collect();
             let submitted = {
                 let q = self.gpu.queue.lock().unwrap_or_else(|e| e.into_inner());
-                d.queue_submit(*q, &[vk::SubmitInfo::default().command_buffers(&cbs)], self.fence)
+                submit_behind_binds(self.gpu, *q, &cbs, None, self.fence)
             };
             let waited = submitted.and_then(|_| d.wait_for_fences(&[self.fence], true, 5_000_000_000));
             // Run by now, and everything submitted before it.
@@ -3551,18 +3551,14 @@ pub(crate) fn submit_held(gpu: &Gpu, h: Held) -> Result<()> {
 /// Submits `cb` behind the work recorded ahead of it (uploads), signalling
 /// the next timeline value, which it returns. Under the runner's lock.
 unsafe fn submit_recorded(gpu: &Gpu, cb: vk::CommandBuffer, value_writes: &mut Vec<(u64, u64, u32)>, wrote: Vec<(u64, u64)>, work: u64) -> Result<u64> {
-    let d = &gpu.device;
     // Texture clears and uploads asked for up to now go first.
     let ahead = super::ahead::take(gpu);
     let cbs: Vec<vk::CommandBuffer> = ahead.as_ref().map(super::ahead::Taken::cb).into_iter().chain([cb]).collect();
-    let sems = [timeline(gpu)];
     let q = gpu.queue.lock().unwrap_or_else(|e| e.into_inner());
     let value = SUBMITTED.load(std::sync::atomic::Ordering::Relaxed) + 1;
-    let values = [value];
-    let mut info = vk::TimelineSemaphoreSubmitInfo::default().signal_semaphore_values(&values);
     // SAFETY: the caller's command buffer; the queue under its lock, the
     // timeline's values given in order under it.
-    unsafe { d.queue_submit(*q, &[vk::SubmitInfo::default().command_buffers(&cbs).signal_semaphores(&sems).push_next(&mut info)], vk::Fence::null())? };
+    unsafe { submit_behind_binds(gpu, *q, &cbs, Some(value), vk::Fence::null())? };
     SUBMITTED.store(value, std::sync::atomic::Ordering::Release);
     drop(q);
     if !value_writes.is_empty() {
@@ -3577,6 +3573,51 @@ unsafe fn submit_recorded(gpu: &Gpu, cb: vk::CommandBuffer, value_writes: &mut V
     if let Some(a) = ahead {
         a.submitted(value);
     }
+    Ok(value)
+}
+
+/// Submits `cbs` on `q` (the caller holds the queue's lock) behind a bind
+/// of the title's pages queued before and not run yet
+/// ([`xl_vk::space::gate`]), setting the timeline to `signal` and `fence`
+/// (may be null) once run.
+///
+/// # Safety
+/// `cbs` are ended command buffers of our device; `signal` is the next
+/// timeline value, given under the queue's lock.
+unsafe fn submit_behind_binds(gpu: &Gpu, q: vk::Queue, cbs: &[vk::CommandBuffer], signal: Option<u64>, fence: vk::Fence) -> xl_vk::ash::prelude::VkResult<()> {
+    let gate = xl_vk::space::gate(gpu);
+    let waits: Vec<vk::Semaphore> = gate.iter().map(|g| g.0).collect();
+    let wait_values: Vec<u64> = gate.iter().map(|g| g.1).collect();
+    let stages = vec![vk::PipelineStageFlags::ALL_COMMANDS; waits.len()];
+    let signals: Vec<vk::Semaphore> = signal.iter().map(|_| timeline(gpu)).collect();
+    let signal_values: Vec<u64> = signal.into_iter().collect();
+    let mut values = vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&wait_values).signal_semaphore_values(&signal_values);
+    let mut info = vk::SubmitInfo::default().command_buffers(cbs);
+    if gate.is_some() || signal.is_some() {
+        info = info.wait_semaphores(&waits).wait_dst_stage_mask(&stages).signal_semaphores(&signals).push_next(&mut values);
+    }
+    // SAFETY: as the caller says.
+    unsafe { gpu.device.queue_submit(q, &[info], fence) }
+}
+
+/// Binds runs of the title's pages in the space (`(space offset, chunk,
+/// chunk offset, bytes)`, [`xl_vk::space::Space::bind_on`]) on the GPU's
+/// timeline: once the GPU has run every submission made so far, and before
+/// any made after it (they wait for the timeline value it sets, which it
+/// returns). The caller does not wait: the title's page moves
+/// (`CopyPageMappings`, `lane::remap`).
+pub(crate) fn bind_in_order(gpu: &Gpu, runs: &[(u64, Option<usize>, u64, u64)]) -> Result<u64> {
+    let space = crate::vk_memory::space().ok_or_else(|| anyhow::anyhow!("no space"))?;
+    let sem = timeline(gpu);
+    let q = gpu.queue.lock().unwrap_or_else(|e| e.into_inner());
+    let before = SUBMITTED.load(std::sync::atomic::Ordering::Relaxed);
+    let value = before + 1;
+    let waits: Vec<(vk::Semaphore, u64)> = if before > 0 { vec![(sem, before)] } else { Vec::new() };
+    space.bind_on(gpu, *q, runs, &waits, &[(sem, value)], vk::Fence::null())?;
+    SUBMITTED.store(value, std::sync::atomic::Ordering::Release);
+    xl_vk::space::set_gate(sem, value);
+    drop(q);
+    super::timing::event("page binds queued on the GPU: timeline value, runs", value, runs.len() as u64);
     Ok(value)
 }
 
@@ -3951,12 +3992,9 @@ pub(crate) fn submit_alone(gpu: &Gpu, cb: vk::CommandBuffer) -> Result<u64> {
     let value;
     // SAFETY: the queue under its lock, the timeline's values in order.
     unsafe {
-        let sems = [timeline(gpu)];
         let q = gpu.queue.lock().unwrap_or_else(|e| e.into_inner());
         value = SUBMITTED.load(std::sync::atomic::Ordering::Relaxed) + 1;
-        let values = [value];
-        let mut info = vk::TimelineSemaphoreSubmitInfo::default().signal_semaphore_values(&values);
-        gpu.device.queue_submit(*q, &[vk::SubmitInfo::default().command_buffers(&cbs).signal_semaphores(&sems).push_next(&mut info)], vk::Fence::null())?;
+        submit_behind_binds(gpu, *q, &cbs, Some(value), vk::Fence::null())?;
         SUBMITTED.store(value, std::sync::atomic::Ordering::Release);
     }
     if let Some(a) = ahead {
@@ -3973,12 +4011,9 @@ pub(crate) fn flush_ahead(gpu: &Gpu) -> Result<()> {
     // SAFETY: the queue under its lock, the timeline's values in order.
     unsafe {
         let cbs = [ahead.cb()];
-        let sems = [timeline(gpu)];
         let q = gpu.queue.lock().unwrap_or_else(|e| e.into_inner());
         value = SUBMITTED.load(std::sync::atomic::Ordering::Relaxed) + 1;
-        let values = [value];
-        let mut info = vk::TimelineSemaphoreSubmitInfo::default().signal_semaphore_values(&values);
-        gpu.device.queue_submit(*q, &[vk::SubmitInfo::default().command_buffers(&cbs).signal_semaphores(&sems).push_next(&mut info)], vk::Fence::null())?;
+        submit_behind_binds(gpu, *q, &cbs, Some(value), vk::Fence::null())?;
         SUBMITTED.store(value, std::sync::atomic::Ordering::Release);
     }
     ahead.submitted(value);
@@ -4638,6 +4673,216 @@ mod tests {
                 let (on, n) = run_frames(0x73, 0x30, 6, true, copies, filler);
                 eprintln!("overlap bench: {copies} copies of 128 MB, {filler} small copies a frame (recording {record:.1} ms, GPU {run:.1} ms): {off:.1} ms a frame without, {on:.1} ms with ({n} of 5 frames recorded alongside)");
             }
+        }
+    }
+
+    /// A window of one 64 KiB page over two physical pages of the title's,
+    /// the first mapped there; each page's words say which it is (1, 2).
+    fn page_window() -> (u64, [u32; 2]) {
+        let pages = um::alloc_physical(2).expect("two physical pages");
+        for (k, &p) in pages.iter().enumerate() {
+            let at = um::page_ptr(p).expect("our view of the page") as *mut u32;
+            // SAFETY: our view of a whole page.
+            unsafe { std::slice::from_raw_parts_mut(at, GRANULE / 4).fill(k as u32 + 1) };
+        }
+        let win = um::reserve(0, GRANULE, GRANULE, um::HIGH, SPACE.1, 0x04, um::Kind::Physical).expect("a window");
+        assert!(um::map_physical(win, &[Some(pages[0])], 4));
+        (win as u64, [pages[0], pages[1]])
+    }
+
+    /// Word `at` of physical page `page` (whatever maps it).
+    fn page_word(page: u32, at: usize) -> u32 {
+        // SAFETY: our view of a whole page.
+        unsafe { *(um::page_ptr(page).unwrap() as *const u32).add(at / 4) }
+    }
+
+    /// One page move as `CopyPageMappings` makes it ([`lane::remap`]): the
+    /// window shows `page`; what the GPU reached and what was submitted
+    /// when the CPU's pages moved go to `seen`.
+    fn move_window(gpu: &'static Gpu, queue: usize, win: u64, page: u32, seen: std::sync::Arc<Mutex<Option<(u64, u64)>>>) {
+        super::super::lane::remap(
+            gpu,
+            queue,
+            Box::new(move || {
+                *seen.lock().unwrap() = Some((completed(gpu), submitted()));
+                let (done, runs) = crate::vk_memory::binds_of(|| um::map_physical(win as usize, &[Some(page)], 4));
+                assert!(done);
+                runs
+            }),
+        );
+    }
+
+    /// GPU work that takes a while (copies of `BIG` bytes back and forth).
+    fn slow_work(va: u64, big: u64, copies: usize) -> Vec<Cmd> {
+        let mut cmds = Vec::new();
+        for _ in 0..copies {
+            cmds.push(Cmd::CopyMemory { dst: va + big, src: va, len: big });
+            cmds.push(Cmd::Barrier);
+        }
+        cmds
+    }
+
+    /// `CopyPageMappings` without a wait (`lane::remap`): the lane does
+    /// not wait for the GPU, and still the queue's work before the move
+    /// reads and writes the pages that were there (though it runs on the
+    /// GPU after the CPU's pages moved), and the work after it the new
+    /// ones. `XEL_TEST_BREAK_PAGEMAP=1` (the moves made at the call, out of
+    /// the queue's order) makes it fail.
+    #[test]
+    fn page_moves_are_ordered_on_the_gpu_without_holding_the_lane() {
+        const BIG: u64 = 64 << 20;
+        let Some((gpu, va)) = title_memory("page_moves_are_ordered_on_the_gpu_without_holding_the_lane", (2 * BIG + (1 << 20)) as usize) else { return };
+        let small = va + 2 * BIG;
+        let mut not_waited = 0;
+        for round in 0..4u64 {
+            let (win, pages) = page_window();
+            let out = small + 0x1000 * round;
+            // Before: long work, then the window read (old page: 1s) and
+            // written (into the old page).
+            // Odd rounds: the work before is held in the lane behind a value
+            // the CPU writes only after the move was given.
+            let held = round % 2 == 1;
+            let gate = out + 0x800;
+            put(gate, &[0]);
+            let mut cmds = if held { vec![Cmd::WaitValue { address: gate, comparison: 7, reference: 3, wide: false }] } else { Vec::new() };
+            cmds.extend(slow_work(va, BIG, 8));
+            cmds.push(Cmd::CopyMemory { dst: out, src: win + 0x100, len: 16 });
+            cmds.push(Cmd::Write { address: win + 0x40, value: 0xaa, bytes: 4 });
+            let before = Recording { cmds, pipeline: 0 };
+            // After: the window read (new page: 2s) and written (new page).
+            let after = Recording {
+                cmds: vec![Cmd::CopyMemory { dst: out + 0x100, src: win + 0x100, len: 16 }, Cmd::Write { address: win + 0x44, value: 0xbb, bytes: 4 }],
+                pipeline: 0,
+            };
+            let queue = 0x81 + round as usize;
+            let seen = std::sync::Arc::new(Mutex::new(None));
+            super::super::lane::submit(gpu, queue, &[&before]);
+            let before_value = submitted();
+            move_window(gpu, queue, win, pages[1], seen.clone());
+            super::super::lane::submit(gpu, queue, &[&after]);
+            let mut early = false;
+            if held {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                early = seen.lock().unwrap().is_some();
+                put(gate, &[3]);
+            }
+            super::super::lane::drain();
+            wait_for(gpu, submitted());
+            assert_eq!(get(out, 4), [1; 4], "round {round}: the work before the move read the page that was there");
+            assert_eq!(get(out + 0x100, 4), [2; 4], "round {round}: the work after it read the page moved in");
+            assert_eq!(page_word(pages[0], 0x40), 0xaa, "round {round}: the work before wrote the old page");
+            assert_eq!(page_word(pages[1], 0x40), 2, "round {round}: not the new one");
+            assert_eq!(page_word(pages[1], 0x44), 0xbb, "round {round}: the work after wrote the new page");
+            assert_eq!(page_word(pages[0], 0x44), 1, "round {round}: not the old one");
+            assert!(!early, "round {round}: the move waited for the work before it to be given to the GPU");
+            let (reached, given) = seen.lock().unwrap().expect("the move ran");
+            assert!(given >= before_value, "the move came after the work before it was submitted");
+            if reached < before_value {
+                not_waited += 1;
+            }
+            um::free_physical(&pages);
+        }
+        assert!(not_waited >= 1, "the CPU's pages moved while the GPU still ran the work before ({not_waited} of 4)");
+    }
+
+    /// `XEL_VK_OVERLAP` past a page move: once the move has run (without
+    /// waiting for the GPU), the queue's lists after it that wait for a
+    /// value are recorded ahead while the GPU still runs the work before
+    /// the move, and read the page moved in.
+    #[test]
+    fn lists_after_a_page_move_are_recorded_ahead_and_see_the_new_page() {
+        const BIG: u64 = 64 << 20;
+        let Some((gpu, va)) = title_memory("lists_after_a_page_move_are_recorded_ahead_and_see_the_new_page", (2 * BIG + (1 << 20)) as usize) else { return };
+        let small = va + 2 * BIG;
+        let mut alongside = 0;
+        for round in 0..3u64 {
+            let (win, pages) = page_window();
+            let out = small + 0x1000 * round;
+            let gate = out + 0x800;
+            put(gate, &[0]);
+            let mut cmds = slow_work(va, BIG, 8);
+            cmds.push(Cmd::CopyMemory { dst: out, src: win + 0x100, len: 16 });
+            let before = Recording { cmds, pipeline: 0 };
+            let after = Recording {
+                cmds: vec![
+                    Cmd::WaitValue { address: gate, comparison: 7, reference: 3, wide: false },
+                    Cmd::CopyMemory { dst: out + 0x100, src: win + 0x100, len: 16 },
+                    Cmd::Write { address: win + 0x48, value: 0xcc, bytes: 4 },
+                ],
+                pipeline: 0,
+            };
+            let queue = 0x91 + round as usize;
+            let seen = std::sync::Arc::new(Mutex::new(None));
+            let prepared_before = prepared();
+            super::super::lane::submit(gpu, queue, &[&before]);
+            let before_value = submitted();
+            move_window(gpu, queue, win, pages[1], seen.clone());
+            tests::OVERLAP.with(|c| c.set(true));
+            super::super::lane::submit(gpu, queue, &[&after]);
+            tests::OVERLAP.with(|c| c.set(false));
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while prepared() == prepared_before && std::time::Instant::now() < until {
+                std::thread::sleep(std::time::Duration::from_micros(200));
+            }
+            if prepared() > prepared_before && completed(gpu) < before_value {
+                alongside += 1;
+            }
+            assert_eq!(get(out + 0x100, 4), [0; 4], "round {round}: nothing after the wait ran");
+            put(gate, &[3]);
+            super::super::lane::drain();
+            wait_for(gpu, submitted());
+            assert!(seen.lock().unwrap().is_some());
+            assert_eq!(get(out, 4), [1; 4], "round {round}: the work before the move read the old page");
+            assert_eq!(get(out + 0x100, 4), [2; 4], "round {round}: the list recorded ahead read the new page");
+            assert_eq!(page_word(pages[1], 0x48), 0xcc, "round {round}: and wrote it");
+            assert_eq!(page_word(pages[0], 0x48), 1, "round {round}: not the old one");
+            um::free_physical(&pages);
+        }
+        assert!(alongside >= 1, "a list after a page move was recorded while the GPU ran the work before it ({alongside} of 3)");
+    }
+
+    /// The lane's time per page move with the GPU busy (some 50-100 ms of
+    /// copies before it), waiting for the GPU (`XEL_VK_PAGEMAP_WAIT=full`,
+    /// `lane::call`) and not (`lane::remap`). `XEL_TEST_PAGEMAP_BENCH=1`.
+    #[test]
+    fn page_move_bench() {
+        if !std::env::var("XEL_TEST_PAGEMAP_BENCH").is_ok_and(|v| v == "1") {
+            return;
+        }
+        const BIG: u64 = 64 << 20;
+        let Some((gpu, va)) = title_memory("page_move_bench", (2 * BIG + (1 << 20)) as usize) else { return };
+        for full in [true, false, true, false] {
+            let mut took = Vec::new();
+            for round in 0..5 {
+                let (win, pages) = page_window();
+                let before = Recording { cmds: slow_work(va, BIG, 8), pipeline: 0 };
+                let queue = 0xa1 + round;
+                super::super::lane::drain();
+                wait_for(gpu, submitted());
+                let (n0, t0, _) = super::super::lane::page_moves_took();
+                super::super::lane::submit(gpu, queue, &[&before]);
+                let gpu_from = std::time::Instant::now();
+                if full {
+                    let p = pages[1];
+                    super::super::lane::call(gpu, queue, Box::new(move || assert!(um::map_physical(win as usize, &[Some(p)], 4))));
+                } else {
+                    move_window(gpu, queue, win, pages[1], std::sync::Arc::new(Mutex::new(None)));
+                }
+                super::super::lane::drain();
+                let (n1, t1, _) = super::super::lane::page_moves_took();
+                wait_for(gpu, submitted());
+                let gpu_ms = gpu_from.elapsed().as_secs_f64() * 1e3;
+                assert!(n1 > n0);
+                took.push(((t1 - t0).as_secs_f64() * 1e3, gpu_ms));
+                um::free_physical(&pages);
+            }
+            let mean = took.iter().map(|t| t.0).sum::<f64>() / took.len() as f64;
+            let gpu_mean = took.iter().map(|t| t.1).sum::<f64>() / took.len() as f64;
+            eprintln!(
+                "page move bench: {}: lane held {mean:.3} ms a move (each: {:?}), GPU work before it {gpu_mean:.1} ms",
+                if full { "full wait" } else { "on the GPU's timeline" },
+                took.iter().map(|t| format!("{:.3}", t.0)).collect::<Vec<_>>()
+            );
         }
     }
 

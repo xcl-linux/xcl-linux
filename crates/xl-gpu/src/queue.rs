@@ -872,35 +872,65 @@ extern "win64" fn copy_page_mappings(
         }
     }
     let planned = plan(&gathered);
-    let apply: Box<dyn FnOnce() + Send> = Box::new(move || {
-        let done = match crate::host::host() {
-            Some(host) => host.queue_drained(planned),
-            None => planned(),
-        };
-        if !done {
-            static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| tracing::warn!("a page mapping failed"));
-        }
-    });
-    #[cfg(windows)]
-    if let Err(apply) = behind::map(this, apply) {
-        apply();
-    }
     // A queue operation: after the work submitted to the queue before it
     // (which may still be in flight, or held behind a value in the lane),
     // before the work after it. Applied at once, the moves put the pages
     // of the title's streamed data under work queued before them: what that
     // work wrote landed on the title's other data, read later as pointers
     // (+inf/-inf, half floats) during the world's load.
+    //
+    // Only the GPU's binds need the work before them to have run: the CPU's
+    // pages move when the lane reaches the call (the queue's work before it
+    // is submitted, so recorded, by then), and the binds are queued on the
+    // GPU's timeline behind everything submitted (`lane::remap`).
+    // `XEL_VK_PAGEMAP_WAIT=full`: the lane's thread waits for the GPU to
+    // have run everything first, as before.
     #[cfg(not(windows))]
-    match crate::vk::gpu() {
-        Some(gpu) => {
-            crate::vk::timing::event("title: CopyPageMappings, queue, batches", this as u64, u64::from(count));
-            crate::vk::lane::call(gpu, this as usize, apply)
+    if let Some(gpu) = crate::vk::gpu() {
+        crate::vk::timing::event("title: CopyPageMappings, queue, batches", this as u64, u64::from(count));
+        if !crate::vk::lane::pagemap_full() && crate::host::host().is_none() && crate::vk_memory::space().is_some() {
+            crate::vk::lane::remap(
+                gpu,
+                this as usize,
+                Box::new(move || {
+                    let (done, runs) = crate::vk_memory::binds_of(planned);
+                    mapped(done);
+                    runs
+                }),
+            );
+            return S_OK;
         }
-        None => apply(),
+        crate::vk::lane::call(gpu, this as usize, applied(planned));
+        return S_OK;
     }
+    let apply = applied(planned);
+    #[cfg(windows)]
+    let apply = match behind::map(this, apply) {
+        Ok(()) => return S_OK,
+        Err(apply) => apply,
+    };
+    apply();
     S_OK
+}
+
+/// The page moves of a `CopyPageMappings`, done (by the host's GPU after
+/// its queue's work, if there is one).
+fn applied(planned: Box<dyn FnOnce() -> bool + Send>) -> Box<dyn FnOnce() + Send> {
+    Box::new(move || {
+        let done = match crate::host::host() {
+            Some(host) => host.queue_drained(planned),
+            None => planned(),
+        };
+        mapped(done);
+    })
+}
+
+/// Says a failed page move (once).
+fn mapped(done: bool) {
+    if !done {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| tracing::warn!("a page mapping failed"));
+    }
 }
 
 extern "win64" fn desc(this: This, out: *mut QueueDesc) {
