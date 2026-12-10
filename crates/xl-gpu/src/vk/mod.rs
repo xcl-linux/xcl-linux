@@ -22,6 +22,7 @@ pub(crate) mod workers;
 pub(crate) mod slotpool;
 pub(crate) mod completion;
 pub(crate) mod copyback;
+pub(crate) mod depthtwin;
 pub(crate) mod ahead;
 pub(crate) mod lane;
 pub(crate) mod merge;
