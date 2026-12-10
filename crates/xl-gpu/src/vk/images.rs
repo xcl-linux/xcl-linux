@@ -988,6 +988,14 @@ fn make(gpu: &Gpu, desc: &ResourceDesc, source: u64) -> Result<Image> {
 }
 
 fn make_timed(gpu: &Gpu, desc: &ResourceDesc, source: u64) -> Result<Image> {
+    let i = make_unready(gpu, desc, source)?;
+    super::ahead::record(gpu, |cb| ready(gpu, cb, &i), None)?;
+    Ok(i)
+}
+
+/// [`make_timed`] but the image's first clear, which the caller records
+/// ahead ([`ready`]) before anything uses it.
+fn make_unready(gpu: &Gpu, desc: &ResourceDesc, source: u64) -> Result<Image> {
     let format = image_format(desc.format(), desc.flags());
     if format == vk::Format::UNDEFINED {
         bail!("format {} has no Vulkan format", desc.format());
@@ -1108,7 +1116,6 @@ fn make_timed(gpu: &Gpu, desc: &ResourceDesc, source: u64) -> Result<Image> {
             slots: 0.into(),
             printed: 0.into(),
         };
-        super::ahead::record(gpu, |cb| ready(gpu, cb, &i), None)?;
         Ok(i)
     }
 }
@@ -1355,6 +1362,11 @@ fn note_memory(address: u64, desc: &ResourceDesc, i: &Arc<Image>) {
     g.get_or_insert_with(HashMap::new).insert(key, (bytes, Arc::downgrade(i)));
 }
 
+#[cfg(test)]
+pub(crate) fn shape_for_test(desc: &ResourceDesc) -> [u32; 6] {
+    shape(desc)
+}
+
 fn shape(desc: &ResourceDesc) -> [u32; 6] {
     let (w, h, d, _) = desc.size();
     [w as u32, h, u32::from(d), crate::resource::mip_count(desc), desc.format(), desc.dimension()]
@@ -1424,6 +1436,23 @@ pub(crate) fn of_placed(gpu: &Gpu, address: u64, desc: &ResourceDesc) -> Option<
         return Some(i);
     }
     note_made_again(&key);
+    // Prepared ahead (`texahead`): taken as if made here.
+    if let Some(p) = super::texahead::take(&key) {
+        let began = std::time::Instant::now();
+        let i = Arc::new(p.image);
+        i.touch();
+        if let Some(u) = &p.upload {
+            take_upload(&i, u);
+        }
+        all.insert(key, i.clone());
+        note_memory(address, desc, &i);
+        remember(&i);
+        super::timing::part_add(super::timing::Part::AheadTaken, began.elapsed(), 1);
+        return Some(i);
+    }
+    if super::texahead::on() {
+        super::timing::part_add(super::timing::Part::AheadMissed, std::time::Duration::ZERO, 1);
+    }
     match make(gpu, desc, address) {
         Ok(i) => {
             let i = Arc::new(i);
@@ -1437,6 +1466,169 @@ pub(crate) fn of_placed(gpu: &Gpu, address: u64, desc: &ResourceDesc) -> Option<
             None
         }
     }
+}
+
+/// The key of placed memory at `address` with `desc` and the bytes an
+/// image of it would take, if it may be prepared ahead (`texahead`): a
+/// color texture of a console layout, up to 64 MB, that no image stands
+/// for yet (by that shape, or by its memory: [`of_placed`] would take that
+/// one).
+pub(crate) fn preparable(gpu: &Gpu, address: u64, desc: &ResourceDesc) -> Option<(super::texahead::Key, u64)> {
+    let _ = gpu;
+    if address == 0 {
+        return None;
+    }
+    let format = image_format(desc.format(), desc.flags());
+    if format == vk::Format::UNDEFINED || aspect(format) != vk::ImageAspectFlags::COLOR {
+        return None;
+    }
+    let size = crate::resource::texture_layout(desc)?.planes.first()?.layout.size;
+    if size == 0 || size > 64 << 20 {
+        return None;
+    }
+    let key = (address, shape(desc));
+    if BY_ADDRESS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|m| m.contains_key(&key)) || same_memory(address, desc).is_some() {
+        return None;
+    }
+    Some((key, size))
+}
+
+/// Bytes of the images live.
+pub(crate) fn live_bytes() -> u64 {
+    LIVE.load(Ordering::Relaxed)
+}
+
+/// What images may hold before old ones go.
+pub(crate) fn image_budget(gpu: &Gpu) -> u64 {
+    budget(gpu)
+}
+
+/// Prepares the image of placed memory at `address` with `desc` on a
+/// thread of `texahead`'s, as [`of_placed`] and its first [`load`] would
+/// make and load it: made (its clear recorded ahead), its memory watched
+/// and its write generation taken (as [`check_kernel`]), the GPU's copies
+/// into it waited for, read and detiled into staging of its own. The copy
+/// is recorded when the lane takes it ([`take_upload`]). Memory the kernel
+/// does not track is not read here: the lane's first look-up fingerprints
+/// and loads it, as one it made.
+pub(crate) fn prepare(gpu: &Gpu, address: u64, desc: &ResourceDesc) -> Option<super::texahead::Prepared> {
+    let image = make_unready(gpu, desc, address).ok()?;
+    let mut p = super::texahead::Prepared { image, upload: None };
+    let staged = load_ahead(gpu, &mut p, desc);
+    // Its clear and its copy recorded now, ahead of the next submission
+    // (its bytes all in staging), at one go: the image is used only once
+    // the lane takes it, in the recording of that submission or a later
+    // one; never taken, it goes once the GPU has run them, as any image
+    // let go of.
+    let image = &p.image;
+    let recorded = match staged {
+        Some((staged, copies)) => {
+            let (buffer, offset) = (staged.buffer, staged.offset);
+            super::ahead::record_holding(
+                gpu,
+                |cb| {
+                    ready(gpu, cb, image);
+                    record_copies(gpu, cb, image.image, buffer, offset, copies);
+                },
+                Box::new(staged.hold),
+            )
+        }
+        None => super::ahead::record(gpu, |cb| ready(gpu, cb, image), None),
+    };
+    if recorded.is_err() {
+        return None;
+    }
+    Some(p)
+}
+
+/// [`prepare`]'s load of `p`'s image: its memory watched, read and
+/// detiled into staging; the staging and the copies, if there is anything
+/// to copy (else the lane loads it, if it is to be loaded).
+fn load_ahead(gpu: &Gpu, p: &mut super::texahead::Prepared, desc: &ResourceDesc) -> Option<(super::texahead::Staged, Vec<vk::BufferImageCopy>)> {
+    let (at, size, _) = range_of(&p.image)?;
+    let (generation, _) = written_generation(at, size)?;
+    p.image.tracked.store(true, Ordering::Relaxed);
+    let texture = crate::resource::texture_layout(desc)?;
+    let layout = &texture.planes.first()?.layout;
+    settle_gpu_writes(gpu, at, at + size);
+    // Taken before the read: a write between the two makes the lane load
+    // it again (never the reverse: bytes newer than the print are only
+    // loaded once more).
+    let print = quick_print(at, size);
+    let (parts, total) = upload_parts(&p.image, layout);
+    p.image.print.store(generation, Ordering::Relaxed);
+    if total == 0 {
+        return None;
+    }
+    let Some(staged) = super::texahead::stage(gpu, total as u64) else {
+        // No staging: the lane loads it.
+        p.image.print.store(0, Ordering::Relaxed);
+        return None;
+    };
+    let copies = with_scratch(layout.size as usize, |tiled| {
+        read_title(at, tiled);
+        // SAFETY: the staging's share of its mapping, ours alone.
+        let out = unsafe { std::slice::from_raw_parts_mut(staged.ptr, staged.bytes as usize) };
+        detile_parts(&p.image, layout, tiled, &parts, out)
+    });
+    if copies.is_empty() {
+        return None;
+    }
+    p.upload = Some(super::texahead::Upload { generation, print, read: layout.size });
+    Some((staged, copies))
+}
+
+/// A fingerprint of samples of `[va, va + size)` (its first and last 256
+/// bytes and 64 bytes at every eighth of it) read in one call: what
+/// a prepared texture's bytes are checked against when the lane takes it
+/// ([`print_of`]'s 66 samples, a call each, cost the lane 30 us a texture;
+/// in one call 17 us, a page looked up each). A write it misses is seen
+/// by the kernel's tracking at the next poll, as one after the lane's own
+/// read. 0 if any of it could not be read (never equal: not taken).
+fn quick_print(va: u64, size: u64) -> u64 {
+    const SAMPLES: u64 = 8;
+    if size == 0 {
+        return 0;
+    }
+    let mut buf = [0u8; 256 + (SAMPLES as usize - 1) * 64 + 256];
+    let mut iov: Vec<(u64, usize)> = Vec::with_capacity(SAMPLES as usize + 1);
+    iov.push((0, 256usize.min(size as usize)));
+    for k in 1..SAMPLES {
+        let at = size * k / SAMPLES & !63;
+        iov.push((at, 64usize.min(size.saturating_sub(at) as usize)));
+    }
+    iov.push((size.saturating_sub(256), 256usize.min(size as usize)));
+    let mut local = Vec::with_capacity(iov.len());
+    let mut remote = Vec::with_capacity(iov.len());
+    let mut used = 0usize;
+    for &(off, n) in &iov {
+        local.push(libc::iovec { iov_base: buf[used..].as_mut_ptr().cast(), iov_len: n });
+        remote.push(libc::iovec { iov_base: (va + off) as *mut _, iov_len: n });
+        used += n;
+    }
+    // SAFETY: a read of our own process that fails instead of faulting.
+    let n = unsafe { libc::process_vm_readv(libc::getpid(), local.as_ptr(), local.len() as libc::c_ulong, remote.as_ptr(), remote.len() as libc::c_ulong, 0) };
+    if n != used as isize {
+        return 0;
+    }
+    let mut h: u64 = 0x9e37_79b9_7f4a_7c15;
+    mix_into(&mut h, &buf[..used]);
+    h | 1
+}
+
+/// The upload of a prepared image taken by the lane (its copy recorded
+/// when it was prepared): unless its memory was written since it was read
+/// (its write generation or sampled fingerprint changed); then its first
+/// [`load`] loads it again, as one the lane made (that copy after the
+/// first).
+fn take_upload(image: &Arc<Image>, u: &super::texahead::Upload) {
+    let fresh = range_of(image).is_some_and(|(at, size, _)| written_generation(at, size).is_some_and(|(g, _)| g == u.generation) && quick_print(at, size) == u.print);
+    if !fresh {
+        super::texahead::stale();
+        image.print.store(0, Ordering::Relaxed);
+        return;
+    }
+    super::timing::uploaded(u.read);
 }
 
 /// Records the first transition of `image` to `GENERAL` (and clears it
@@ -2542,9 +2734,10 @@ struct Part {
     depth: usize,
 }
 
-fn upload_timed(gpu: &Gpu, image: &Image, va: u64, layout: &xl_formats::texture::Layout) -> Result<()> {
+/// The (mip, slice) parts an upload of `image` from `layout` copies, and
+/// the staging bytes they take.
+fn upload_parts(image: &Image, layout: &xl_formats::texture::Layout) -> (Vec<Part>, usize) {
     let n = layout.desc.element_bytes as usize;
-    let block = layout.desc.block.max(1);
     let is3d = image.kind == vk::ImageType::TYPE_3D;
     let slices = if is3d { 1 } else { image.layers };
     let mips = image.mips.min(layout.mips.len() as u32);
@@ -2561,28 +2754,57 @@ fn upload_timed(gpu: &Gpu, image: &Image, va: u64, layout: &xl_formats::texture:
             total += bytes.next_multiple_of(16);
         }
     }
+    (parts, total)
+}
+
+/// The copy of part `p` of an upload into `image` (from the start of its
+/// staging).
+fn part_copy(image: &Image, layout: &xl_formats::texture::Layout, p: &Part) -> vk::BufferImageCopy {
+    let block = layout.desc.block.max(1);
+    let is3d = image.kind == vk::ImageType::TYPE_3D;
+    let extent = image.extent;
+    let texels = |e: u32, full: u32| (e * block).min((full >> p.mip).max(1));
+    vk::BufferImageCopy::default()
+        .buffer_offset(p.offset as u64)
+        .buffer_row_length(p.width * block)
+        .buffer_image_height(p.height * block)
+        .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).mip_level(p.mip).base_array_layer(p.slice).layer_count(1))
+        .image_extent(vk::Extent3D { width: texels(p.width, extent.width), height: texels(p.height, extent.height), depth: if is3d { p.depth as u32 } else { 1 } })
+}
+
+/// Records the copies of an upload into `image` from `buffer` (its
+/// staging at `base`), between full barriers.
+fn record_copies(gpu: &Gpu, cb: vk::CommandBuffer, image: vk::Image, buffer: vk::Buffer, base: u64, mut copies: Vec<vk::BufferImageCopy>) {
+    for c in &mut copies {
+        c.buffer_offset += base;
+    }
+    super::record::full_barrier(gpu, cb);
+    // SAFETY: recording a copy into our image, in GENERAL layout.
+    unsafe { gpu.device.cmd_copy_buffer_to_image(cb, buffer, image, vk::ImageLayout::GENERAL, &copies) };
+    super::record::full_barrier(gpu, cb);
+}
+
+/// Detiles `tiled` (a texture's title memory) into `staging` part by part:
+/// the copies of the parts that detiled (one that does not is left out).
+fn detile_parts(image: &Image, layout: &xl_formats::texture::Layout, tiled: &[u8], parts: &[Part], staging: &mut [u8]) -> Vec<vk::BufferImageCopy> {
+    let mut copies = Vec::new();
+    for p in parts {
+        let out = &mut staging[p.offset..p.offset + p.bytes];
+        if layout.detile(tiled, p.mip, p.slice, out, p.row, p.row * p.height as usize).is_err() {
+            continue;
+        }
+        copies.push(part_copy(image, layout, p));
+    }
+    copies
+}
+
+fn upload_timed(gpu: &Gpu, image: &Image, va: u64, layout: &xl_formats::texture::Layout) -> Result<()> {
+    let (mut parts, total) = upload_parts(image, layout);
     if total == 0 {
         return Ok(());
     }
-    let extent = image.extent;
-    let copy_of = move |p: &Part| {
-        let texels = |e: u32, full: u32| (e * block).min((full >> p.mip).max(1));
-        vk::BufferImageCopy::default()
-            .buffer_offset(p.offset as u64)
-            .buffer_row_length(p.width * block)
-            .buffer_image_height(p.height * block)
-            .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).mip_level(p.mip).base_array_layer(p.slice).layer_count(1))
-            .image_extent(vk::Extent3D { width: texels(p.width, extent.width), height: texels(p.height, extent.height), depth: if is3d { p.depth as u32 } else { 1 } })
-    };
-    let record = |cb: vk::CommandBuffer, buffer: vk::Buffer, base: u64, mut copies: Vec<vk::BufferImageCopy>| {
-        for c in &mut copies {
-            c.buffer_offset += base;
-        }
-        super::record::full_barrier(gpu, cb);
-        // SAFETY: recording a copy into our image, in GENERAL layout.
-        unsafe { gpu.device.cmd_copy_buffer_to_image(cb, buffer, image.image, vk::ImageLayout::GENERAL, &copies) };
-        super::record::full_barrier(gpu, cb);
-    };
+    let copy_of = |p: &Part| part_copy(image, layout, p);
+    let record = |cb: vk::CommandBuffer, buffer: vk::Buffer, base: u64, copies: Vec<vk::BufferImageCopy>| record_copies(gpu, cb, image.image, buffer, base, copies);
     if later() {
         // What detiles is known without the bytes (a detile fails before
         // it copies anything): those are copied, as when detiled here.
@@ -2619,14 +2841,7 @@ fn upload_timed(gpu: &Gpu, image: &Image, va: u64, layout: &xl_formats::texture:
             gpu,
             total as u64,
             |staging| {
-                let mut copies = Vec::new();
-                for p in &parts {
-                    let out = &mut staging[p.offset..p.offset + p.bytes];
-                    if layout.detile(tiled, p.mip, p.slice, out, p.row, p.row * p.height as usize).is_err() {
-                        continue;
-                    }
-                    copies.push(copy_of(p));
-                }
+                let copies = detile_parts(image, layout, tiled, &parts, staging);
                 (!copies.is_empty()).then_some(copies)
             },
             |cb, buffer, base, copies| record(cb, buffer, base, copies),
@@ -3230,7 +3445,7 @@ fn write_back_one(gpu: &Gpu, image: &Image, va: u64, desc: &ResourceDesc) -> Res
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// The lane records a submission while the title's thread presents and
@@ -3959,14 +4174,14 @@ mod tests {
     /// Tests that choose how uploads run, one at a time.
     static UPLOAD_MODE: Mutex<()> = Mutex::new(());
 
-    fn texture_desc(width: u32, height: u32, slices: u32, mips: u32, dxgi: u32) -> ResourceDesc {
+    pub(crate) fn texture_desc(width: u32, height: u32, slices: u32, mips: u32, dxgi: u32) -> ResourceDesc {
         let mut w = [0u32; 14];
         (w[0], w[4], w[6], w[7], w[8], w[9]) = (3, width, height, slices | mips << 16, dxgi, 1);
         ResourceDesc::from_words(&w)
     }
 
     /// Bytes that differ everywhere (a texture's stand-in).
-    fn noise(bytes: usize, seed: u64) -> Vec<u8> {
+    pub(crate) fn noise(bytes: usize, seed: u64) -> Vec<u8> {
         let mut x = seed | 1;
         let mut v = Vec::with_capacity(bytes + 8);
         while v.len() < bytes {
@@ -4032,7 +4247,7 @@ mod tests {
     }
 
     /// Every mip of every slice of `image`, read back from the GPU.
-    fn texels_of(gpu: &Gpu, image: &Image, layout: &xl_formats::texture::Layout) -> Vec<u8> {
+    pub(crate) fn texels_of(gpu: &Gpu, image: &Image, layout: &xl_formats::texture::Layout) -> Vec<u8> {
         let n = layout.desc.element_bytes as usize;
         let block = layout.desc.block.max(1);
         let mut copies = Vec::new();

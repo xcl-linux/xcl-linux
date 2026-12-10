@@ -1288,6 +1288,14 @@ pub(crate) fn view_of([tag, i, generation]: [u32; 3]) -> Option<View> {
     view_at(i, generation)
 }
 
+/// Whether a slot's words may be a placed view's record (memory without a
+/// resource object): named whole, or a table entry (as one of memory past
+/// the bits a record has for its address is). What `vk::texahead` looks
+/// for; constant buffer views are not.
+pub(crate) fn placed_record([tag, _, generation]: [u32; 3]) -> bool {
+    tag == VIEW_TAG && matches!(generation >> KIND_SHIFT, 0 | PLACED)
+}
+
 /// [`view_of`] for each of `words`, in order, into `out`: the table is
 /// locked once for all of them (when one names a table entry or placed
 /// memory at all) instead of once a slot.

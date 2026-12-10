@@ -313,10 +313,16 @@ pub(crate) enum Part {
     /// still write: at the end of a heap sync or texture recheck, or
     /// before a submission (`ahead::wait_fills`, `ahead::take`).
     UploadWait,
+    /// Textures prepared ahead (`texahead`): taken by the lane (its time
+    /// there, the copy recorded), and prepared by their threads (theirs).
+    AheadTaken,
+    AheadPrepared,
+    /// Images made by the lane with none prepared (counted, no time).
+    AheadMissed,
 }
 
-const PARTS: usize = 19;
-const PART_NAMES: [&str; PARTS] = ["slot writes", "texture views", "images made", "uploads", "upload reads", "get descriptor", "write scans", "fingerprints", "kernel checks", "card copies", "~slot view", "~slot find", "~slot shown", "~slot put", "~tex find", "~tex load", "~tex view", "eager scans", "upload waits"];
+const PARTS: usize = 22;
+const PART_NAMES: [&str; PARTS] = ["slot writes", "texture views", "images made", "uploads", "upload reads", "get descriptor", "write scans", "fingerprints", "kernel checks", "card copies", "~slot view", "~slot find", "~slot shown", "~slot put", "~tex find", "~tex load", "~tex view", "eager scans", "upload waits", "ahead taken", "ahead prepared", "ahead missed"];
 static PART_NANOS: [AtomicU64; PARTS] = [const { AtomicU64::new(0) }; PARTS];
 static PART_COUNT: [AtomicU64; PARTS] = [const { AtomicU64::new(0) }; PARTS];
 static UPLOAD_BYTES: AtomicU64 = AtomicU64::new(0);
@@ -379,6 +385,12 @@ pub(crate) fn uploaded(bytes: u64) {
     UPLOAD_BYTES.fetch_add(bytes, Relaxed);
 }
 
+/// The parts line of `frames` frames now (benchmarks); they start again.
+#[cfg(test)]
+pub(crate) fn parts_for_test(frames: u64) -> String {
+    parts_line(frames)
+}
+
 fn parts_line(frames: u64) -> String {
     let f = frames.max(1) as f64;
     let parts: Vec<String> = (0..PARTS)
@@ -391,12 +403,20 @@ fn parts_line(frames: u64) -> String {
     #[cfg(windows)]
     let (taken, unmarked) = (0, 0);
     let (taken, unmarked) = (taken - LAST[0].swap(taken, Relaxed), unmarked - LAST[1].swap(unmarked, Relaxed));
+    let a = super::texahead::counts_since();
     format!(
-        "{}, uploaded {:.1} MB, marked slots {:.0}, unmarked {:.0}",
+        "{}, uploaded {:.1} MB, marked slots {:.0}, unmarked {:.0}, textures ahead (XEL_VK_TEX_AHEAD=0: off): offered {:.0} prepared {:.0} taken {:.0} written again {:.0} dropped {:.0} over budget {:.0} not in time {:.0}",
         parts.join(", "),
         UPLOAD_BYTES.swap(0, Relaxed) as f64 / 1e6 / f,
         taken as f64 / f,
-        unmarked as f64 / f
+        unmarked as f64 / f,
+        a[0] as f64 / f,
+        a[1] as f64 / f,
+        a[2] as f64 / f,
+        a[3] as f64 / f,
+        a[4] as f64 / f,
+        a[5] as f64 / f,
+        a[6] as f64 / f
     )
 }
 
