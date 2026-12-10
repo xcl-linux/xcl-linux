@@ -206,8 +206,17 @@ pub(crate) fn show(gpu: &Gpu, resource: This) -> Result<()> {
                 *guard = Some(make(gpu, old)?);
                 return Ok(());
             }
-            Err(e) => return Err(e.into()),
+            Err(e) => {
+                // A timeout here after a failed present means the chain
+                // lost its images: remade.
+                if e != vk::Result::TIMEOUT && e != vk::Result::NOT_READY || FAILED.load(std::sync::atomic::Ordering::Relaxed) {
+                    failed(gpu, &mut guard, "acquiring an image", e);
+                }
+                return Err(e.into());
+            }
         };
+        let step = std::cell::Cell::new("recording the copy");
+        let res = (|| -> std::result::Result<(), vk::Result> {
         super::timing::event("present: image acquired", u64::from(index), 0);
         let target = c.images[index as usize];
         d.reset_command_buffer(c.cb, vk::CommandBufferResetFlags::empty())?;
@@ -232,11 +241,14 @@ pub(crate) fn show(gpu: &Gpu, resource: This) -> Result<()> {
         let signals = [c.done[index as usize]];
         let submit = vk::SubmitInfo::default().wait_semaphores(&waits).wait_dst_stage_mask(&stages).command_buffers(&cbs).signal_semaphores(&signals);
         let q = gpu.queue.lock().unwrap_or_else(|e| e.into_inner());
+        step.set("submitting the copy");
         d.queue_submit(*q, &[submit], c.fence)?;
         let swapchains = [c.swapchain];
         let indices = [index];
+        step.set("presenting");
         let shown = c.swapchain_fn.queue_present(*q, &vk::PresentInfoKHR::default().wait_semaphores(&signals).swapchains(&swapchains).image_indices(&indices));
         drop(q);
+        step.set("waiting for the copy");
         super::timing::event("present: queued", 0, 0);
         if wait_later() {
             COPYING.store(true, std::sync::atomic::Ordering::Release);
@@ -246,16 +258,67 @@ pub(crate) fn show(gpu: &Gpu, resource: This) -> Result<()> {
             d.reset_fences(&[c.fence])?;
         }
         match shown {
-            Ok(false) => {}
-            Ok(true) | Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
-                settle(gpu, c)?;
+            Ok(false) => Ok(()),
+            Ok(true) | Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => Err(vk::Result::ERROR_OUT_OF_DATE_KHR),
+            Err(e) => {
+                step.set("presenting");
+                Err(e)
+            }
+        }
+        })();
+        match res {
+            Ok(()) => FAILED.store(false, std::sync::atomic::Ordering::Relaxed),
+            Err(vk::Result::ERROR_OUT_OF_DATE_KHR) if step.get() == "waiting for the copy" => {
+                settle(gpu, guard.as_ref().expect("chain"))?;
                 let old = guard.take();
                 *guard = Some(make(gpu, old)?);
             }
-            Err(e) => return Err(e.into()),
+            Err(e) => {
+                failed(gpu, &mut guard, step.get(), e);
+                return Err(e.into());
+            }
         }
     }
     Ok(())
+}
+
+/// A present failed since the last one that worked.
+static FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// After a present step failed with an image acquired (or acquiring timed
+/// out after such a failure): the image was never given back and the
+/// acquire semaphore may stay signalled, so every later acquire waited its
+/// full second (run 18:42, "a device memory allocation has failed" at a
+/// loading screen, then 1 fps for good). The chain is remade with a new
+/// acquire semaphore; each failure is logged.
+fn failed(gpu: &Gpu, guard: &mut Option<Chain>, step: &str, e: vk::Result) {
+    FAILED.store(true, std::sync::atomic::Ordering::Relaxed);
+    static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if n <= 20 || n.is_power_of_two() {
+        let free_mb = super::images::heap_free(gpu, 0).map(|b| b >> 20);
+        let images_mb = super::images::live_bytes() >> 20;
+        tracing::warn!(step, error = %e, failures = n, ?free_mb, images_mb, "vulkan: a present failed; the swapchain is remade");
+    }
+    let Some(mut c) = guard.take() else { return };
+    COPYING.store(false, std::sync::atomic::Ordering::Release);
+    let d = &gpu.device;
+    // SAFETY: our chain's objects; the device is idle before they go.
+    unsafe {
+        {
+            let _q = gpu.queue.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = d.device_wait_idle();
+        }
+        let _ = d.reset_fences(&[c.fence]);
+        if let Ok(s) = d.create_semaphore(&vk::SemaphoreCreateInfo::default(), None) {
+            d.destroy_semaphore(c.acquired, None);
+            c.acquired = s;
+        }
+    }
+    match make(gpu, Some(c)) {
+        Ok(new) => *guard = Some(new),
+        Err(e) => tracing::warn!(error = %e, "vulkan: the swapchain could not be remade; the next present tries again"),
+    }
 }
 
 /// `XEL_VK_SHOT=<dir>`: the presented image of frames 64, 256, 1024 and
