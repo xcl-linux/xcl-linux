@@ -147,6 +147,8 @@ fn install_once() -> bool {
     xl_shader::emit::set_view_heap_limit(crate::vk::heaps::NULL_SLOT);
     // And view picks go through the heaps' tables of slot indices (or not).
     xl_shader::emit::set_slot_index(crate::vk::heaps::slot_index_setting());
+    // The title's descriptor table fills, detoured once it is loaded.
+    crate::vk::tablefill::register();
     let gpu = match xl_vk::gpu() {
         Ok(g) => g,
         Err(e) => {

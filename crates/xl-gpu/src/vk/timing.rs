@@ -194,6 +194,16 @@ pub(crate) fn presync(d: Duration, slots: u32) {
     PRESYNC_SLOTS.fetch_add(u64::from(slots), Relaxed);
 }
 
+/// Time spent mirroring descriptor tables on the title's threads as they
+/// are filled (`heaps::table_filled`), and the slots that changed.
+static FILLED: AtomicU64 = AtomicU64::new(0);
+static FILLED_SLOTS: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn fill_mirrored(d: Duration, slots: u32) {
+    FILLED.fetch_add(d.as_nanos() as u64, Relaxed);
+    FILLED_SLOTS.fetch_add(u64::from(slots), Relaxed);
+}
+
 pub(crate) fn lane_run(d: Duration) {
     LANE_RUNS.fetch_add(d.as_nanos() as u64, Relaxed);
 }
@@ -482,7 +492,7 @@ pub(crate) fn frame() {
         let per = |a: &AtomicU64| a.swap(0, Relaxed) as f64 / 1e6 / (*frames).max(1) as f64;
         let (calls, held) = (per(&TITLE_CALLS), per(&HELD));
         let (fences, fence_count) = (per(&FENCE_WAITS), FENCE_WAIT_COUNT.swap(0, Relaxed) as f64 / f);
-        tracing::info!(target: "fps", "title thread per frame (ms): in our calls {calls:.2}, of that held for the lane {held:.2}, lane {}, fences asked for to set {fences:.2} x{fence_count:.1}, lane thread busy {:.2}, slots mirrored ahead {:.2} x{:.0}", if super::lane::deferring() { "on" } else { "off" }, per(&LANE_RUNS), per(&PRESYNC), PRESYNC_SLOTS.swap(0, Relaxed) as f64 / f);
+        tracing::info!(target: "fps", "title thread per frame (ms): in our calls {calls:.2}, of that held for the lane {held:.2}, lane {}, fences asked for to set {fences:.2} x{fence_count:.1}, lane thread busy {:.2}, slots mirrored ahead {:.2} x{:.0}, at table fills {:.2} x{:.0} ({} of {} fills)", if super::lane::deferring() { "on" } else { "off" }, per(&LANE_RUNS), per(&PRESYNC), PRESYNC_SLOTS.swap(0, Relaxed) as f64 / f, per(&FILLED), FILLED_SLOTS.swap(0, Relaxed) as f64 / f, super::tablefill::MIRRORED.swap(0, Relaxed), super::tablefill::SEEN.swap(0, Relaxed));
         tracing::info!(target: "fps", "{}", title_calls_line(*frames, calls, held));
         tracing::info!(target: "fps", "vulkan parts per frame: {}", parts_line(*frames));
         if let Some(card) = super::cache::line() {
