@@ -218,7 +218,7 @@ pub extern "win64" fn DisassociateCurrentThreadFromCallback(_inst: usize) {}
 pub extern "win64" fn FreeLibraryWhenCallbackReturns(_inst: usize, _module: usize) {}
 
 pub extern "win64" fn SetEventWhenCallbackReturns(_inst: usize, ev: usize) {
-    super::sync::SetEvent(ev);
+    super::sync::signalling_as(crate::handles::Source::Pool, || super::sync::SetEvent(ev));
 }
 
 pub extern "win64" fn CreateThreadpool(_r: usize) -> usize {

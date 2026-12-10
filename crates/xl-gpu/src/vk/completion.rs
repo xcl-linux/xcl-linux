@@ -17,7 +17,7 @@ static MOVED: Condvar = Condvar::new();
 /// every submission made before it.
 pub(crate) fn signal(fence: This, value: u64) {
     let Some(gpu) = super::gpu() else {
-        crate::fence::signal(fence, value);
+        gpu_set(fence, value);
         return;
     };
     let target = super::record::submitted();
@@ -25,7 +25,7 @@ pub(crate) fn signal(fence: This, value: u64) {
     if line.is_empty() && super::record::completed(gpu) >= target {
         // Set under the line's lock: the follower sets what it took from
         // the line under it too, so an older value cannot land after this.
-        crate::fence::signal(fence, value);
+        gpu_set(fence, value);
         return;
     }
     line.push_back((target, fence as usize, value));
@@ -38,6 +38,12 @@ pub(crate) fn signal(fence: This, value: u64) {
 #[cfg(test)]
 pub(crate) fn waiting() -> usize {
     LINE.lock().unwrap_or_else(|e| e.into_inner()).len()
+}
+
+/// Sets `fence` as the GPU's completion (for `XCL_CALL_TIMES=1`'s
+/// breakdown of the title's waits: its events are a GPU fence's).
+fn gpu_set(fence: This, value: u64) {
+    xl_nt::k32::sync::signalling_as(xl_nt::handles::Source::GpuFence, || crate::fence::signal(fence, value));
 }
 
 fn start() {
@@ -67,7 +73,7 @@ fn follow() {
         let mut line = LINE.lock().unwrap_or_else(|e| e.into_inner());
         let n = line.iter().take_while(|(t, ..)| *t <= done).count();
         for (_, fence, value) in line.drain(..n) {
-            crate::fence::signal(fence as This, value);
+            gpu_set(fence as This, value);
         }
         drop(line);
     }

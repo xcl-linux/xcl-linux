@@ -3706,6 +3706,30 @@ fn run_some(gpu: &Gpu, lists: &[&Recording], from: (usize, usize)) -> Result<Par
     })
 }
 
+/// Submits our command buffer `cb` behind everything submitted so far,
+/// the work ahead in front of it (uploads to what it reads), signalling
+/// the next timeline value, which it returns; nothing waits for it (the
+/// textures copied back at a present, `images::write_back_async`).
+pub(crate) fn submit_alone(gpu: &Gpu, cb: vk::CommandBuffer) -> Result<u64> {
+    let ahead = super::ahead::take(gpu);
+    let cbs: Vec<vk::CommandBuffer> = ahead.as_ref().map(super::ahead::Taken::cb).into_iter().chain([cb]).collect();
+    let value;
+    // SAFETY: the queue under its lock, the timeline's values in order.
+    unsafe {
+        let sems = [timeline(gpu)];
+        let q = gpu.queue.lock().unwrap_or_else(|e| e.into_inner());
+        value = SUBMITTED.load(std::sync::atomic::Ordering::Relaxed) + 1;
+        let values = [value];
+        let mut info = vk::TimelineSemaphoreSubmitInfo::default().signal_semaphore_values(&values);
+        gpu.device.queue_submit(*q, &[vk::SubmitInfo::default().command_buffers(&cbs).signal_semaphores(&sems).push_next(&mut info)], vk::Fence::null())?;
+        SUBMITTED.store(value, std::sync::atomic::Ordering::Release);
+    }
+    if let Some(a) = ahead {
+        a.submitted(value);
+    }
+    Ok(value)
+}
+
 /// Submits the work ahead of submissions alone (when something must see
 /// it before the next submission, such as a read back), and waits for it.
 pub(crate) fn flush_ahead(gpu: &Gpu) -> Result<()> {

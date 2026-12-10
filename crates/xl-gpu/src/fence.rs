@@ -100,8 +100,15 @@ extern "win64" fn set_event_on_completion(this: This, value: u64, event: *mut c_
     let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
     #[cfg(not(windows))]
     crate::vk::timing::event(if fence.value.load(Ordering::Acquire) >= value { "title: event asked for a fence value reached, fence, value" } else { "title: event asked for a fence value NOT reached, fence, value" }, this as u64, value);
+    #[cfg(not(windows))]
+    if !event.is_null() {
+        xl_nt::k32::sync::note_fence_event(event as usize);
+    }
     if fence.value.load(Ordering::Acquire) >= value {
         if !event.is_null() {
+            #[cfg(not(windows))]
+            xl_nt::k32::sync::signalling_as(xl_nt::handles::Source::FenceReached, || set_event(event as usize));
+            #[cfg(windows)]
             set_event(event as usize);
         }
         return S_OK;
@@ -215,6 +222,11 @@ pub(crate) fn set(this: This, value: u64) {
 }
 pub(crate) extern "win64" fn signal(this: This, value: u64) -> HRESULT {
     let _called = crate::timeline::span("a fence set");
+    // The title's own `Signal` from the CPU, unless the GPU's completion
+    // calls it (`vk::completion`, which says so first).
+    #[cfg(not(windows))]
+    xl_nt::k32::sync::signalling_as(xl_nt::handles::Source::CpuFence, || set(this, value));
+    #[cfg(windows)]
     set(this, value);
     // A queue may stand at it in the line.
     #[cfg(windows)]

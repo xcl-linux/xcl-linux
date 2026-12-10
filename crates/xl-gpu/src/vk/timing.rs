@@ -56,7 +56,8 @@ pub(crate) enum Spot {
     /// Handing lists to the lane: its lock, and the lists copied.
     HandOff,
     /// Textures copied back into title memory at a present
-    /// (`images::write_back`; a GPU round trip each).
+    /// (`images::write_back`: a GPU round trip, or with
+    /// `XCL_VK_TEXBACK_ASYNC` on, the copies recorded and submitted).
     WriteBack,
     /// Of the present: the swapchain image acquired.
     Acquire,
@@ -466,6 +467,9 @@ pub(crate) fn frame() {
         tracing::info!(target: "fps", "vulkan parts per frame: {}", parts_line(*frames));
         if let Some(card) = super::cache::line() {
             tracing::info!(target: "fps", "vulkan {card}");
+        }
+        if let Some(back) = super::images::texback_line(*frames) {
+            tracing::info!(target: "fps", "{back}");
         }
         if counts_on() {
             tracing::info!(target: "fps", "vulkan counts per frame: {}", counts_line(*frames));

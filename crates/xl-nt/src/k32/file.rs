@@ -157,7 +157,7 @@ unsafe fn transfer(h: usize, buf: usize, n: u32, done_out: *mut u32, ov: *mut Ov
         o.internal = 0;
         o.internal_high = done as u64;
         if o.event != 0 {
-            super::sync::SetEvent(o.event & !1);
+            super::sync::signalling_as(crate::handles::Source::Io, || super::sync::SetEvent(o.event & !1));
         }
     }
     1

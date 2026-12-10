@@ -282,6 +282,88 @@ pub fn wrap(name: &str, target: usize) -> usize {
 /// The graphics layer: this thread presents (its calls are the frame's).
 pub fn this_thread_presents() {
     MAIN.with(|m| m.set(true));
+    PRESENTER.store(crate::thread::current_tid(), Relaxed);
+}
+
+/// The thread that presents (0: none yet).
+static PRESENTER: AtomicU64 = AtomicU64::new(0);
+
+/// The title's `WaitForSingleObject` calls broken down by what they waited
+/// for (the object's kind, whether it is an event a GPU fence sets) and who
+/// signalled it last (the title's thread, a GPU fence, file I/O...), on the
+/// presenting thread and on all: what the title's frame waits for. Only
+/// with `XCL_CALL_TIMES=1` (a lock and a hash per wait).
+pub mod waits {
+    use super::{MAIN, PRESENTER, Relaxed};
+    use crate::handles::Source;
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    /// What a wait waited for.
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+    pub struct Key {
+        pub kind: &'static str,
+        /// An event the title asked a GPU fence to set.
+        pub fence: bool,
+        /// Who signalled it last (a thread's end: `Nobody`, `by` the thread).
+        pub source: Source,
+        pub by: u64,
+        pub timed_out: bool,
+    }
+
+    /// (calls, ns) on all threads, then on the presenting thread.
+    static TABLE: Mutex<Option<HashMap<Key, [u64; 4]>>> = Mutex::new(None);
+
+    pub fn add(key: Key, d: Duration) {
+        let ns = d.as_nanos() as u64;
+        let main = MAIN.with(std::cell::Cell::get);
+        let mut t = TABLE.lock().unwrap_or_else(|e| e.into_inner());
+        let e = t.get_or_insert_with(HashMap::new).entry(key).or_default();
+        e[0] += 1;
+        e[1] += ns;
+        if main {
+            e[2] += 1;
+            e[3] += ns;
+        }
+    }
+
+    /// How a key reads in the log.
+    pub fn label(k: &Key, presenter: u64) -> String {
+        let who = |tid: u64| if tid != 0 && tid == presenter { "the presenting thread".to_string() } else { format!("t{tid}") };
+        let mut s = String::from(k.kind);
+        if k.fence {
+            s.push_str(" for a GPU fence");
+        }
+        if k.kind == "thread's end" {
+            s.push_str(&format!(" of {}", who(k.by)));
+        } else {
+            match k.source {
+                Source::Nobody if k.kind.starts_with("event") || k.kind == "semaphore" || k.kind == "mutex" => s.push_str(", never signalled"),
+                Source::Nobody => {}
+                Source::Title => s.push_str(&format!(", set by the title on {}", who(k.by))),
+                other => s.push_str(&format!(", set by {} on {}", other.name(), who(k.by))),
+            }
+        }
+        if k.timed_out {
+            s.push_str(", timed out");
+        }
+        s
+    }
+
+    /// The breakdown per frame of `f` frames (the top entries by time on
+    /// the presenting thread, then on all threads); the table starts again.
+    pub fn lines(f: f64) -> Vec<String> {
+        let Some(t) = TABLE.lock().unwrap_or_else(|e| e.into_inner()).take() else { return Vec::new() };
+        let presenter = PRESENTER.load(Relaxed);
+        let ms = |ns: u64| ns as f64 / 1e6 / f;
+        let mut rows: Vec<(Key, [u64; 4])> = t.into_iter().collect();
+        rows.sort_by(|a, b| b.1[3].cmp(&a.1[3]));
+        let main: Vec<String> = rows.iter().filter(|r| r.1[2] != 0).take(10).map(|(k, v)| format!("{} {:.2} ms x{:.1}", label(k, presenter), ms(v[3]), v[2] as f64 / f)).collect();
+        rows.sort_by(|a, b| b.1[1].cmp(&a.1[1]));
+        let all: Vec<String> = rows.iter().take(12).map(|(k, v)| format!("{} {:.2} ms x{:.1}", label(k, presenter), ms(v[1]), v[0] as f64 / f)).collect();
+        vec![format!("waits by object, presenting thread: {}", main.join("; ")), format!("waits by object, all threads: {}", all.join("; "))]
+    }
 }
 
 /// At each present: every `XCL_CALL_TIMES_EVERY` seconds, the table's
@@ -336,6 +418,7 @@ pub fn report(frames: u64, elapsed: Duration) -> Vec<String> {
     rows.sort_by(|a, b| b.2.cmp(&a.2));
     let top: Vec<String> = rows.iter().take(15).map(|r| row(r, false)).collect();
     out.push(format!("call times, all threads: {}", top.join(", ")));
+    out.extend(waits::lines(f));
     out
 }
 
@@ -357,6 +440,36 @@ mod tests {
         let (one, outer) = pop(&mut s, 0x9000).unwrap();
         assert_eq!((one.index, one.ret, outer, s.len()), (1, 0x1001, true, 0));
         assert!(pop(&mut s, 0x9000).is_none());
+    }
+
+    /// Waits are told by what they waited for and who signalled it, the
+    /// presenting thread's apart, per frame.
+    #[test]
+    fn waits_break_down_by_object_and_signaller() {
+        use crate::handles::Source;
+        use waits::Key;
+        let fence = Key { kind: "event (auto)", fence: true, source: Source::GpuFence, by: 77, timed_out: false };
+        let worker = Key { kind: "event (auto)", fence: false, source: Source::Title, by: 4242, timed_out: false };
+        let end = Key { kind: "thread's end", fence: false, source: Source::Nobody, by: 99, timed_out: false };
+        assert_eq!(waits::label(&fence, 1), "event (auto) for a GPU fence, set by a GPU fence on t77");
+        assert_eq!(waits::label(&worker, 4242), "event (auto), set by the title on the presenting thread");
+        assert_eq!(waits::label(&end, 1), "thread's end of t99");
+        let never = Key { kind: "semaphore", fence: false, source: Source::Nobody, by: 0, timed_out: true };
+        assert_eq!(waits::label(&never, 1), "semaphore, never signalled, timed out");
+        std::thread::spawn(move || {
+            MAIN.with(|m| m.set(true));
+            waits::add(fence, Duration::from_millis(30));
+            waits::add(fence, Duration::from_millis(10));
+        })
+        .join()
+        .unwrap();
+        std::thread::spawn(move || waits::add(worker, Duration::from_millis(8))).join().unwrap();
+        let lines = waits::lines(2.0);
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].contains("for a GPU fence, set by a GPU fence on t77 20.00 ms x1.0"), "{}", lines[0]);
+        assert!(!lines[0].contains("t4242"), "not on the presenting thread: {}", lines[0]);
+        assert!(lines[1].contains("on t4242 4.00 ms x0.5"), "{}", lines[1]);
+        assert!(waits::lines(1.0).is_empty(), "the table starts again");
     }
 
     #[test]

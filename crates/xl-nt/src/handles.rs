@@ -37,6 +37,68 @@ pub enum Object {
 pub struct WaitObj {
     pub state: Mutex<()>,
     pub kind: std::cell::UnsafeCell<Waitable>,
+    /// With `XCL_CALL_TIMES=1`: who signalled it last ([`Source`] in the
+    /// top byte, the thread id below; 0: nobody yet), for the breakdown
+    /// of the title's waits ([`crate::calltimes::waits`]).
+    pub signalled_by: std::sync::atomic::AtomicU64,
+    /// With `XCL_CALL_TIMES=1`: an event the title asked a GPU fence to set
+    /// (`SetEventOnCompletion`).
+    pub fence_event: std::sync::atomic::AtomicBool,
+}
+
+/// Who signals a waitable (`XCL_CALL_TIMES=1`): the title's own call, or
+/// one of ours on its behalf.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[repr(u8)]
+pub enum Source {
+    Nobody = 0,
+    /// The title's `SetEvent`, `ReleaseSemaphore`, `ReleaseMutex`.
+    Title = 1,
+    /// A GPU fence, once the GPU ran the work before the queue's signal.
+    GpuFence = 2,
+    /// A fence the title set from the CPU (`ID3D12Fence::Signal`).
+    CpuFence = 3,
+    /// `SetEventOnCompletion` for a value the fence had reached already.
+    FenceReached = 4,
+    /// A file read or write done (its `OVERLAPPED` event).
+    Io = 5,
+    /// A thread pool callback returning (`SetEventWhenCallbackReturns`).
+    Pool = 6,
+}
+
+impl Source {
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Source::Title,
+            2 => Source::GpuFence,
+            3 => Source::CpuFence,
+            4 => Source::FenceReached,
+            5 => Source::Io,
+            6 => Source::Pool,
+            _ => Source::Nobody,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Source::Nobody => "nobody yet",
+            Source::Title => "the title",
+            Source::GpuFence => "a GPU fence",
+            Source::CpuFence => "a fence set by the CPU",
+            Source::FenceReached => "a fence already there",
+            Source::Io => "file I/O",
+            Source::Pool => "a pool callback",
+        }
+    }
+}
+
+/// [`WaitObj::signalled_by`]'s packing.
+pub fn pack_signaller(source: Source, tid: u64) -> u64 {
+    (source as u64) << 56 | (tid & ((1 << 56) - 1))
+}
+
+pub fn unpack_signaller(v: u64) -> (Source, u64) {
+    (Source::from_u8((v >> 56) as u8), v & ((1 << 56) - 1))
 }
 // SAFETY: `kind` is only touched with the dispatcher lock held.
 unsafe impl Sync for WaitObj {}
@@ -45,7 +107,12 @@ unsafe impl Send for WaitObj {}
 
 impl WaitObj {
     pub fn new(kind: Waitable) -> Arc<Self> {
-        Arc::new(WaitObj { state: Mutex::new(()), kind: std::cell::UnsafeCell::new(kind) })
+        Arc::new(WaitObj {
+            state: Mutex::new(()),
+            kind: std::cell::UnsafeCell::new(kind),
+            signalled_by: std::sync::atomic::AtomicU64::new(0),
+            fence_event: std::sync::atomic::AtomicBool::new(false),
+        })
     }
     /// # Safety
     /// Only with the dispatcher lock held.

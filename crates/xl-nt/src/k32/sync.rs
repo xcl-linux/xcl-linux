@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::handles::{self, Object, WaitObj, Waitable, INFINITE, WAIT_FAILED, WAIT_TIMEOUT};
+use crate::handles::{self, Object, Source, WaitObj, Waitable, INFINITE, WAIT_FAILED, WAIT_TIMEOUT};
 use crate::teb::set_last_error;
 
 const ERROR_TIMEOUT: u32 = 1460;
@@ -571,7 +571,46 @@ fn signal_waitable<R>(h: usize, f: impl FnOnce(&mut Waitable) -> Option<R>) -> O
             handles::dump::signalled(&w);
         }
     }
+    if r.is_some() && crate::calltimes::on() {
+        if let Some(w) = handles::waitable(h) {
+            let who = SIGNALLING_AS.with(std::cell::Cell::get);
+            w.signalled_by.store(handles::pack_signaller(who, crate::thread::current_tid()), Ordering::Relaxed);
+        }
+    }
     r
+}
+
+thread_local! {
+    /// Who this thread signals as ([`signalling_as`]); the title by default.
+    static SIGNALLING_AS: std::cell::Cell<Source> = const { std::cell::Cell::new(Source::Title) };
+}
+
+/// Runs `f` with the signals it makes counted as `who`'s
+/// (`XCL_CALL_TIMES=1`'s breakdown of waits), unless an outer call named
+/// someone already (a GPU fence's completion setting the fence's events).
+pub fn signalling_as<R>(who: Source, f: impl FnOnce() -> R) -> R {
+    if !crate::calltimes::on() {
+        return f();
+    }
+    let before = SIGNALLING_AS.with(|c| {
+        let b = c.get();
+        if b == Source::Title {
+            c.set(who);
+        }
+        b
+    });
+    let r = f();
+    SIGNALLING_AS.with(|c| c.set(before));
+    r
+}
+
+/// `XCL_CALL_TIMES=1`: event `h` is one the title asked a GPU fence to set.
+pub fn note_fence_event(h: usize) {
+    if crate::calltimes::on()
+        && let Some(w) = handles::waitable(h)
+    {
+        w.fence_event.store(true, Ordering::Relaxed);
+    }
 }
 
 pub extern "win64" fn SetEvent(h: usize) -> u32 {
@@ -689,11 +728,53 @@ fn wait_handles(hs: &[usize], all: bool, ms: u32) -> u32 {
 }
 
 pub extern "win64" fn WaitForSingleObject(h: usize, ms: u32) -> u32 {
-    wait_handles(&[h], false, ms)
+    wait_one(h, ms)
 }
 
 pub extern "win64" fn WaitForSingleObjectEx(h: usize, ms: u32, _alertable: u32) -> u32 {
-    wait_handles(&[h], false, ms)
+    wait_one(h, ms)
+}
+
+/// A wait for one handle; with `XCL_CALL_TIMES=1` its time is charged to
+/// what it waited for ([`crate::calltimes::waits`]).
+fn wait_one(h: usize, ms: u32) -> u32 {
+    if !crate::calltimes::on() {
+        return wait_handles(&[h], false, ms);
+    }
+    let began = Instant::now();
+    let r = wait_handles(&[h], false, ms);
+    let took = began.elapsed();
+    crate::calltimes::waits::add(wait_key(h, r), took);
+    r
+}
+
+/// What a wait for `h` that returned `r` waited for, and who signalled it.
+fn wait_key(h: usize, r: u32) -> crate::calltimes::waits::Key {
+    use crate::calltimes::waits::Key;
+    let timed_out = r == WAIT_TIMEOUT;
+    let Some(w) = handles::waitable(h) else {
+        let kind = if r == WAIT_FAILED { "a bad handle" } else { "a file or other handle" };
+        return Key { kind, fence: false, source: Source::Nobody, by: 0, timed_out };
+    };
+    let (kind, thread) = {
+        let _g = handles::lock();
+        // SAFETY: dispatcher lock held.
+        match unsafe { w.kind() } {
+            Waitable::Event { manual: true, .. } => ("event (manual)", None),
+            Waitable::Event { manual: false, .. } => ("event (auto)", None),
+            Waitable::Semaphore { .. } => ("semaphore", None),
+            Waitable::Mutex { .. } => ("mutex", None),
+            Waitable::Thread { tid, .. } => ("thread's end", Some(*tid)),
+        }
+    };
+    let fence = w.fence_event.load(Ordering::Relaxed);
+    match thread {
+        Some(tid) => Key { kind, fence, source: Source::Nobody, by: tid, timed_out },
+        None => {
+            let (source, by) = handles::unpack_signaller(w.signalled_by.load(Ordering::Relaxed));
+            Key { kind, fence, source, by, timed_out }
+        }
+    }
 }
 
 pub extern "win64" fn WaitForMultipleObjects(n: u32, hs: *const usize, all: u32, ms: u32) -> u32 {
