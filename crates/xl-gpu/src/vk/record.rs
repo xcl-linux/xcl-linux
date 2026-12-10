@@ -705,6 +705,9 @@ struct Replay<'a> {
     clamped_dispatches: std::collections::VecDeque<Result<u64, &'static str>>,
     /// Commands of the list before this index are covered by `clamped_dispatches`.
     dispatch_until: usize,
+    /// The next indirect draw takes this many more records of `clamped`
+    /// with it, this many bytes apart ([`super::merge`]).
+    merge: Option<(u32, u32)>,
     /// Vertex views over a piece's end copied into the ring this
     /// submission: (title address, bytes, ring buffer, offset) by slot.
     staged: [Option<(u64, u32, vk::Buffer, u64)>; VERTEX_TABLE_ENTRIES as usize],
@@ -1569,6 +1572,42 @@ impl Replay<'_> {
             self.sent = Sent::default();
         }
         *(if dispatches { &mut self.clamped_dispatches } else { &mut self.clamped }) = out;
+    }
+
+    /// Plans the merge of the indirect draw `cmds[at]` with those after
+    /// it ([`super::merge`]): where the main loop goes on, after the state
+    /// between them (which changes nothing a draw sees) is applied.
+    fn merge_from(&mut self, cmds: &[Cmd], at: usize) -> Option<usize> {
+        let most = super::merge::MOST.min(self.gpu.properties.limits.max_draw_indirect_count);
+        let m = super::merge::plan(cmds, at, self.clamp_until, &self.clamped, most, |c| self.keeps_draw(c))?;
+        for c in &cmds[at + 1..m.end] {
+            if !matches!(c, Cmd::Indirect { .. }) {
+                self.run(c);
+            }
+        }
+        self.merge = Some((m.extra, m.stride));
+        Some(m.end)
+    }
+
+    /// Whether `c` leaves what a draw sees as it is: state set to what it
+    /// is, or roots of the compute side.
+    fn keeps_draw(&self, c: &Cmd) -> bool {
+        let g = &self.graphics;
+        match c {
+            Cmd::Table { compute: true, .. } | Cmd::Constants { compute: true, .. } | Cmd::RootView { compute: true, .. } => true,
+            Cmd::Pipeline(p) => *p == self.pipeline && self.quad.is_none(),
+            Cmd::QuadMask(m) => self.quad == Some(*m),
+            Cmd::Table { slot, handle, .. } => g.tables.get(slot) == Some(handle),
+            Cmd::Constants { slot, offset, values, .. } => g.constants.get(slot).and_then(|c| c.get(*offset as usize..*offset as usize + values.len())) == Some(&values[..]),
+            Cmd::RootView { slot, address, .. } => g.views.get(slot) == Some(address),
+            Cmd::Topology(t) => *t == self.topology,
+            Cmd::BlendFactor(b) => b.map(f32::to_bits) == self.blend.map(f32::to_bits),
+            Cmd::StencilRef(s) => *s == self.stencil,
+            Cmd::DepthBounds(a, b) => (a.to_bits(), b.to_bits()) == (self.bounds.0.to_bits(), self.bounds.1.to_bits()),
+            Cmd::Index { address, size, format } => self.index == Some((*address, *size, *format)),
+            Cmd::Vertex { start, views } => views.iter().enumerate().all(|(i, v)| self.vertex.get(*start as usize + i).is_none_or(|s| s == v)),
+            _ => false,
+        }
     }
 
     fn between(&mut self) {
@@ -2511,6 +2550,14 @@ impl Replay<'_> {
         // Taken before anything returns: the run's records go in order.
         let pre = if kind != 2 { self.clamped.pop_front() } else { self.clamped_dispatches.pop_front() };
         let batched = pre.is_some();
+        // The records of the draws merged into this one ([`super::merge`]),
+        // taken with it whatever becomes of it.
+        let merged = self.merge.take().filter(|_| kind != 2);
+        if let Some((extra, _)) = merged {
+            self.clamped.drain(..(extra as usize).min(self.clamped.len()));
+            self.dropped += u64::from(extra);
+            super::timing::counted("indirect draws merged", extra);
+        }
         if crate::pipeline::is_builder(self.pipeline as crate::object::This) {
             super::once(&format!("builder indirect {kind}"), format_args!("vulkan: the structure builder runs an indirect command of kind {kind} (stride {stride}, max {max})"));
         }
@@ -2553,6 +2600,14 @@ impl Replay<'_> {
         let buffer = self.ring.buffer.buffer;
         let offset = dst - self.ring.address;
         let step = words * 4;
+        // Drawn: the merged ones are not dropped after all.
+        let (max, step) = match merged {
+            Some((extra, stride)) => {
+                self.dropped -= u64::from(extra);
+                (1 + extra, stride)
+            }
+            None => (max, step),
+        };
         match kind {
             2 => {
                 let Some(pipe) = self.pipe(true) else {
@@ -3794,6 +3849,7 @@ fn run_some(gpu: &Gpu, lists: &[&Recording], from: (usize, usize), hold: bool) -
             clamp_until: 0,
             clamped_dispatches: std::collections::VecDeque::new(),
             dispatch_until: 0,
+            merge: None,
             staged: [None; VERTEX_TABLE_ENTRIES as usize],
             title_writes: Vec::new(),
             value_writes: std::mem::take(&mut value_writes),
@@ -3808,12 +3864,18 @@ fn run_some(gpu: &Gpu, lists: &[&Recording], from: (usize, usize), hold: bool) -
                 tracing::info!("vulkan: a list:\n  {}", lines.join("\n  "));
             }
         }
+        // Commands before this one were drawn with an indirect draw before
+        // them ([`super::merge`]).
+        let mut merged_to = 0;
         for (ci, c) in list.cmds.iter().enumerate() {
             if li == from.0 && ci < from.1 {
                 // Before where this part starts: state only.
                 if !is_work(c) {
                     replay.run(c);
                 }
+                continue;
+            }
+            if ci < merged_to {
                 continue;
             }
             if let Cmd::WaitValue { address, comparison, reference, wide } = c {
@@ -3860,6 +3922,14 @@ fn run_some(gpu: &Gpu, lists: &[&Recording], from: (usize, usize), hold: bool) -
             };
             if !sync_on.is_empty() && !sync_hit && matches!(kind, Some("draw" | "dispatch" | "mesh" | "indirect")) {
                 sync_hit = sync_names(&sync_on, replay.pipeline);
+            }
+            if let Cmd::Indirect { kind: 0 | 1 | 3, .. } = c
+                && ci < replay.clamp_until
+                && super::merge::on()
+                && !each()
+                && let Some(end) = replay.merge_from(&list.cmds, ci)
+            {
+                merged_to = end;
             }
             replay.run(c);
             if let (Some(m), Some(at), Some(kind)) = (&mut marks, mark, kind) {
