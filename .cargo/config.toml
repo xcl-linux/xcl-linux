@@ -1,3 +1,4 @@
 [env]
-# Tests make temporary folders here, not in /tmp.
-TMPDIR = { value = "target/tmp", relative = true }
+# Tests make temporary folders here, not in /tmp: under the git-ignored
+# local folder, where the asset-policy guard allows game-derived data.
+TMPDIR = { value = "local/tmp", relative = true }
