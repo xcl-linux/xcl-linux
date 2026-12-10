@@ -2751,7 +2751,11 @@ pub(crate) fn mirror(gpu: &Gpu, heap: This) -> Option<Arc<VkHeap>> {
         Ok(m) => {
             let m = Arc::new(m);
             all.insert(heap as usize, m.clone());
-            if !m.samplers && m.count >= FILLED_HEAP_LEAST {
+            // Only when the fills are mirrored: else nothing reads it, and
+            // each large heap's mirror (288 MiB of the 4 GiB descriptor
+            // buffers may take) was kept for the run for nothing, the one
+            // before it too once another was made.
+            if !m.samplers && m.count >= FILLED_HEAP_LEAST && super::tablefill::on() {
                 // Kept for the run (a fill may be reading it as another
                 // mirror is made).
                 FILLED_HEAP.store(Arc::into_raw(m.clone()).cast_mut(), std::sync::atomic::Ordering::Release);
