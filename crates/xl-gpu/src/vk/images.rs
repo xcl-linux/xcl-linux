@@ -2589,8 +2589,13 @@ enum TbStat {
     /// texture's memory another texture's since).
     LatePresents,
     Dropped,
+    /// Landings given up because the title memory changed since the copy
+    /// was submitted (the title wrote it, or uses it for other data now),
+    /// or a later copy of the same texture was in flight behind it.
+    Changed,
+    Overtaken,
 }
-const TB_STATS: usize = 12;
+const TB_STATS: usize = 14;
 static TB: [AtomicU64; TB_STATS] = [const { AtomicU64::new(0) }; TB_STATS];
 /// Textures due by kind (width, height, format) since the last line.
 static TB_KINDS: Mutex<Vec<((u32, u32, u32), u64)>> = Mutex::new(Vec::new());
@@ -2643,7 +2648,7 @@ pub(crate) fn texback_line(frames: u64) -> Option<String> {
     let batches = v[TbStat::Batches as usize];
     let latency = if batches == 0 { 0.0 } else { v[TbStat::Latency as usize] as f64 / 1e6 / batches as f64 };
     Some(format!(
-        "texture write-back per frame ({}): {:.1} textures, {:.2} MB [{}]; at presents {:.2} ms (scan {:.2}, flush ahead {:.2}, copies {:.2}, tiling {:.2}); landing thread: GPU wait {:.2} ms, {:.0} batches, {latency:.1} ms from submission to title memory; presents with copies in flight {}, landings given up {}",
+        "texture write-back per frame ({}): {:.1} textures, {:.2} MB [{}]; at presents {:.2} ms (scan {:.2}, flush ahead {:.2}, copies {:.2}, tiling {:.2}); landing thread: GPU wait {:.2} ms, {:.0} batches, {latency:.1} ms from submission to title memory; presents with copies in flight {}, landings given up {} (memory changed since {}, a later copy behind {})",
         if texback_async() { "async" } else { "at the present, waiting for the GPU" },
         v[TbStat::Count as usize] as f64 / f,
         v[TbStat::Bytes as usize] as f64 / 1e6 / f,
@@ -2657,6 +2662,8 @@ pub(crate) fn texback_line(frames: u64) -> Option<String> {
         batches,
         v[TbStat::LatePresents as usize],
         v[TbStat::Dropped as usize],
+        v[TbStat::Changed as usize],
+        v[TbStat::Overtaken as usize],
     ))
 }
 
@@ -2669,6 +2676,10 @@ struct Back {
     bytes: usize,
     /// Where its texels are in the batch's buffer.
     offset: u64,
+    /// Its first mip's title memory as it was when the copy was submitted
+    /// (`None`: `XEL_VK_TEXBACK_GUARD=0`): landed only over the same bytes
+    /// ([`tile_over`]).
+    before: Option<Vec<u8>>,
 }
 
 /// The copies of a present, submitted with timeline `value`: landed in
@@ -2711,7 +2722,7 @@ fn write_back_async(gpu: &Gpu, due: &[(Arc<Image>, u64, ResourceDesc)]) -> Resul
         let offset = total.next_multiple_of(256);
         total = offset + bytes as u64;
         copies.push((image.image, copy.buffer_offset(offset)));
-        backs.push(Back { image: image.clone(), va: *va, texture, row, bytes, offset });
+        backs.push(Back { image: image.clone(), va: *va, texture, row, bytes, offset, before: None });
     }
     if backs.is_empty() {
         return Ok(());
@@ -2760,8 +2771,19 @@ fn write_back_async(gpu: &Gpu, due: &[(Arc<Image>, u64, ResourceDesc)]) -> Resul
         }
     };
     tb_add(TbStat::Copy, recording);
+    // What the title memory holds now, taken under the queue's lock (which
+    // the landing thread holds while it lands): either after an earlier
+    // batch of the same texture landed, or with that batch still queued
+    // in front of this one, where it is not landed ([`landing`]).
+    let mut q = LANDING.lock().unwrap_or_else(|e| e.into_inner());
+    if texback_guard() {
+        for back in &mut backs {
+            back.before = Some(title_bytes(&back.texture, back.va));
+        }
+    }
     TEXBACK_IN_FLIGHT.fetch_add(1, Ordering::AcqRel);
-    LANDING.lock().unwrap_or_else(|e| e.into_inner()).push_back(Batch { value, pool, host, backs, sent: std::time::Instant::now() });
+    q.push_back(Batch { value, pool, host, backs, sent: std::time::Instant::now() });
+    drop(q);
     start_landing();
     LANDING_MOVED.notify_all();
     Ok(())
@@ -2788,10 +2810,14 @@ fn landing() {
         let waited = std::time::Instant::now();
         super::record::wait_for(gpu, value);
         tb_add(TbStat::LandWait, waited);
-        let Some(batch) = LANDING.lock().unwrap_or_else(|e| e.into_inner()).pop_front() else { continue };
-        land(gpu, batch);
+        // Landed under the lock: a present takes its snapshots of title
+        // memory either before (this batch then sees the later one queued)
+        // or after.
+        let mut q = LANDING.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(batch) = q.pop_front() else { continue };
+        let later: std::collections::HashSet<u64> = q.iter().flat_map(|b| b.backs.iter().map(|x| x.va)).collect();
+        land(gpu, batch, &later);
         // Under the lock, so a waiter is either before its check or waiting.
-        let q = LANDING.lock().unwrap_or_else(|e| e.into_inner());
         TEXBACK_IN_FLIGHT.fetch_sub(1, Ordering::AcqRel);
         drop(q);
         LANDING_MOVED.notify_all();
@@ -2801,17 +2827,27 @@ fn landing() {
 /// Tiles the texels of `batch` (run by the GPU) into title memory, and
 /// frees what it holds. A texture whose memory a later texture has taken
 /// since ([`supersede_under`]) is left alone: that memory is no longer its.
-fn land(gpu: &Gpu, batch: Batch) {
+/// So is one whose memory changed since the copy was submitted (the title
+/// wrote it, or released the texture and holds other data there: stale
+/// texels would land over it), and one a later batch (`later`, by
+/// address) copies again.
+fn land(gpu: &Gpu, batch: Batch, later: &std::collections::HashSet<u64>) {
     let tiling = std::time::Instant::now();
     for back in &batch.backs {
         if back.image.superseded.load(Ordering::Relaxed) || back.image.replaced.load(Ordering::Relaxed) {
             TB[TbStat::Dropped as usize].fetch_add(1, Ordering::Relaxed);
             continue;
         }
+        if back.before.is_some() && later.contains(&back.va) {
+            TB[TbStat::Overtaken as usize].fetch_add(1, Ordering::Relaxed);
+            continue;
+        }
         // SAFETY: the mapping holds every back's bytes at its offset; the
         // GPU has run the copies (the batch's value reached).
         let linear = unsafe { std::slice::from_raw_parts(batch.host.ptr.add(back.offset as usize), back.bytes) };
-        tile_into_title(&back.texture, back.va, linear, back.row, back.bytes);
+        if !tile_over(&back.texture, back.va, linear, back.row, back.bytes, back.before.as_deref()) {
+            TB[TbStat::Changed as usize].fetch_add(1, Ordering::Relaxed);
+        }
     }
     tb_add(TbStat::Tile, tiling);
     TB[TbStat::Latency as usize].fetch_add(batch.sent.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -2832,6 +2868,71 @@ fn tile_into_title(texture: &xl_formats::texture::Texture, va: u64, linear: &[u8
     if layout.tile(&mut tiled, 0, 0, linear, row, bytes).is_ok() {
         crate::host::write_from(at as *mut u8, &tiled);
     }
+}
+
+/// `XEL_VK_TEXBACK_GUARD=0`: textures copied back asynchronously land
+/// whatever the title did to their memory meanwhile, as before. Otherwise
+/// the memory is taken at the present and a texture lands only if it still
+/// holds the same bytes ([`tile_over`]).
+fn texback_guard() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("XEL_VK_TEXBACK_GUARD").map_or(true, |v| v.trim() != "0"))
+}
+
+/// The title memory `texture`'s first plane is tiled into at `va`.
+fn title_bytes(texture: &xl_formats::texture::Texture, va: u64) -> Vec<u8> {
+    let Some(plane) = texture.planes.first() else { return Vec::new() };
+    let mut out = vec![0u8; plane.layout.size as usize];
+    read_title(va + plane.offset, &mut out);
+    out
+}
+
+/// [`tile_into_title`] for a texture copied back asynchronously: nothing
+/// is written unless the memory still holds `before` (what it held when
+/// the copy was submitted), and then only the bytes the texels change.
+/// False when the memory changed (not landed).
+fn tile_over(texture: &xl_formats::texture::Texture, va: u64, linear: &[u8], row: usize, bytes: usize, before: Option<&[u8]>) -> bool {
+    let Some(plane) = texture.planes.first() else { return true };
+    let layout = &plane.layout;
+    let at = va + plane.offset;
+    let mut now = vec![0u8; layout.size as usize];
+    read_title(at, &mut now);
+    let mut tiled = now.clone();
+    if layout.tile(&mut tiled, 0, 0, linear, row, bytes).is_err() {
+        return true;
+    }
+    let Some(runs) = landing_writes(before, &now, &tiled) else { return false };
+    for (s, e) in runs {
+        crate::host::write_from((at as usize + s) as *mut u8, &tiled[s..e]);
+    }
+    true
+}
+
+/// The byte ranges to write to turn title memory holding `now` into
+/// `tiled`: those that differ, runs closer than 64 bytes joined. `None`
+/// when `now` is not `before` (the memory changed since it was taken).
+fn landing_writes(before: Option<&[u8]>, now: &[u8], tiled: &[u8]) -> Option<Vec<(usize, usize)>> {
+    if before.is_some_and(|b| b != now) {
+        return None;
+    }
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0;
+    let n = now.len().min(tiled.len());
+    while i < n {
+        if now[i] == tiled[i] {
+            i += 1;
+            continue;
+        }
+        let s = i;
+        while i < n && now[i] != tiled[i] {
+            i += 1;
+        }
+        match runs.last_mut() {
+            Some(last) if s - last.1 < 64 => last.1 = i,
+            _ => runs.push((s, i)),
+        }
+    }
+    Some(runs)
 }
 
 /// Waits until every batch copied back asynchronously has landed (tests).
@@ -3386,6 +3487,37 @@ mod tests {
         write_back_async(gpu, &[(images[2].clone(), room5, desc)]).expect("submitted");
         texback_settle();
         assert!(mem(5).iter().all(|&b| b == 0), "superseded: left alone");
+        // Memory the title changed since the copy was submitted (released
+        // and used for other data) is left alone: no stale texels over it.
+        let texture = crate::resource::texture_layout(&desc).expect("a layout");
+        let room4 = va + (4 * room) as u64;
+        let before = title_bytes(&texture, room4);
+        let mut linear = vec![0u8; 64 * 64 * 8];
+        linear.iter_mut().enumerate().for_each(|(i, b)| *b = i as u8 | 1);
+        // SAFETY: committed title memory; the title's "pointers" now.
+        unsafe { std::ptr::write_bytes(room4 as *mut u8, 0x5a, size) };
+        assert!(!tile_over(&texture, room4, &linear, 64 * 8, linear.len(), Some(&before)), "changed: not landed");
+        assert!(mem(4).iter().all(|&b| b == 0x5a), "the title's data kept");
+        let before = title_bytes(&texture, room4);
+        assert!(tile_over(&texture, room4, &linear, 64 * 8, linear.len(), Some(&before)), "unchanged: landed");
+        assert!(mem(4).iter().any(|&b| b != 0x5a), "landed");
+    }
+
+    /// Only the bytes the texels change are written, and nothing when the
+    /// memory is not what it was when the copy was submitted.
+    #[test]
+    fn a_landing_writes_only_changed_bytes_of_unchanged_memory() {
+        let now = vec![0u8; 512];
+        let mut tiled = now.clone();
+        tiled[10] = 1;
+        tiled[40] = 1;
+        tiled[300..310].fill(7);
+        assert_eq!(landing_writes(Some(&now), &now, &tiled), Some(vec![(10, 41), (300, 310)]));
+        assert_eq!(landing_writes(None, &now, &tiled), Some(vec![(10, 41), (300, 310)]));
+        assert_eq!(landing_writes(Some(&now), &now, &now), Some(vec![]));
+        let mut changed = now.clone();
+        changed[200] = 9;
+        assert_eq!(landing_writes(Some(&changed), &now, &tiled), None, "the title wrote it since");
     }
 
     /// The per-second line tells textures, megabytes and kinds per frame,

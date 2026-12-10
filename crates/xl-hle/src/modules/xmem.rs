@@ -41,6 +41,27 @@ fn address_range(flags: u64) -> (usize, usize) {
     (um::HIGH, ((1usize << bits) - 1).min(um::SPACE.1))
 }
 
+/// `XEL_XMEM_PACK=1`: the title's reservations above 4 GiB placed after
+/// the highest one made so far (as a bottom-up allocator would), not in
+/// the first hole from 4 GiB: its heaps stay within 4 GiB of each other.
+/// The title keeps 32-bit offsets from its game heap's base (0xd80400000
+/// in run 1544) to objects it allocates; one allocated in a heap placed
+/// below that base (0x124700000, in a hole under the image) gives a wrong
+/// pointer (crash at +0x2b985e4). Off: first fit, as before.
+fn xmem_pack() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("XEL_XMEM_PACK").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// The end of the highest reservation above 4 GiB made ([`xmem_pack`]).
+static PACK_FLOOR: AtomicUsize = AtomicUsize::new(0);
+
+/// Where a reservation in `[lo, hi)` is looked for with [`xmem_pack`]:
+/// from the highest end so far, when that is inside the range.
+fn packed_lo(lo: usize, hi: usize, floor: usize) -> usize {
+    if lo >= um::HIGH && floor > lo && floor < hi { floor } else { lo }
+}
+
 pub extern "win64" fn XMemVirtualAlloc(base: usize, size: usize, kind: u32, flags: u64, protect: u32) -> usize {
     if size == 0 {
         xl_nt::teb::set_last_error(87);
@@ -60,12 +81,17 @@ pub extern "win64" fn XMemVirtualAlloc(base: usize, size: usize, kind: u32, flag
         let (lo, hi) = address_range(flags);
         let align = if kind & PAGES_64K == PAGES_2M { 2 * MIB } else { 0 };
         let what = if placeholder { um::Kind::Physical } else { um::Kind::Private };
-        let Some(at) = um::reserve(base, size, align, lo, hi, protect, what) else {
+        let packed = if base == 0 && xmem_pack() { packed_lo(lo, hi, PACK_FLOOR.load(Ordering::Relaxed)) } else { lo };
+        let found = if packed != lo { um::reserve(0, size, align, packed, hi, protect, what) } else { None };
+        let Some(at) = found.or_else(|| um::reserve(base, size, align, lo, hi, protect, what)) else {
             tracing::warn!(size, kind = format_args!("{kind:#x}"), flags = format_args!("{flags:#x}"), "XMemVirtualAlloc refused");
             xl_nt::teb::set_last_error(8);
             return 0;
         };
         um::note_origin(at, size, "XMemVirtualAlloc", flags, protect);
+        if at >= um::HIGH && at < hi {
+            PACK_FLOOR.fetch_max((at + size).next_multiple_of(um::GRANULE), Ordering::Relaxed);
+        }
         let at = if base != 0 { base } else { at };
         if kind & MEM_COMMIT != 0 && !placeholder && !um::commit(at, size, protect) {
             um::release(at & !(um::GRANULE - 1));
@@ -534,6 +560,18 @@ pub(crate) fn module() -> HleModule {
 
 #[cfg(test)]
 mod tests {
+    /// `XEL_XMEM_PACK=1` looks from the highest end so far, only above
+    /// 4 GiB and only inside the range asked for.
+    #[test]
+    fn packed_reservations_go_after_the_highest_one() {
+        use super::{packed_lo, um};
+        let hi = 1usize << 40;
+        assert_eq!(packed_lo(um::HIGH, hi, 0), um::HIGH, "nothing yet");
+        assert_eq!(packed_lo(um::HIGH, hi, 0xe52f0_0000), 0xe52f0_0000, "after the game heaps");
+        assert_eq!(packed_lo(um::SPACE.0, 1 << 32, 0xe52f0_0000), um::SPACE.0, "32-bit memory as before");
+        assert_eq!(packed_lo(um::HIGH, 0x1_0000_0000_0, hi), um::HIGH, "past the range: as before");
+    }
+
     use super::*;
 
     #[test]
