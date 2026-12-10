@@ -87,6 +87,17 @@ pub(crate) struct Image {
     /// looked up since ([`supersede_under`]): not loaded again in the
     /// background, and it may go as soon as only our maps hold it.
     superseded: AtomicBool,
+    /// Of a superseded image: the later one begins where it begins (within
+    /// [`HEAD`]), so it took this image's place, not only some of its
+    /// larger levels' memory; not looked up since. Slots showing it may be
+    /// given the null descriptor ([`stale_shown`]).
+    replaced: AtomicBool,
+    /// Descriptor slots showing it now (`heaps`): a superseded image a
+    /// slot shows is loaded as any other ([`left_alone`]).
+    slots: std::sync::atomic::AtomicU32,
+    /// The frame it was last fingerprinted in at a use ([`load`]), plus
+    /// one (0: never).
+    printed: AtomicU64,
 }
 
 /// Frames an image counts as young.
@@ -105,6 +116,9 @@ impl Image {
         self.used.store(crate::queue::frames_now(), Ordering::Relaxed);
         if self.superseded.load(Ordering::Relaxed) {
             self.superseded.store(false, Ordering::Relaxed);
+        }
+        if self.replaced.load(Ordering::Relaxed) {
+            self.replaced.store(false, Ordering::Relaxed);
         }
     }
 
@@ -665,7 +679,32 @@ pub(crate) fn evict_later(gpu: &'static Gpu) {
     EVICT_CHANGED.notify_all();
 }
 
+/// Time spent in [`evict`] (with its slot passes) since the last line
+/// that says it, and the calls.
+static EVICT_NANOS: AtomicU64 = AtomicU64::new(0);
+static EVICT_CALLS: AtomicU64 = AtomicU64::new(0);
+
+/// [`EVICT_NANOS`] per call in ms since the last call of this, and the calls.
+fn evict_cost() -> (f64, u64) {
+    let calls = EVICT_CALLS.swap(0, Ordering::Relaxed);
+    let ns = EVICT_NANOS.swap(0, Ordering::Relaxed);
+    (ns as f64 / 1e6 / calls.max(1) as f64, calls)
+}
+
 pub(crate) fn evict(gpu: &Gpu) {
+    let began = std::time::Instant::now();
+    evict_timed(gpu);
+    EVICT_NANOS.fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    EVICT_CALLS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Frames between passes over the slots ([`super::heaps::let_go_stale_slots`])
+/// while images hold more than their budget.
+fn slot_pass_every() -> u64 {
+    if slot_stale_on() { 8 } else { 32 }
+}
+
+fn evict_timed(gpu: &Gpu) {
     collect(gpu);
     let live = LIVE.load(Ordering::Relaxed);
     let budget = budget(gpu);
@@ -673,18 +712,31 @@ pub(crate) fn evict(gpu: &Gpu) {
         return;
     }
     let now = crate::queue::frames_now();
-    // Over the budget: now and then, the slots showing superseded images
-    // let go of them (before the maps are locked: a slot write looks
-    // images up with its heap's slots locked).
+    // Over the budget: now and then, the slots showing stale images let go
+    // of them (before the maps are locked: a slot write looks images up
+    // with its heap's slots locked).
     static SLOTS_AT: AtomicU64 = AtomicU64::new(0);
     if now >= SLOTS_AT.load(Ordering::Relaxed) {
-        SLOTS_AT.store(now + 32, Ordering::Relaxed);
-        let (slots, bytes) = super::heaps::let_go_stale_slots(now);
-        if slots > 0 {
+        SLOTS_AT.store(now + slot_pass_every(), Ordering::Relaxed);
+        let g = super::heaps::let_go_stale_slots(now);
+        if g.slots() > 0 {
             static SAID: AtomicU64 = AtomicU64::new(0);
             let n = SAID.fetch_add(1, Ordering::Relaxed);
             if n < 4 || n.is_power_of_two() {
-                tracing::info!(slots, mb = bytes >> 20, times = n + 1, "vulkan: slots showing superseded images given the null descriptor (XCL_VK_SLOT_LETGO=0: as before)");
+                let (evict_ms, calls) = evict_cost();
+                tracing::info!(
+                    replaced_slots = g.replaced.0,
+                    replaced_mb = g.replaced.1 >> 20,
+                    dead_slots = g.dead.0,
+                    dead_mb = g.dead.1 >> 20,
+                    looked = g.looked,
+                    held_slots = g.held,
+                    pass_ms = g.ms,
+                    evict_ms,
+                    calls,
+                    times = n + 1,
+                    "vulkan: slots showing images replaced in their memory or of resources released given the null descriptor (XCL_VK_SLOT_STALE=0, XCL_VK_SLOT_LETGO=0: as before)"
+                );
             }
         }
     }
@@ -742,7 +794,8 @@ pub(crate) fn evict(gpu: &Gpu) {
         static SAID: std::sync::atomic::AtomicU64 = AtomicU64::new(0);
         if now >= SAID.load(Ordering::Relaxed) {
             SAID.store(now + 600, Ordering::Relaxed);
-            tracing::warn!(live_mb = live >> 20, budget_mb = budget >> 20, images, mapped_mb = why[4] >> 20, held_mb = why[0] >> 20, recent_mb = why[1] >> 20, written_mb = why[2] >> 20, superseded_mb = why[3] >> 20, gone_mb = GONE_BYTES.load(Ordering::Relaxed) >> 20, "vulkan: images hold more than their budget and none can go");
+            let (evict_ms, calls) = evict_cost();
+            tracing::warn!(evict_ms, calls, live_mb = live >> 20, budget_mb = budget >> 20, images, mapped_mb = why[4] >> 20, held_mb = why[0] >> 20, recent_mb = why[1] >> 20, written_mb = why[2] >> 20, superseded_mb = why[3] >> 20, gone_mb = GONE_BYTES.load(Ordering::Relaxed) >> 20, "vulkan: images hold more than their budget and none can go");
         }
         return;
     }
@@ -886,6 +939,9 @@ fn make_timed(gpu: &Gpu, desc: &ResourceDesc, source: u64) -> Result<Image> {
             born: u64::MAX.into(),
             used: crate::queue::frames_now().into(),
             superseded: false.into(),
+            replaced: false.into(),
+            slots: 0.into(),
+            printed: 0.into(),
         };
         super::ahead::record(gpu, |cb| ready(gpu, cb, &i), None)?;
         Ok(i)
@@ -1260,7 +1316,13 @@ impl<T> Default for Spans<T> {
 impl<T> Spans<T> {
     /// Adds `[start, end)` of `image`, and returns the other images over
     /// any of it (those gone are forgotten on the way).
+    #[cfg(test)]
     fn add(&mut self, start: u64, end: u64, image: &Arc<T>) -> Vec<Arc<T>> {
+        self.add_at(start, end, image).into_iter().map(|(_, i)| i).collect()
+    }
+
+    /// [`Spans::add`], with where each of the others begins.
+    fn add_at(&mut self, start: u64, end: u64, image: &Arc<T>) -> Vec<(u64, Arc<T>)> {
         let mut over = Vec::new();
         let from = start.saturating_sub(self.longest);
         let mut empty = Vec::new();
@@ -1269,7 +1331,7 @@ impl<T> Spans<T> {
                 None => false,
                 Some(i) => {
                     if *e > start && !Arc::ptr_eq(&i, image) {
-                        over.push(i);
+                        over.push((s, i));
                     }
                     true
                 }
@@ -1311,10 +1373,16 @@ fn supersede_under(i: &Arc<Image>) {
     if size == 0 {
         return;
     }
-    let over = SPANS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Spans::default).add(at, at + size, i);
+    let over = SPANS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Spans::default).add_at(at, at + size, i);
     let mut n = 0u64;
-    for o in over {
-        if !o.written.load(Ordering::Relaxed) && !o.superseded.swap(true, Ordering::Relaxed) {
+    for (start, o) in over {
+        if o.written.load(Ordering::Relaxed) {
+            continue;
+        }
+        if takes_place_of(at, start) {
+            o.replaced.store(true, Ordering::Relaxed);
+        }
+        if !o.superseded.swap(true, Ordering::Relaxed) {
             n += 1;
         }
     }
@@ -1327,12 +1395,47 @@ fn supersede_under(i: &Arc<Image>) {
     }
 }
 
+/// The first bytes of a texture in title memory that are its own: the
+/// block its smallest levels share (as VIctoria's `Spans`, run 188 there:
+/// textures packed so that one's smallest levels lie where another's
+/// larger ones would; both are read in the same frame).
+const HEAD: u64 = 4096;
+
+/// Whether a texture beginning at `new` takes the place of one beginning
+/// at `old` (both over some of the same memory): they begin within
+/// [`HEAD`] of each other. One that reaches only into another's larger
+/// levels says nothing of whether that one is still read.
+fn takes_place_of(new: u64, old: u64) -> bool {
+    new.abs_diff(old) < HEAD
+}
+
+/// `XCL_VK_SLOT_STALE=0`: slots let go of only for superseded images not
+/// looked up for [`IDLE`] frames, every 32 frames, their records read
+/// again by the next pass over the heap (and so shown again), as in
+/// f0599d3. Else see `heaps::let_go_stale_slots`.
+pub(crate) fn slot_stale_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("XCL_VK_SLOT_STALE").map_or(true, |v| v.trim() != "0"))
+}
+
+/// Frames a replaced image goes unused before the slots showing it are
+/// given the null descriptor ([`slot_stale_on`]).
+const SLOT_IDLE: u64 = 30;
+
 /// Whether a descriptor slot showing `image` may be given the null
-/// descriptor (`heaps::let_go_stale_slots`): superseded, and not looked up
-/// for [`IDLE`] frames.
-/// At frame `now`.
+/// descriptor (`heaps::let_go_stale_slots`): at frame `now`, superseded
+/// and not looked up for [`IDLE`] frames; with [`slot_stale_on`],
+/// replaced ([`Image::replaced`]) and not looked up for [`SLOT_IDLE`].
 pub(crate) fn stale_shown(image: &Image, now: u64) -> bool {
-    superseded(image) && now.saturating_sub(image.used.load(Ordering::Relaxed)) >= IDLE && !image.written.load(Ordering::Relaxed)
+    if image.written.load(Ordering::Relaxed) {
+        return false;
+    }
+    let idle = now.saturating_sub(image.used.load(Ordering::Relaxed));
+    if slot_stale_on() {
+        image.replaced.load(Ordering::Relaxed) && idle >= SLOT_IDLE
+    } else {
+        superseded(image) && idle >= IDLE
+    }
 }
 
 /// Marks `image` superseded (tests of other modules); returns the first
@@ -1340,7 +1443,8 @@ pub(crate) fn stale_shown(image: &Image, now: u64) -> bool {
 #[cfg(test)]
 pub(crate) fn supersede_for_test(image: &Image) -> u64 {
     image.superseded.store(true, Ordering::Relaxed);
-    image.used.load(Ordering::Relaxed) + IDLE
+    image.replaced.store(true, Ordering::Relaxed);
+    image.used.load(Ordering::Relaxed) + if slot_stale_on() { SLOT_IDLE } else { IDLE }
 }
 
 /// The bytes of device memory `image` holds.
@@ -1351,6 +1455,39 @@ pub(crate) fn bytes_of(image: &Image) -> u64 {
 /// Whether `image` is left to its next use ([`supersede_under`]).
 fn superseded(image: &Image) -> bool {
     image.superseded.load(Ordering::Relaxed)
+}
+
+/// `XCL_VK_SUPERSEDE_SHOWN=0`: a superseded image is not loaded in the
+/// background even while a descriptor slot shows it, as in f0599d3.
+fn supersede_shown_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("XCL_VK_SUPERSEDE_SHOWN").map_or(true, |v| v.trim() != "0"))
+}
+
+/// Whether the background checks ([`recheck`]) leave `image` alone:
+/// superseded, and (with [`supersede_shown_on`]) shown by no descriptor
+/// slot. A slot the title reads by index and never writes again looks
+/// nothing up, so an image it shows was never loaded again once a later
+/// image over some of its memory superseded it, which may be a texture
+/// packed next to it or the same memory viewed with another shape: the
+/// title read what it held when superseded for good.
+fn left_alone(image: &Image) -> bool {
+    superseded(image) && !(supersede_shown_on() && image.slots.load(Ordering::Relaxed) > 0)
+}
+
+/// Slots showing `image` now (tests).
+#[cfg(test)]
+pub(crate) fn slots_showing(image: &Image) -> u32 {
+    image.slots.load(Ordering::Relaxed)
+}
+
+/// A descriptor slot shows `image` from now on (`+1`) or no longer (`-1`).
+pub(crate) fn slot_shows(image: &Image, delta: i32) {
+    if delta > 0 {
+        image.slots.fetch_add(1, Ordering::Relaxed);
+    } else {
+        let _ = image.slots.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1));
+    }
 }
 
 /// Loads images whose title memory changed since the last call: those
@@ -1434,7 +1571,7 @@ pub(crate) fn recheck(gpu: &Gpu, budget: usize) {
     gpu_writes_done(gpu);
     let kernel = super::timing::part_guard(super::timing::Part::KernelCheck);
     let check = |i: &Arc<Image>| {
-        if i.written.load(Ordering::Relaxed) || superseded(i) {
+        if i.written.load(Ordering::Relaxed) || left_alone(i) {
             return;
         }
         // (Also those the GPU writes: a write the kernel saw is loaded at
@@ -1513,7 +1650,7 @@ pub(crate) fn recheck(gpu: &Gpu, budget: usize) {
     let mut chosen: Vec<Arc<Image>> = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for i in &fed {
-        if !fed_due(i, frame) || superseded(i) {
+        if !fed_due(i, frame) || left_alone(i) {
             continue;
         }
         if used_within.is_some_and(|n| i.used.load(Ordering::Relaxed) + n < frame) {
@@ -1546,7 +1683,7 @@ pub(crate) fn recheck(gpu: &Gpu, budget: usize) {
     let mut bytes = 0u64;
     let mut chosen: Vec<(Arc<Image>, bool)> = Vec::new();
     for i in &some {
-        if i.written.load(Ordering::Relaxed) || superseded(i) {
+        if i.written.load(Ordering::Relaxed) || left_alone(i) {
             continue;
         }
         bytes += i.range.get().copied().flatten().map_or(0, |(_, n)| n.min(WHOLE));
@@ -1866,9 +2003,32 @@ pub(crate) fn shown(gpu: &Gpu, image: &Image, unordered: bool) {
 /// load: every mip of every slice detiled into a staging buffer, copied in.
 pub(crate) fn load(gpu: &Gpu, image: &Image) {
     let tracked = check_kernel(gpu, image);
-    if !tracked || (image.gpu_fed.load(Ordering::Relaxed) && fed_due(image, crate::queue::frames_now())) {
+    let frame = crate::queue::frames_now();
+    if image.gpu_fed.load(Ordering::Relaxed) {
+        if fed_due(image, frame) {
+            check_print(gpu, image);
+        }
+    } else if !tracked && print_due(image, frame) {
         check_print(gpu, image);
     }
+}
+
+/// `XCL_VK_PRINT_ONCE=0`: an image the kernel does not track is
+/// fingerprinted whole at every use, as before. Else once a frame: such an
+/// image (pages mapped at another address too, "fingerprinted, not
+/// tracked by the kernel") is shown by the first slot write of its record
+/// in each of some 30 heap syncs a frame, and each fingerprint reads all
+/// of it (MBs): "~slot shown" 7-8 ms a frame in the gunfights of run
+/// play5 (11:13-11:14), against 0.3 elsewhere.
+fn print_once() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("XCL_VK_PRINT_ONCE").map_or(true, |v| v.trim() != "0"))
+}
+
+/// Whether an untracked image's fingerprint at a use is due in `frame`
+/// (and if so, it is taken now: [`print_once`]).
+fn print_due(image: &Image, frame: u64) -> bool {
+    !print_once() || image.printed.swap(frame + 1, Ordering::Relaxed) != frame + 1
 }
 
 /// Frames since its last look-up after which an image the GPU writes is
@@ -2473,6 +2633,7 @@ mod tests {
         let second = of_placed(gpu, at, &desc_of(71)).expect("the BC1 image");
         assert!(!Arc::ptr_eq(&first, &second), "another texel size: another image");
         assert!(superseded(&first), "the later one stands for the memory");
+        assert!(first.replaced.load(Ordering::Relaxed), "and begins where it begins: replaced");
         assert!(!superseded(&second));
         // A texture of another address is left alone.
         let elsewhere = of_placed(gpu, at + (16 << 20), &desc_of(98)).expect("another image");
@@ -2481,6 +2642,18 @@ mod tests {
         let again = of_placed(gpu, at, &desc_of(98)).expect("the BC7 image again");
         assert!(Arc::ptr_eq(&again, &first), "still in the map");
         assert!(!superseded(&first), "looked up: no longer superseded");
+        assert!(!first.replaced.load(Ordering::Relaxed), "nor replaced");
+        // One that reaches only into its larger levels supersedes it, but
+        // does not replace it (textures packed so are read together).
+        let inside = of_placed(gpu, at + (32 << 10), &desc_of(71)).expect("one inside");
+        assert!(superseded(&first), "over some of its memory");
+        assert!(!first.replaced.load(Ordering::Relaxed), "not where it begins");
+        if slot_stale_on() {
+            let late = crate::queue::frames_now() + SLOT_IDLE + IDLE;
+            assert!(!stale_shown(&first, late), "slots keep showing it");
+        }
+        drop(inside);
+        let_go_placed(at + (32 << 10));
         // A GPU-written image is never superseded (it is not loaded).
         let third = of_placed(gpu, at + (32 << 20), &desc_of(98)).expect("a third");
         third.mark_written();
@@ -2489,6 +2662,48 @@ mod tests {
         let_go_placed(at);
         let_go_placed(at + (16 << 20));
         let_go_placed(at + (32 << 20));
+    }
+
+    /// An untracked image is fingerprinted at its first use in a frame
+    /// only; a superseded image a slot shows is still checked in the
+    /// background.
+    #[test]
+    fn untracked_prints_once_a_frame_and_shown_images_are_checked() {
+        let name = "untracked_prints_once_a_frame_and_shown_images_are_checked";
+        let gpu = match xl_vk::gpu() {
+            Ok(g) => g,
+            Err(e) => return xl_vk::skip_test(name, e),
+        };
+        let image = make_for_test(gpu, &texture_desc(16, 16, 1, 1, 28)).expect("an image");
+        if print_once() {
+            assert!(print_due(&image, 7), "first use in frame 7");
+            assert!(!print_due(&image, 7), "again in frame 7");
+            assert!(print_due(&image, 8), "frame 8");
+        }
+        image.superseded.store(true, Ordering::Relaxed);
+        assert!(left_alone(&image), "superseded, no slot shows it");
+        slot_shows(&image, 1);
+        assert_eq!(left_alone(&image), !supersede_shown_on(), "a slot shows it: checked");
+        slot_shows(&image, -1);
+        slot_shows(&image, -1);
+        assert!(left_alone(&image), "none again (never below zero)");
+        assert_eq!(image.slots.load(Ordering::Relaxed), 0);
+    }
+
+    /// A texture takes another's place when it begins within the other's
+    /// first [`HEAD`] bytes; spans say where the others begin.
+    #[test]
+    fn a_texture_takes_the_place_of_one_beginning_where_it_begins() {
+        assert!(takes_place_of(0x10_0000, 0x10_0000));
+        assert!(takes_place_of(0x10_0fff, 0x10_0000) && takes_place_of(0x10_0000, 0x10_0fff));
+        assert!(!takes_place_of(0x10_1000, 0x10_0000), "a block on: a neighbour");
+        assert!(!takes_place_of(0x10_8000, 0x10_0000), "inside its larger levels");
+        let mut spans: Spans<u32> = Spans::default();
+        let (a, b) = (Arc::new(1u32), Arc::new(2u32));
+        assert!(spans.add_at(0x10_0000, 0x18_0000, &a).is_empty());
+        let over = spans.add_at(0x10_8000, 0x10_a000, &b);
+        assert_eq!(over.len(), 1);
+        assert_eq!((over[0].0, *over[0].1), (0x10_0000, 1), "where the other begins");
     }
 
     fn shared(pages: u64) -> u64 {
