@@ -28,6 +28,14 @@ pub(super) mod intersect;
 #[path = "halves.rs"]
 mod halves;
 
+#[cfg(test)]
+#[path = "f16_round_tests.rs"]
+mod f16_round_tests;
+
+/// Host ray queries in place of listed structure walks (`super::sites`).
+#[path = "rayquery.rs"]
+pub(super) mod rayquery;
+
 type Why = &'static str;
 
 fn one_guest_page(bits: u32, residue: u32, offset: i32, words: u32) -> bool {
@@ -741,6 +749,9 @@ struct Lower<'a> {
     fault_tag: Option<u32>,
     sick: bool,
     sick_marks: HashMap<u8, V>,
+    /// The open ray queries of sites with a candidate body, by site ordinal
+    /// ([`rayquery::OpenQuery`]).
+    ray_queries: HashMap<u32, rayquery::OpenQuery>,
 }
 
 /// Iterations after which a loop is left (per entry into it), unless
@@ -2039,23 +2050,66 @@ pub(super) fn with_local_waves<R>(f: impl FnOnce() -> R) -> R {
 /// `v_cvt_f16_f32` ...) are rounded to nearest as the console rounds them
 /// ([`Lower::f16_nearest`]) instead of as the host's `f32tof16` does (toward zero on NVIDIA:
 /// the last place of a result that is not exact is then one lower than the console's).
-/// Only in tests so far: it is exact but untried in a game run, and adds instructions to
-/// every such operation. The wave sum of 16-bit floats ([`Lower::half_sum`]) is always exact.
+/// The wave sum of 16-bit floats ([`Lower::half_sum`]) is always to nearest.
 fn f16_nearest_on() -> bool {
+    f16_round() != F16Round::Host
+}
+
+/// How a 16-bit float result is rounded to nearest ([`f16_round`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum F16Round {
+    /// The host's `f32tof16` (Windows): toward zero on NVIDIA.
+    Host,
+    /// Spelled out in 32-bit operations, whatever the host's conversions do (a dozen
+    /// instructions or more per result).
+    Exact,
+    /// The host's own conversion to a 16-bit float (`fptrunc` to `half`, SPIR-V `OpFConvert`),
+    /// which rounds to nearest, ties to even, on RADV (ACO's `v_cvt_f16_f32` in the default
+    /// mode); a packed fused multiply-add is the host's 16-bit one (`v_fma_f16`), rounded once.
+    Native,
+}
+
+/// The rounding of 16-bit float results. On RADV (measured on an RX 7900 XTX with the
+/// title's blend-shape passes, the mouth's) the host's `f32tof16` (`PackHalf2x16`, which
+/// RADV makes `v_cvt_pkrtz`) rounds toward zero: every inexact sum came out one place low,
+/// and the passes accumulate. So not on Windows only: `XEL_F16_ROUND=exact` the exact
+/// spelling of earlier builds, `native` (the default) the host's 16-bit conversion.
+pub(super) fn f16_round() -> F16Round {
     #[cfg(test)]
     if let Some(on) = TEST_F16_NEAREST.get() {
-        return on;
+        return if on { F16Round::Exact } else { F16Round::Host };
     }
-    // On RADV (measured on an RX 7900 XTX with the title's blend-shape passes) the
-    // host's conversion rounds toward zero as well: every inexact sum came out one
-    // place low, and the passes accumulate.
-    cfg!(not(windows))
+    #[cfg(test)]
+    if let Some(r) = TEST_F16_ROUND.get() {
+        return r;
+    }
+    if cfg!(windows) {
+        return F16Round::Host;
+    }
+    f16_round_setting()
+}
+
+/// `XEL_F16_ROUND` (see [`f16_round`]): read once.
+fn f16_round_setting() -> F16Round {
+    static ROUND: std::sync::OnceLock<F16Round> = std::sync::OnceLock::new();
+    *ROUND.get_or_init(|| match crate::envs::var("XEL_F16_ROUND").ok().as_deref().map(str::trim) {
+        Some("exact") => F16Round::Exact,
+        _ => F16Round::Native,
+    })
+}
+
+/// For the shader cache's key: what the translation's 16-bit rounding adds to it. Nothing for
+/// the exact spelling (and on Windows), so that the translations earlier builds made stay valid.
+pub fn f16_round_key() -> Option<&'static str> {
+    (!cfg!(windows) && f16_round_setting() == F16Round::Native).then_some("f16 round native")
 }
 
 #[cfg(test)]
 thread_local! {
-    /// A test's choice for [`f16_nearest_on`], for its thread only.
+    /// A test's choice for [`f16_nearest_on`], for its thread only: exact or the host's.
     pub(super) static TEST_F16_NEAREST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// A test's choice for [`f16_round`], for its thread only.
+    pub(super) static TEST_F16_ROUND: std::cell::Cell<Option<F16Round>> = const { std::cell::Cell::new(None) };
 }
 
 /// What the translator was told of the host, for a cache's key: the widest
@@ -2628,6 +2682,7 @@ impl<'a> Lower<'a> {
             s,
             x,
             bad,
+            ray_queries: HashMap::new(),
             lane_fail: HashMap::new(),
             vals: HashMap::new(),
             floats: HashMap::new(),
@@ -6122,7 +6177,21 @@ impl<'a> Lower<'a> {
     /// (`f` is an f32 result of two halves here; rounding it again to 16 bits gives the
     /// rounding of the exact result, 24 bits being more than twice 11 and two.)
     fn f16_nearest(&mut self, f: V) -> V {
+        if f16_round() == F16Round::Native {
+            return self.f16_native(f);
+        }
         self.f16_nearest_of(f, None)
+    }
+
+    /// `f` as an f16 in the low bits by the host's own conversion to 16 bits (`fptrunc` to
+    /// `half`), which rounds to nearest, ties to even ([`F16Round::Native`]).
+    fn f16_native(&mut self, f: V) -> V {
+        let c = self.cur;
+        let (half, i16t, i32t) = (self.s.m.half(), self.s.m.int(16), self.s.t.i32);
+        self.s.flags |= flags::NATIVE_16BIT;
+        let h = self.s.m.cast(c, Cast::FpTrunc, f, half);
+        let bits = self.s.m.cast(c, Cast::Bitcast, h, i16t);
+        self.s.m.cast(c, Cast::ZExt, bits, i32t)
     }
 
     /// `a * b + c` of three halves (given as f32) as the console's fused 16-bit
@@ -6131,6 +6200,17 @@ impl<'a> Lower<'a> {
     /// lies midway between two halves.
     fn fma_halves(&mut self, a: V, b: V, acc: V) -> V {
         let c = self.cur;
+        if f16_round() == F16Round::Native {
+            // The host's own fused 16-bit multiply-add (FMad of halves: SPIR-V `Fma` on
+            // float16, `v_fma_f16` on RADV), which rounds once; the halves (given as f32) go
+            // back to 16 bits exactly.
+            let (half, i16t, i32t) = (self.s.m.half(), self.s.m.int(16), self.s.t.i32);
+            self.s.flags |= flags::NATIVE_16BIT;
+            let [a, b, acc] = [a, b, acc].map(|x| self.s.m.cast(c, Cast::FpTrunc, x, half));
+            let r = self.s.op(c, "tertiary.f16", Attr::ReadNone, half, 46, &[a, b, acc]);
+            let bits = self.s.m.cast(c, Cast::Bitcast, r, i16t);
+            return self.s.m.cast(c, Cast::ZExt, bits, i32t);
+        }
         let p = self.s.m.bin(c, Bin::Mul, a, b);
         let s = self.s.m.bin(c, Bin::Add, p, acc);
         let bb = self.s.m.bin(c, Bin::Sub, s, p);
@@ -8194,6 +8274,10 @@ impl<'a> Lower<'a> {
             && super::builder_fences();
         if ordered {
             self.memory_fence();
+        }
+        // A host ray query's step in place of a structure walk (`super::sites`).
+        if let Some(s) = super::sites::Synthetic::of(&inst.machine) {
+            return self.synthetic(inst, b, i, s).map_err(|why| unsupported(offset, why));
         }
         let r = match &inst.fields {
             Fields::Sop { .. } => self.sop(inst),
@@ -19393,7 +19477,7 @@ mod tests {
     };
     use crate::{io, ir, resource, structure};
 
-    const S_ENDPGM: u32 = 0xBF81_0000;
+    pub(super) const S_ENDPGM: u32 = 0xBF81_0000;
 
     #[test]
     fn guest_load_clusters_share_a_handle_only_for_proven_ranges() {
@@ -19844,7 +19928,7 @@ mod tests {
     /// its stage data's inputs `ps` and signature `sig`, export formats `formats` (`Some` as a
     /// 0x1c8 stage's, `None` as FSSM stage data's) and the colour targets 0-7 as outputs, and
     /// evaluates it with the input values `given` gives (`bitcode::EVAL_INPUTS`).
-    fn lower_pixel(
+    pub(super) fn lower_pixel(
         words: &[u32],
         input_addr: u32,
         ps: Vec<crate::native::PsInput>,

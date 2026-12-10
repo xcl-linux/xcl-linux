@@ -158,6 +158,11 @@ fn build() -> [u8; 32] {
         if xl_shader::emit::uniform_guest_loads() {
             bytes.extend_from_slice(b"uniform guest scalar load handles");
         }
+        // 16-bit float results by the host's conversion (`XEL_F16_ROUND`): only when
+        // so, so that the exact spelling's translations stay valid.
+        if let Some(key) = xl_shader::emit::f16_round_key() {
+            bytes.extend_from_slice(key.as_bytes());
+        }
         if xl_shader::emit::cluster_guest_loads() {
             bytes.extend_from_slice(b"bounded guest global load clusters v2");
         }
@@ -300,6 +305,11 @@ fn shader_input(build: &[u8; 32], container: &[u8]) -> Vec<u8> {
     }
     if xl_shader::emit::sick::applies_to(container) {
         key = blake3::derive_key(&xl_shader::emit::sick::revision(), build);
+    }
+    // A listed trace program with host ray queries (`XEL_HOST_RT=1`); off,
+    // every key stays as it was.
+    if xl_shader::emit::sites::applies_to(container) {
+        key = blake3::derive_key(&xl_shader::emit::sites::revision(), &key);
     }
     [&key[..], container].concat()
 }

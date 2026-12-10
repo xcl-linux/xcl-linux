@@ -1,0 +1,30 @@
+// A fused multiply-add of three 16-bit floats (GLSL.std.450 Fma on float16_t, as dxil-spirv
+// writes DXIL's FMad of halves): the inputs' bits from `src` (three per thread, in the low
+// halves), the result's bits to `dst`. tests/f16_round.rs.
+// Compiled with: glslc --target-env=vulkan1.3 -O f16_fma.comp -o f16_fma.spv
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+
+layout(local_size_x = 64) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer Words {
+    uint v[];
+};
+
+layout(push_constant) uniform Push {
+    Words src;
+    Words dst;
+    uint n;
+} p;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= p.n) {
+        return;
+    }
+    float16_t a = uint16BitsToFloat16(uint16_t(p.src.v[3 * i]));
+    float16_t b = uint16BitsToFloat16(uint16_t(p.src.v[3 * i + 1]));
+    float16_t c = uint16BitsToFloat16(uint16_t(p.src.v[3 * i + 2]));
+    p.dst.v[i] = uint(float16BitsToUint16(fma(a, b, c)));
+}

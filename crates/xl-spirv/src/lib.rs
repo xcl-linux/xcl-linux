@@ -835,3 +835,5 @@ pub fn validate(words: &[u32], opts: &Options) -> std::io::Result<Option<Result<
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod rt_tests;
