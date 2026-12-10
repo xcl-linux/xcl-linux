@@ -1918,7 +1918,20 @@ impl Replay<'_> {
         // `XEL_VK_PIPE_WAIT_MS` lets dispatches wait that long once.
         static WAIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
         let ms = *WAIT.get_or_init(|| std::env::var("XEL_VK_PIPE_WAIT_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(0));
-        let wait = if compute { std::time::Duration::from_millis(ms) } else { std::time::Duration::ZERO };
+        // Work the title does once (its one-time passes), and all of its
+        // work while it loads, waits until its pipeline is made, with the
+        // title's watchdog fed (`pipeline::wait`, after LarpCity);
+        // `XEL_VK_WAIT_PIPES=0` leaves it out as before.
+        use crate::pipeline::{Wait, wait};
+        let up = if compute { std::time::Duration::from_millis(ms) } else { std::time::Duration::ZERO };
+        let mut wait = Wait::Up(up);
+        let mode = wait::mode();
+        if mode != wait::Mode::Off && !crate::pipeline::vk_pipe_made(self.pipeline as This, targets.as_ref()) {
+            let once = crate::pipeline::is_once(self.pipeline as This);
+            if wait::waits(mode, once, wait::loading()) {
+                wait = Wait::Made;
+            }
+        }
         let made = crate::pipeline::vk_pipe(self.pipeline as This, targets.as_ref(), wait);
         if made.is_none() {
             left_out(self.pipeline);

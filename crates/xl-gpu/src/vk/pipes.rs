@@ -372,6 +372,18 @@ pub(crate) struct Pipe {
 unsafe impl Send for Pipe {}
 unsafe impl Sync for Pipe {}
 
+impl Pipe {
+    /// Lets go of a pipeline made only to have the driver's cache hold it
+    /// (`pipeline::created`): never bound, so nothing on the GPU uses it.
+    pub(crate) fn destroy(self, gpu: &Gpu) {
+        // SAFETY: ours, never recorded into a command buffer.
+        unsafe {
+            gpu.device.destroy_pipeline(self.pipeline, None);
+            gpu.device.destroy_pipeline_layout(self.layout, None);
+        }
+    }
+}
+
 /// The buffer of immediate samplers, filled as pipelines are made.
 pub(crate) struct Statics {
     pub buffer: xl_vk::HostBuffer,
@@ -397,7 +409,25 @@ pub(crate) fn statics(gpu: &Gpu) -> &'static Statics {
 
 /// Set 9 for `samplers` immediate samplers (bindings 0..n), with them
 /// written into [`statics`]: the layout and the offset.
+///
+/// One per distinct set of samplers: pipelines with the same samplers share
+/// the layout and the place in [`statics`] (the title's 84,000 pipelines,
+/// all made at startup (`pipeline::created`), would fill its 16 MiB, and
+/// each made a layout that was never let go).
 fn static_set(gpu: &Gpu, samplers: &[xl_shader::emit::StaticSampler]) -> Result<(vk::DescriptorSetLayout, u64)> {
+    type Sets = std::collections::HashMap<String, (vk::DescriptorSetLayout, u64)>;
+    static SETS: std::sync::Mutex<Option<Sets>> = std::sync::Mutex::new(None);
+    let key = format!("{samplers:?}");
+    let mut sets = SETS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&made) = sets.get_or_insert_with(Default::default).get(&key) {
+        return Ok(made);
+    }
+    let made = new_static_set(gpu, samplers)?;
+    sets.get_or_insert_with(Default::default).insert(key, made);
+    Ok(made)
+}
+
+fn new_static_set(gpu: &Gpu, samplers: &[xl_shader::emit::StaticSampler]) -> Result<(vk::DescriptorSetLayout, u64)> {
     let bindings: Vec<_> = (0..samplers.len() as u32)
         .map(|b| {
             vk::DescriptorSetLayoutBinding::default()

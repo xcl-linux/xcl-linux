@@ -446,11 +446,25 @@ pub fn frame_presented() {
         let fps = f64::from(s.frames) / span;
         let avg = span * 1000.0 / f64::from(s.frames);
         tracing::info!(target: "fps", "fps {fps:.1}  avg {avg:.2} ms  worst {:.2} ms  frame {}", s.worst, s.total);
-        s.title = CString::new(format!("xel-linux | {fps:.1} fps | avg {avg:.2} ms | worst {:.2} ms | frame {}", s.worst, s.total)).ok();
+        let status = STATUS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|t| format!(" | {t}")).unwrap_or_default();
+        s.title = CString::new(format!("xel-linux | {fps:.1} fps | avg {avg:.2} ms | worst {:.2} ms | frame {}{status}", s.worst, s.total)).ok();
         s.start = now;
         s.frames = 0;
         s.worst = 0.0;
     }
+}
+
+/// A line of progress shown after the frame statistics in the window's
+/// title (pipelines being made at startup), or none.
+static STATUS: Mutex<Option<String>> = Mutex::new(None);
+/// The title to show for a new [`STATUS`] before the next statistics.
+static STATUS_TITLE: Mutex<Option<CString>> = Mutex::new(None);
+
+/// Shows `status` in the window's title from now on (`None`: no more).
+pub fn set_status(status: Option<String>) {
+    let title = CString::new(format!("xel-linux{}", status.as_ref().map(|t| format!(" | {t}")).unwrap_or_default())).ok();
+    *STATUS.lock().unwrap_or_else(|e| e.into_inner()) = status;
+    *STATUS_TITLE.lock().unwrap_or_else(|e| e.into_inner()) = title;
 }
 
 /// Shows the newest frame statistics in the window's title (on SDL's
@@ -460,6 +474,8 @@ fn set_title() {
         return;
     }
     let title = STATS.lock().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|s| s.title.take());
+    let status = STATUS_TITLE.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let title = title.or(status);
     if let Some(t) = title {
         // SAFETY: our window, on its thread; a NUL-terminated title.
         unsafe { sdl::SDL_SetWindowTitle(window(), t.as_ptr()) };
