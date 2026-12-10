@@ -13,9 +13,13 @@
 //! Names are exact: a version's `manifest` holds the container's name, its
 //! display name and the blob names (blob `i` is the file `i`), so case,
 //! characters the host forbids, reserved device names and length never
-//! reach a file name. A container's folder is its name made safe (and
-//! shortened) plus a hash of the exact name, so names differing only in
-//! case get different folders. Offline there is no cloud copy, so nothing
+//! reach a file name. Beside it, `blobs` holds the number of blob names
+//! (u32 LE): a manifest that lost its tail can still parse, with fewer
+//! names, and the count tells it from a whole one. Versions written before
+//! the count have no `blobs` file and are read as before. (Ported from
+//! LarpCity, larpcity/larp aa24b01, GPL-3.0-or-later.) A container's
+//! folder is its name made safe (and shortened) plus a hash of the exact
+//! name, so names differing only in case get different folders. Offline there is no cloud copy, so nothing
 //! ever needs a sync.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
@@ -65,6 +69,9 @@ const QUOTA: u64 = 256 << 20;
 /// What one update may write in all, as documented.
 const MAX_UPDATE: usize = 16 << 20;
 const MANIFEST: &str = "manifest";
+/// The number of blob names in the version's manifest (u32 LE). Not a
+/// number, so no blob file can have this name.
+const BLOB_COUNT: &str = "blobs";
 /// Readable part of a container's folder name, at most.
 const READABLE: usize = 100;
 
@@ -187,7 +194,8 @@ fn version_number(file: &str) -> Option<u64> {
 }
 
 /// The names in version folder `dir`: container, display, blobs; `None` if
-/// its manifest is missing or does not parse.
+/// its manifest is missing, does not parse, or holds fewer or more blob
+/// names than the version's count.
 fn load(dir: &Path) -> std::io::Result<Option<(String, String, Vec<String>)>> {
     let bytes = match std::fs::read(dir.join(MANIFEST)) {
         Ok(bytes) => bytes,
@@ -198,6 +206,16 @@ fn load(dir: &Path) -> std::io::Result<Option<(String, String, Vec<String>)>> {
         return Ok(None);
     };
     let blobs = names.split_off(2);
+    // A manifest cut at a string boundary parses with fewer blob names
+    // whose files are here; the count, written before it, tells. Not
+    // found: a version written before the count. After LarpCity
+    // (larpcity/larp aa24b01).
+    match std::fs::read(dir.join(BLOB_COUNT)) {
+        Ok(count) if count == (blobs.len() as u32).to_le_bytes() => {}
+        Ok(_) => return Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
     let [name, display] = <[String; 2]>::try_from(names).expect("two names, checked by the parser");
     Ok(Some((name, display, blobs)))
 }
@@ -300,6 +318,7 @@ fn commit(
         step();
     }
     let names: Vec<&str> = blobs.iter().map(|(n, _)| *n).collect();
+    write(staged.join(BLOB_COUNT), &(names.len() as u32).to_le_bytes())?;
     write(staged.join(MANIFEST), &manifest(name, display, &names))?;
     step();
     std::fs::rename(&staged, dir.join(format!("v{number}")))?;
@@ -1563,5 +1582,109 @@ mod tests {
         assert_eq!(update(root, "two", &[("a", Some("new a"))]), NO_ACCESS);
         assert!(slot.join("v1").join("0").is_file());
         assert!(!slot.join("v2").exists());
+    }
+
+    /// A newer version whose manifest lost its tail does not displace the
+    /// last complete save. Cut at a string boundary, the manifest still
+    /// parses, with fewer blob names (or none) whose files the version
+    /// holds, and before the count it was read as the whole save, pruning
+    /// the older one. Adapted from LarpCity (larpcity/larp aa24b01).
+    #[test]
+    fn a_newer_version_with_a_torn_manifest_does_not_displace_the_last_complete_save() {
+        let base = tempfile::tempdir().unwrap();
+        let full = manifest("slot", "Slot", &["a", "b", "c"]);
+        let mut displaced = Vec::new();
+        for cut in 0..full.len() {
+            let root = base.path().join(cut.to_string());
+            let dir = container_dir(&root, "slot");
+            let old = [
+                ("a", Source::Data(b"old a")),
+                ("b", Source::Data(b"old b")),
+                ("c", Source::Data(b"old c")),
+            ];
+            commit(&dir, 1, "slot", "Slot", &old).unwrap();
+            let new = [
+                ("a", Source::Data(b"new a")),
+                ("b", Source::Data(b"new b")),
+                ("c", Source::Data(b"new c")),
+            ];
+            commit(&dir, 2, "slot", "Slot", &new).unwrap();
+            std::fs::write(dir.join("v2").join(MANIFEST), &full[..cut]).unwrap();
+            let c = Container {
+                dir: dir.clone(),
+                name: "slot".into(),
+            };
+            let read = read(&c, None);
+            if !dir.join("v1").is_dir()
+                || read
+                    .as_ref()
+                    .map_or(true, |b| b.len() != 3 || b[0].1 != b"old a")
+            {
+                displaced.push(cut);
+            }
+        }
+        assert_eq!(
+            displaced,
+            [0_usize; 0],
+            "cuts of {} bytes that displaced v1",
+            full.len()
+        );
+    }
+
+    /// The count sits beside the manifest, which keeps its bytes, so a
+    /// build without the count still reads the saves this one writes. A
+    /// version from before the count (no `blobs` file) and an empty save
+    /// still load; a count that does not match, or was itself cut short,
+    /// is skipped. Adapted from LarpCity (larpcity/larp aa24b01).
+    #[test]
+    fn the_blob_count_keeps_old_and_empty_saves_readable() {
+        assert_eq!(
+            manifest("s", "", &["ab"]),
+            b"\x01\0\0\0s\0\0\0\0\x02\0\0\0ab"
+        );
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let names = |dir: &Path, name: &str| {
+            let c = Container {
+                dir: dir.to_owned(),
+                name: name.into(),
+            };
+            read(&c, None)
+                .unwrap()
+                .into_iter()
+                .map(|(n, d)| (n, String::from_utf8(d).unwrap()))
+                .collect::<Vec<_>>()
+        };
+
+        // Written before the count.
+        let dir = container_dir(root, "old");
+        commit(&dir, 1, "old", "", &[("a", Source::Data(b"kept"))]).unwrap();
+        assert_eq!(
+            std::fs::read(dir.join("v1").join(BLOB_COUNT)).unwrap(),
+            1_u32.to_le_bytes()
+        );
+        std::fs::remove_file(dir.join("v1").join(BLOB_COUNT)).unwrap();
+        assert_eq!(names(&dir, "old"), [("a".to_owned(), "kept".to_owned())]);
+
+        // An empty save is a whole one.
+        let dir = container_dir(root, "empty");
+        commit(&dir, 1, "empty", "", &[("a", Source::Data(b"first"))]).unwrap();
+        commit(&dir, 2, "empty", "", &[]).unwrap();
+        assert!(names(&dir, "empty").is_empty());
+        assert!(!dir.join("v1").exists());
+
+        // A count that does not match the manifest, or is cut short.
+        for count in [&2_u32.to_le_bytes()[..], &[1, 0][..], &[][..]] {
+            let dir = container_dir(&root.join(count.len().to_string()), "bad");
+            commit(&dir, 1, "bad", "", &[("a", Source::Data(b"good"))]).unwrap();
+            commit(&dir, 2, "bad", "", &[("a", Source::Data(b"newer"))]).unwrap();
+            std::fs::write(dir.join("v2").join(BLOB_COUNT), count).unwrap();
+            assert_eq!(
+                names(&dir, "bad"),
+                [("a".to_owned(), "good".to_owned())],
+                "count {count:?}"
+            );
+            assert!(dir.join("v1").is_dir());
+        }
     }
 }
