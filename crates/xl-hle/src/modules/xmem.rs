@@ -41,16 +41,18 @@ fn address_range(flags: u64) -> (usize, usize) {
     (um::HIGH, ((1usize << bits) - 1).min(um::SPACE.1))
 }
 
-/// `XEL_XMEM_PACK=1`: the title's reservations above 4 GiB placed after
+/// The title's reservations (`XEL_XMEM_PACK`, default on) above 4 GiB placed after
 /// the highest one made so far (as a bottom-up allocator would), not in
 /// the first hole from 4 GiB: its heaps stay within 4 GiB of each other.
 /// The title keeps 32-bit offsets from its game heap's base (0xd80400000
 /// in run 1544) to objects it allocates; one allocated in a heap placed
 /// below that base (0x124700000, in a hole under the image) gives a wrong
-/// pointer (crash at +0x2b985e4). Off: first fit, as before.
+/// pointer (crash at +0x2b985e4). On by default: Windows places them
+/// bottom-up too (LarpCity, larpcity/larp, keeps them together the same
+/// way). `XEL_XMEM_PACK=0`: first fit, as before.
 fn xmem_pack() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("XEL_XMEM_PACK").is_ok_and(|v| v.trim() == "1"))
+    *ON.get_or_init(|| !std::env::var("XEL_XMEM_PACK").is_ok_and(|v| v.trim() == "0"))
 }
 
 /// The end of the highest reservation above 4 GiB made ([`xmem_pack`]).
