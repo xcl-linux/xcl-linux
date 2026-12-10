@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 
-use super::bitcode::{Attr, Md, Module, Ty, V};
+use super::bitcode::{Attr, Bin, Cast, Md, Module, Ty, V};
 use super::container::{self, Binding, Psv, SigElement};
 
 /// Where the shader reads its user data: `b0` in this space.
@@ -38,6 +38,8 @@ pub const VIEW_SIGNED: u32 = 1 << 30;
 /// Dwords of the [`SLOT_STRIDES`] buffer's strides: heap indices are
 /// clamped to it.
 pub const SLOT_STRIDES_COUNT: u32 = 1 << 21;
+/// Dwords of a host's table of slot indices ([`slot_index`]): heap indices are clamped to it.
+pub const VIEW_SLOTS_MAX: u32 = 1 << 21;
 /// Where the [`SLOT_STRIDES`] buffer's second table begins (bytes): two
 /// dwords per view heap slot, the title address of the buffer view (or
 /// ray-tracing structure) there, low 32 bits first; 0 for anything else.
@@ -375,6 +377,39 @@ pub(crate) struct Geometry {
 /// RDNA3 took a page fault and removed the device.
 static VIEW_LIMIT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
+/// Where the host keeps each view heap's table of slot indices (0: it keeps none; shaders read
+/// the heap's arrays at the slot itself).
+///
+/// With such a table the host makes one descriptor per distinct record the title writes, at an
+/// index of its own (its "made" entries), and mirrors a slot by writing that index into the
+/// table: 4 bytes in place of a descriptor per array the slot's view is of. Shaders translated
+/// while this is set read the table, a raw buffer of one dword per view heap slot whose
+/// descriptor is the storage buffer at this view heap slot, at the (clamped) slot they compute,
+/// and pick the view at the index they find there. Host slots (the memory windows, the null
+/// slot) index themselves.
+static SLOT_INDEX: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+#[cfg(test)]
+thread_local! {
+    /// For a test's thread alone: [`slot_index`].
+    pub(crate) static SLOT_INDEX_HERE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// See [`SLOT_INDEX`]: `slot` is the view heap slot of the table's storage buffer view (0: no
+/// table). Before any shader is translated (the cache keys on it).
+pub fn set_slot_index(slot: u32) {
+    SLOT_INDEX.store(slot, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// See [`SLOT_INDEX`] (0: none).
+pub fn slot_index() -> u32 {
+    #[cfg(test)]
+    if let Some(slot) = SLOT_INDEX_HERE.get() {
+        return slot;
+    }
+    SLOT_INDEX.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// See [`VIEW_LIMIT`]: `null_slot` is the last slot of the host's view heap, kept null.
 pub fn set_view_heap_limit(null_slot: u32) {
     VIEW_LIMIT.store(null_slot, std::sync::atomic::Ordering::Relaxed);
@@ -447,6 +482,9 @@ pub(crate) struct Shader {
     pub root_srvs: Vec<(u8, V)>,
     /// Root UAVs (raw buffers) read or written, likewise.
     pub root_uavs: Vec<(u8, V)>,
+    /// The handle of the slot index table ([`slot_index`]), made in the
+    /// entry block when first read.
+    slot_table: Option<V>,
     pub flags: u64,
     /// Heap handles made with a non-uniform index.
     pub nonuniform_handles: u32,
@@ -506,6 +544,7 @@ impl Shader {
             root_cbvs: Vec::new(),
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
+            slot_table: None,
             flags: 0,
             nonuniform_handles: 0,
             threads: None,
@@ -791,6 +830,24 @@ impl Shader {
         } else {
             index
         };
+        // The slot's index in the host's table of slot indices
+        // ([`slot_index`]): the view is picked there. (Clamped to the table
+        // whatever the limit: the load has no other bound.)
+        let index = match slot_index() {
+            table if table != 0 && !sampler => {
+                let index = if limit == 0 {
+                    let last = self.m.i32(VIEW_SLOTS_MAX - 1);
+                    let i32t = self.t.i32;
+                    let v = self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[index, last]);
+                    self.m.tag(v, super::bitcode::Tag::Clamp);
+                    v
+                } else {
+                    index
+                };
+                self.slot_index_of(block, index, table)
+            }
+            _ => index,
+        };
         self.flags |= if sampler {
             flags::SAMPLER_HEAP
         } else {
@@ -807,6 +864,29 @@ impl Shader {
             &[index, s, n],
         );
         self.annotate(block, h, props.0, props.1)
+    }
+
+    /// The dword at `index` of the host's table of slot indices, whose
+    /// storage buffer view is at view heap slot `table` ([`slot_index`]).
+    fn slot_index_of(&mut self, block: usize, index: V, table: u32) -> V {
+        let h = match self.slot_table {
+            Some(h) => h,
+            None => {
+                let entry = self.entry;
+                let (k, s, n) = (self.m.i32(table), self.m.bool(false), self.m.bool(false));
+                let h = self.op(entry, "createHandleFromHeap", Attr::ReadNone, self.t.handle, 218, &[k, s, n]);
+                let h = self.annotate(entry, h, 11, 0);
+                self.slot_table = Some(h);
+                h
+            }
+        };
+        self.flags |= flags::RAW_BUFFERS | flags::RESOURCE_HEAP;
+        let two = self.m.i32(2);
+        let byte = self.m.bin(block, Bin::Shl, index, two);
+        let (u, mask, align) = (self.m.undef(self.t.i32), self.m.i8(1), self.m.i32(4));
+        let r = self.op(block, "rawBufferLoad.f32", Attr::ReadOnly, self.t.res_ret, 139, &[h, byte, u, mask, align]);
+        let x = self.m.extract(block, r, 0);
+        self.m.cast(block, Cast::Bitcast, x, self.t.i32)
     }
 
     /// The finished container.
@@ -1328,5 +1408,42 @@ mod tests {
         let kind = super::super::bitcode::census::KINDS.iter()
             .position(|&name| name == "cbuffer_load").unwrap();
         assert_eq!(s.m.census().counts[kind], 2);
+    }
+
+    /// With a host table of slot indices ([`slot_index`]) a view picked
+    /// from the heap is picked at the index the table holds for its slot:
+    /// one more load a pick, through one handle of the table made once; a
+    /// sampler pick reads no table.
+    #[test]
+    fn view_picks_read_the_slot_index_table() {
+        let count = |s: &Shader, name: &str| {
+            let kind = super::super::bitcode::census::KINDS.iter().position(|&k| k == name).unwrap();
+            s.m.census().counts[kind]
+        };
+        let mut seen = Vec::new();
+        for table in [0, (1 << 21) - 2] {
+            SLOT_INDEX_HERE.set(Some(table));
+            let mut s = Shader::new(false);
+            let b = s.entry;
+            let (zero, col) = (s.m.i32(0), s.m.i8(0));
+            for (k, sampler) in [(7u32, false), (9, false), (3, true)] {
+                let i = s.user_word(k);
+                let h = s.heap_handle_at(b, i, sampler, false, (11, 0), false);
+                if sampler {
+                    continue;
+                }
+                let (u, mask, align) = (s.m.undef(s.t.i32), s.m.i8(1), s.m.i32(4));
+                let r = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &[h, zero, u, mask, align]);
+                let x = s.m.extract(b, r, 0);
+                let index = s.m.i32(k);
+                s.op(b, "storeOutput.f32", Attr::NoUnwind, s.t.void, 5, &[index, zero, col, x]);
+            }
+            s.m.terminate(b, super::super::bitcode::Term::Ret);
+            seen.push((count(&s, "buffer_load"), count(&s, "handle")));
+        }
+        let [(loads, handles), (loads_on, handles_on)] = seen[..] else { unreachable!() };
+        assert_eq!(loads_on, loads + 2, "a table load for each view picked, none for the sampler");
+        assert_eq!(handles_on, handles + 1, "the table's handle once");
+        SLOT_INDEX_HERE.set(None);
     }
 }

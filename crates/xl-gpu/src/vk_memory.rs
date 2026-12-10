@@ -149,6 +149,8 @@ pub fn install() -> bool {
 fn install_once() -> bool {
     // Before any shader is translated: heap indices clamp to the null slot.
     xl_shader::emit::set_view_heap_limit(crate::vk::heaps::NULL_SLOT);
+    // And view picks go through the heaps' tables of slot indices (or not).
+    xl_shader::emit::set_slot_index(crate::vk::heaps::slot_index_setting());
     let gpu = match xl_vk::gpu() {
         Ok(g) => g,
         Err(e) => {
