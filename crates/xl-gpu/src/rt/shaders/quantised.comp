@@ -1,0 +1,48 @@
+// The console's quantised positions (vertex format 16, 8 bytes a vertex)
+// as three floats a vertex, one vertex a thread. After LarpCity
+// crates/larp-gpu/src/rt.rs POSITIONS (larpcity/larp, GPL-3.0-or-later).
+// A 32-byte header before the vertices: offset (3 floats), a mode dword,
+// scale (3 floats). A vertex is dwords d0, d1: a = d0 >> 8, b = (d1 &
+// 0xffff) << 8 | d0 & 0xff, c = d1 >> 16; p = (a, b, c) * scale + offset;
+// the mode orders p: 0 (p2, p1, p0), 1 (p1, p2, p0), others (p0, p1, p2).
+// Compiled with: glslc --target-env=vulkan1.3 -O quantised.comp -o quantised.spv
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(local_size_x = 64) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Words {
+    uint w[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer Out {
+    float f[];
+};
+
+layout(push_constant) uniform Push {
+    uint64_t src;   // the header, 32 bytes before the vertices (on 4 bytes)
+    uint64_t dst;   // 12 bytes a vertex
+    uint vertices;
+    uint stride;    // bytes between vertices (a multiple of 4)
+} p;
+
+void main() {
+    uint v = gl_GlobalInvocationID.x;
+    if (v >= p.vertices) {
+        return;
+    }
+    Words b = Words(p.src);
+    vec3 offset = uintBitsToFloat(uvec3(b.w[0], b.w[1], b.w[2]));
+    uint mode = b.w[3];
+    vec3 scale = uintBitsToFloat(uvec3(b.w[4], b.w[5], b.w[6]));
+    uint at = (32u + p.stride * v) >> 2;
+    uint d0 = b.w[at];
+    uint d1 = b.w[at + 1u];
+    vec3 q = vec3(float(d0 >> 8), float(((d1 & 0xffffu) << 8) | (d0 & 0xffu)), float(d1 >> 16));
+    vec3 x = fma(q, scale, offset);
+    vec3 o = mode == 0u ? x.zyx : (mode == 1u ? x.yzx : x);
+    Out r = Out(p.dst);
+    r.f[3u * v] = o.x;
+    r.f[3u * v + 1u] = o.y;
+    r.f[3u * v + 2u] = o.z;
+}

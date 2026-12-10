@@ -94,6 +94,9 @@ pub(crate) enum Cmd {
     Indirect { kind: u32, stride: u32, max: u32, args: u64, count: u64 },
     /// What follows waits for a title memory value (`WaitForValue`).
     WaitValue { address: u64, comparison: u32, reference: u64, wide: bool },
+    /// Host ray-tracing structures built, rehydrated or copied
+    /// (`crate::rt`, `XEL_HOST_RT=1`).
+    Rt(Arc<crate::rt::Op>),
 }
 
 impl Cmd {
@@ -3201,6 +3204,13 @@ impl Replay<'_> {
                 }
             }
             Cmd::Barrier => self.between(),
+            Cmd::Rt(op) => {
+                self.end_rendering();
+                self.barrier();
+                crate::rt::host::run(self.gpu, self.cb, op, &crate::rt::Space);
+                self.barrier();
+                self.forget_compute();
+            }
         }
     }
 }

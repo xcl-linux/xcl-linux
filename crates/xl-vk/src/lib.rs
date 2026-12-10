@@ -52,6 +52,33 @@ pub struct Gpu {
     pub descriptor_props: vk::PhysicalDeviceDescriptorBufferPropertiesEXT<'static>,
     pub mesh: Option<ash::ext::mesh_shader::Device>,
     pub name: String,
+    /// Ray tracing on the host ([`RayTracing`]): acceleration structures
+    /// and ray queries, when the device has them (and `XEL_VK_RT` is not
+    /// `0`).
+    pub rt: Option<RayTracing>,
+}
+
+/// `VK_KHR_acceleration_structure` and `VK_KHR_ray_query` (with deferred
+/// host operations, which the first needs): the host's own ray tracing,
+/// in place of the console's structure builder (`xl-gpu` `rt`).
+pub struct RayTracing {
+    pub accel: ash::khr::acceleration_structure::Device,
+    /// `minAccelerationStructureScratchOffsetAlignment` and the rest.
+    pub properties: vk::PhysicalDeviceAccelerationStructurePropertiesKHR<'static>,
+}
+
+/// The extensions of [`RayTracing`], all or none.
+const RT_EXTENSIONS: [&CStr; 3] = [
+    ash::khr::acceleration_structure::NAME,
+    ash::khr::ray_query::NAME,
+    ash::khr::deferred_host_operations::NAME,
+];
+
+/// Whether the device's ray tracing may be turned on (`XEL_VK_RT`, on
+/// unless `0`). Only turned on: what uses it has switches of its own
+/// (`XEL_HOST_RT`).
+fn rt_wanted() -> bool {
+    std::env::var("XEL_VK_RT").map_or(true, |v| v.trim() != "0")
 }
 
 // SAFETY: the Vulkan handles and loaders are plain values; the queue is
@@ -202,6 +229,9 @@ impl Gpu {
         let mut mesh = vk::PhysicalDeviceMeshShaderFeaturesEXT::default();
         let mut dbuf = vk::PhysicalDeviceDescriptorBufferFeaturesEXT::default();
         let mut rob2 = vk::PhysicalDeviceRobustness2FeaturesEXT::default();
+        let mut accel = vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default();
+        let mut query = vk::PhysicalDeviceRayQueryFeaturesKHR::default();
+        let rt_listed = rt_wanted() && RT_EXTENSIONS.iter().all(|e| has(e));
         let mut all = vk::PhysicalDeviceFeatures2::default()
             .push_next(&mut v11)
             .push_next(&mut v12)
@@ -210,6 +240,9 @@ impl Gpu {
             .push_next(&mut rob2);
         if mesh_shaders {
             all = all.push_next(&mut mesh);
+        }
+        if rt_listed {
+            all = all.push_next(&mut accel).push_next(&mut query);
         }
         // SAFETY: a chain of feature structures.
         unsafe { instance.get_physical_device_features2(physical, &mut all) };
@@ -234,6 +267,10 @@ impl Gpu {
             }
         }
         let (mesh_on, task_on) = (mesh.mesh_shader, mesh.task_shader);
+        let rt_on = rt_listed && accel.acceleration_structure != 0 && query.ray_query != 0 && v12.buffer_device_address != 0;
+        if rt_on {
+            extensions.extend(RT_EXTENSIONS.iter().map(|e| e.as_ptr()));
+        }
         let mut v11 = vk::PhysicalDeviceVulkan11Features { p_next: std::ptr::null_mut(), ..v11 };
         let mut v12 = vk::PhysicalDeviceVulkan12Features { p_next: std::ptr::null_mut(), ..v12 };
         let mut v13 = vk::PhysicalDeviceVulkan13Features { p_next: std::ptr::null_mut(), ..v13 };
@@ -272,6 +309,11 @@ impl Gpu {
             features = features.push_next(&mut uniform);
         }
         tracing::info!(reconverge, quad, uniform_cf, "vulkan: wave reconvergence features");
+        let mut accel_on = vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default().acceleration_structure(true);
+        let mut query_on = vk::PhysicalDeviceRayQueryFeaturesKHR::default().ray_query(true);
+        if rt_on {
+            features = features.push_next(&mut accel_on).push_next(&mut query_on);
+        }
         let priorities = [1.0f32];
         let queues = [vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&priorities)];
         let info = vk::DeviceCreateInfo::default()
@@ -287,9 +329,13 @@ impl Gpu {
         let mut driver = vk::PhysicalDeviceDriverProperties::default();
         let mut hostp = vk::PhysicalDeviceExternalMemoryHostPropertiesEXT::default();
         let host_ext = has(ash::ext::external_memory_host::NAME);
+        let mut aprops = vk::PhysicalDeviceAccelerationStructurePropertiesKHR::default();
         let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut sub).push_next(&mut dprops).push_next(&mut driver);
         if host_ext {
             p2 = p2.push_next(&mut hostp);
+        }
+        if rt_on {
+            p2 = p2.push_next(&mut aprops);
         }
         // SAFETY: a properties chain.
         unsafe { instance.get_physical_device_properties2(physical, &mut p2) };
@@ -320,8 +366,12 @@ impl Gpu {
         let descriptors = ash::ext::descriptor_buffer::Device::new(&instance, &device);
         let mesh = mesh_shaders.then(|| ash::ext::mesh_shader::Device::new(&instance, &device));
         let descriptor_props = vk::PhysicalDeviceDescriptorBufferPropertiesEXT { p_next: std::ptr::null_mut(), ..dprops };
-        tracing::info!(device = %name, family, ?subgroup, mesh_shaders, robust, "Vulkan device");
-        Ok(Gpu { entry, instance, physical, device, family, queue: Mutex::new(queue), properties, memory, subgroup, mesh_shaders, dma_buf, dma_buf_import, host_pointer, driver, descriptors, descriptor_props, mesh, name })
+        let rt = rt_on.then(|| RayTracing {
+            accel: ash::khr::acceleration_structure::Device::new(&instance, &device),
+            properties: vk::PhysicalDeviceAccelerationStructurePropertiesKHR { p_next: std::ptr::null_mut(), ..aprops },
+        });
+        tracing::info!(device = %name, family, ?subgroup, mesh_shaders, robust, ray_tracing = rt.is_some(), "Vulkan device");
+        Ok(Gpu { entry, instance, physical, device, family, queue: Mutex::new(queue), properties, memory, subgroup, mesh_shaders, dma_buf, dma_buf_import, host_pointer, driver, descriptors, descriptor_props, mesh, name, rt })
     }
 
     /// Whether the driver is Mesa's RADV.
@@ -443,5 +493,25 @@ mod tests {
         gpu.run_once(|cb| unsafe { gpu.device.cmd_fill_buffer(cb, b.buffer, 0, 4096, 0xabcd_1234) }).unwrap();
         assert_eq!(&b.bytes()[..4], &0xabcd_1234u32.to_le_bytes());
         b.destroy(gpu);
+    }
+
+    /// Where the device lists acceleration structures and ray queries, the
+    /// device has them on, with the scratch alignment the builds keep.
+    #[test]
+    fn ray_tracing_is_on_where_the_device_has_it() {
+        let gpu = match gpu() {
+            Ok(g) => g,
+            Err(e) => return skip_test("ray_tracing_is_on_where_the_device_has_it", e),
+        };
+        // SAFETY: a plain query.
+        let listed = unsafe { gpu.instance.enumerate_device_extension_properties(gpu.physical) }.unwrap();
+        let has = |e: &CStr| listed.iter().any(|a| a.extension_name_as_c_str() == Ok(e));
+        if !rt_wanted() || !RT_EXTENSIONS.iter().all(|e| has(e)) {
+            return skip_test("ray_tracing_is_on_where_the_device_has_it", "no ray tracing on this device");
+        }
+        let rt = gpu.rt.as_ref().expect("ray tracing on");
+        let align = rt.properties.min_acceleration_structure_scratch_offset_alignment;
+        assert!(align.is_power_of_two() && align <= 256, "{align}");
+        assert!(rt.properties.max_instance_count >= 1 << 16);
     }
 }

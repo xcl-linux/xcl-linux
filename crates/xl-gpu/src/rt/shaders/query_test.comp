@@ -1,0 +1,45 @@
+// Tests only: rays against a top level, one a thread, by inline ray
+// query; each writes (hit, t bits, instance custom index, primitive).
+// Compiled with: glslc --target-env=vulkan1.3 -O query_test.comp -o query_test.spv
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_ray_query : require
+
+layout(local_size_x = 64) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Rays {
+    vec4 r[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer Hits {
+    uvec4 h[];
+};
+
+layout(push_constant) uniform Push {
+    uint64_t tlas;
+    uint64_t rays;  // origin, t max; direction, 0
+    uint64_t hits;
+    uint count;
+    uint flags;
+} p;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= p.count) {
+        return;
+    }
+    vec4 o = Rays(p.rays).r[2u * i];
+    vec4 d = Rays(p.rays).r[2u * i + 1u];
+    rayQueryEXT q;
+    rayQueryInitializeEXT(q, accelerationStructureEXT(p.tlas), p.flags, 0xffu, o.xyz, 0.0, d.xyz, o.w);
+    while (rayQueryProceedEXT(q)) {
+        if (rayQueryGetIntersectionTypeEXT(q, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
+            rayQueryConfirmIntersectionEXT(q);
+        }
+    }
+    uvec4 out_ = uvec4(0u, floatBitsToUint(-1.0), 0xffffffffu, 0xffffffffu);
+    if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionTriangleEXT) {
+        out_ = uvec4(1u, floatBitsToUint(rayQueryGetIntersectionTEXT(q, true)), uint(rayQueryGetIntersectionInstanceCustomIndexEXT(q, true)), uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, true)));
+    }
+    Hits(p.hits).h[i] = out_;
+}

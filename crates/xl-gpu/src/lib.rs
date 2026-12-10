@@ -121,6 +121,8 @@ pub mod lowmem;
 pub mod vk_memory;
 #[cfg(not(windows))]
 pub(crate) mod vk;
+#[cfg(not(windows))]
+pub mod rt;
 #[cfg(windows)]
 #[cfg(windows)]
 mod upload;
