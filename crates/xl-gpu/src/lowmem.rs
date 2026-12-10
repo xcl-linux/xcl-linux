@@ -173,7 +173,9 @@ pub fn check(gpu: &xl_vk::Gpu) -> Plan {
         let heaps = heaps_of(gpu);
         let (a, b) = crate::console::current().title_memory();
         let title = (a + b) as u64;
-        let udmabuf = udmabuf_limit_mb();
+        // udmabuf's limit only binds chunks imported by it.
+        let by_udmabuf = xl_vk::space::host_memory(gpu).is_ok_and(|m| m == xl_vk::space::HostMemory::Udmabuf);
+        let udmabuf = if by_udmabuf { udmabuf_limit_mb() } else { None };
         let plan = plan(&mem, &heaps, title, udmabuf, &|n| std::env::var(n).ok());
         let mb = |b: u64| b >> 20;
         if !xl_nt::um::set_chunk_bytes(plan.chunk as usize) {

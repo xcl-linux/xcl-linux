@@ -5,7 +5,8 @@
 //!   all), with the features the console's work needs.
 //! * [`space::Space`]: the title's address space on the GPU, a sparse buffer
 //!   whose offset `va - SPACE_START` is the title's address `va`; pool
-//!   chunks are imported as dma-bufs and bound into it page by page.
+//!   chunks are imported (udmabuf dma-bufs or host pointers,
+//!   [`space::HostMemory`]) and bound into it page by page.
 //!
 //! Tests that need a device call [`skip_test`] and return when there is none.
 
@@ -36,7 +37,17 @@ pub struct Gpu {
     pub memory: vk::PhysicalDeviceMemoryProperties,
     pub subgroup: (u32, u32),
     pub mesh_shaders: bool,
+    /// `VK_KHR_external_memory_fd` (loaded only when [`Self::dma_buf_import`]).
     pub dma_buf: ash::khr::external_memory_fd::Device,
+    /// Whether dma-bufs can be imported (`VK_EXT_external_memory_dma_buf`
+    /// and `VK_KHR_external_memory_fd` on).
+    pub dma_buf_import: bool,
+    /// `VK_EXT_external_memory_host`, when the device has it, and its
+    /// `minImportedHostPointerAlignment`.
+    pub host_pointer: Option<(ash::ext::external_memory_host::Device, u64)>,
+    /// The driver (`VkPhysicalDeviceDriverProperties`): its id, name and
+    /// info (version) string.
+    pub driver: (vk::DriverId, String, String),
     pub descriptors: ash::ext::descriptor_buffer::Device,
     pub descriptor_props: vk::PhysicalDeviceDescriptorBufferPropertiesEXT<'static>,
     pub mesh: Option<ash::ext::mesh_shader::Device>,
@@ -55,12 +66,15 @@ fn robust_wanted() -> bool {
 }
 
 const DEVICE_EXTENSIONS: &[&CStr] = &[
-    ash::khr::external_memory_fd::NAME,
-    ash::ext::external_memory_dma_buf::NAME,
     ash::ext::descriptor_buffer::NAME,
     ash::ext::robustness2::NAME,
 ];
 const OPTIONAL_EXTENSIONS: &[&CStr] = &[
+    // The title's memory on the GPU (`space`): a dma-buf of udmabuf, or the
+    // host pointer of its mapping; one of the two is needed.
+    ash::khr::external_memory_fd::NAME,
+    ash::ext::external_memory_dma_buf::NAME,
+    ash::ext::external_memory_host::NAME,
     ash::khr::swapchain::NAME,
     ash::ext::mesh_shader::NAME,
     // The console's wave operations inside divergent loops (the ray-tracing
@@ -268,16 +282,54 @@ impl Gpu {
         let queue = unsafe { device.get_device_queue(family, 0) };
         let mut sub = vk::PhysicalDeviceSubgroupSizeControlProperties::default();
         let mut dprops = vk::PhysicalDeviceDescriptorBufferPropertiesEXT::default();
-        let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut sub).push_next(&mut dprops);
+        let mut driver = vk::PhysicalDeviceDriverProperties::default();
+        let mut hostp = vk::PhysicalDeviceExternalMemoryHostPropertiesEXT::default();
+        let host_ext = has(ash::ext::external_memory_host::NAME);
+        let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut sub).push_next(&mut dprops).push_next(&mut driver);
+        if host_ext {
+            p2 = p2.push_next(&mut hostp);
+        }
         // SAFETY: a properties chain.
         unsafe { instance.get_physical_device_properties2(physical, &mut p2) };
         let subgroup = (sub.min_subgroup_size, sub.max_subgroup_size);
         let dma_buf = ash::khr::external_memory_fd::Device::new(&instance, &device);
+        let dma_buf_import = has(ash::khr::external_memory_fd::NAME) && has(ash::ext::external_memory_dma_buf::NAME);
+        let host_pointer = host_ext.then(|| (ash::ext::external_memory_host::Device::new(&instance, &device), hostp.min_imported_host_pointer_alignment.max(1)));
+        let driver = (
+            driver.driver_id,
+            driver.driver_name_as_c_str().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+            driver.driver_info_as_c_str().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+        );
+        // On every run, whatever the log level: testers' logs need it.
+        eprintln!(
+            "xcl-linux: gpu: {name} ({:04x}:{:04x}), driver {:?} \"{}\" \"{}\" version {}, Vulkan {}.{}.{}; dma-buf import {}, host pointer import {}",
+            properties.vendor_id,
+            properties.device_id,
+            driver.0,
+            driver.1,
+            driver.2,
+            driver_version(properties.vendor_id, properties.driver_version),
+            vk::api_version_major(properties.api_version),
+            vk::api_version_minor(properties.api_version),
+            vk::api_version_patch(properties.api_version),
+            if dma_buf_import { "yes" } else { "no" },
+            host_pointer.as_ref().map_or("no".to_string(), |h| format!("yes (alignment {})", h.1)),
+        );
         let descriptors = ash::ext::descriptor_buffer::Device::new(&instance, &device);
         let mesh = mesh_shaders.then(|| ash::ext::mesh_shader::Device::new(&instance, &device));
         let descriptor_props = vk::PhysicalDeviceDescriptorBufferPropertiesEXT { p_next: std::ptr::null_mut(), ..dprops };
         tracing::info!(device = %name, family, ?subgroup, mesh_shaders, robust, "Vulkan device");
-        Ok(Gpu { entry, instance, physical, device, family, queue: Mutex::new(queue), properties, memory, subgroup, mesh_shaders, dma_buf, descriptors, descriptor_props, mesh, name })
+        Ok(Gpu { entry, instance, physical, device, family, queue: Mutex::new(queue), properties, memory, subgroup, mesh_shaders, dma_buf, dma_buf_import, host_pointer, driver, descriptors, descriptor_props, mesh, name })
+    }
+
+    /// Whether the driver is Mesa's RADV.
+    pub fn is_radv(&self) -> bool {
+        self.driver.0 == vk::DriverId::MESA_RADV
+    }
+
+    /// The driver, for logs: name, info and id.
+    pub fn driver_text(&self) -> String {
+        format!("{} {} ({:?}, version {})", self.driver.1, self.driver.2, self.driver.0, driver_version(self.properties.vendor_id, self.properties.driver_version))
     }
 
     /// The first memory type in `bits` with `flags`.
@@ -339,6 +391,16 @@ impl Gpu {
             let ptr = d.map_memory(memory, 0, size, vk::MemoryMapFlags::empty())? as *mut u8;
             Ok(HostBuffer { buffer, memory, ptr, size })
         }
+    }
+}
+
+/// `driverVersion` as its vendor packs it (NVIDIA: 10.8.8.6 bits; the
+/// others: Vulkan's 10.10.12).
+pub fn driver_version(vendor: u32, v: u32) -> String {
+    if vendor == 0x10de {
+        format!("{}.{}.{}.{}", v >> 22, (v >> 14) & 0xff, (v >> 6) & 0xff, v & 0x3f)
+    } else {
+        format!("{}.{}.{}", vk::api_version_major(v), vk::api_version_minor(v), vk::api_version_patch(v))
     }
 }
 
