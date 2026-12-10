@@ -2485,8 +2485,23 @@ pub(crate) fn write_back(gpu: &Gpu) {
         return;
     }
     static SCAN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let began = std::time::Instant::now();
+    let _timed = TexbackTimed(began);
+    if TEXBACK_IN_FLIGHT.load(Ordering::Relaxed) > 0 {
+        TB[TbStat::LatePresents as usize].fetch_add(1, Ordering::Relaxed);
+    }
     if *SCAN.get_or_init(|| std::env::var("XCL_VK_TEXBACK_SCAN").map_or(true, |v| v.trim() != "0")) {
         let due = all_due(kinds);
+        TB[TbStat::Scan as usize].fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        note_due(&due);
+        if texback_async() {
+            if !due.is_empty()
+                && let Err(e) = write_back_async(gpu, &due)
+            {
+                super::once("texback async", format_args!("textures were not copied back: {e:#}"));
+            }
+            return;
+        }
         if texback_batch() && due.len() > 1 {
             if let Err(e) = write_back_all(gpu, &due) {
                 super::once("texback batch", format_args!("textures were not copied back: {e:#}"));
@@ -2505,6 +2520,296 @@ pub(crate) fn write_back(gpu: &Gpu) {
         if let Err(e) = write_back_one(gpu, &image, va, &desc) {
             super::once(&format!("texback {}", desc.format()), format_args!("a texture was not copied back: {e:#}"));
         }
+    }
+}
+
+/// `XCL_VK_TEXBACK_ASYNC=0`: textures copied back at the present, the
+/// title's thread waiting for the GPU to run everything submitted before
+/// (its whole frame: 25-37 ms a frame in the world's slow stretches, run
+/// play7), as before. Otherwise the copies are submitted on their own
+/// with a timeline value and a thread of ours tiles the texels into title
+/// memory once the GPU has run them ([`write_back_async`]).
+fn texback_async() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("XCL_VK_TEXBACK_ASYNC").map_or(true, |v| v.trim() != "0"))
+}
+
+/// What the per-second write-back line adds up (`texback_line`).
+#[derive(Clone, Copy)]
+enum TbStat {
+    /// Textures due, and the bytes of their first mips.
+    Count,
+    Bytes,
+    /// Nanoseconds: the whole write-back at presents; of that the scan for
+    /// what is due; the flush of the work ahead (synchronous: waits for the
+    /// GPU); the copy (synchronous: its round trip, a wait for everything
+    /// submitted before; asynchronous: recorded and submitted); the tiling
+    /// into title memory (on the present's thread or ours).
+    Present,
+    Scan,
+    Flush,
+    Copy,
+    Tile,
+    /// Asynchronous: our thread's wait for the GPU to run the copies, and
+    /// the time from their submission to their landing.
+    LandWait,
+    Latency,
+    Batches,
+    /// Presents that found copies still not landed; landings given up (the
+    /// texture's memory another texture's since).
+    LatePresents,
+    Dropped,
+}
+const TB_STATS: usize = 12;
+static TB: [AtomicU64; TB_STATS] = [const { AtomicU64::new(0) }; TB_STATS];
+/// Textures due by kind (width, height, format) since the last line.
+static TB_KINDS: Mutex<Vec<((u32, u32, u32), u64)>> = Mutex::new(Vec::new());
+
+/// Charges the whole write-back of a present when dropped.
+struct TexbackTimed(std::time::Instant);
+
+impl Drop for TexbackTimed {
+    fn drop(&mut self) {
+        TB[TbStat::Present as usize].fetch_add(self.0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+}
+
+fn tb_add(s: TbStat, since: std::time::Instant) {
+    TB[s as usize].fetch_add(since.elapsed().as_nanos() as u64, Ordering::Relaxed);
+}
+
+/// Counts the textures `due` at a present, their bytes and kinds.
+fn note_due(due: &[(Arc<Image>, u64, ResourceDesc)]) {
+    if due.is_empty() {
+        return;
+    }
+    let mut kinds = TB_KINDS.lock().unwrap_or_else(|e| e.into_inner());
+    for (image, _, desc) in due {
+        let (w, h, _, _) = desc.size();
+        let key = (w as u32, h, desc.format());
+        match kinds.iter_mut().find(|k| k.0 == key) {
+            Some(k) => k.1 += 1,
+            None => kinds.push((key, 1)),
+        }
+        if let Some((_, _, bytes, _)) = texback_shape(image, desc) {
+            TB[TbStat::Bytes as usize].fetch_add(bytes as u64, Ordering::Relaxed);
+        }
+    }
+    TB[TbStat::Count as usize].fetch_add(due.len() as u64, Ordering::Relaxed);
+}
+
+/// The write-back line of the last `frames` frames (per frame), once
+/// anything was due; the counts start again.
+pub(crate) fn texback_line(frames: u64) -> Option<String> {
+    let v: [u64; TB_STATS] = std::array::from_fn(|i| TB[i].swap(0, Ordering::Relaxed));
+    let mut kinds = std::mem::take(&mut *TB_KINDS.lock().unwrap_or_else(|e| e.into_inner()));
+    let f = frames.max(1) as f64;
+    let ms = |s: TbStat| v[s as usize] as f64 / 1e6 / f;
+    if v[TbStat::Count as usize] == 0 && v[TbStat::Batches as usize] == 0 && ms(TbStat::Present) < 0.5 {
+        return None;
+    }
+    kinds.sort_by(|a, b| b.1.cmp(&a.1));
+    let kinds: Vec<String> = kinds.iter().map(|((w, h, fmt), n)| format!("{w}x{h}f{fmt} x{:.1}", *n as f64 / f)).collect();
+    let batches = v[TbStat::Batches as usize];
+    let latency = if batches == 0 { 0.0 } else { v[TbStat::Latency as usize] as f64 / 1e6 / batches as f64 };
+    Some(format!(
+        "texture write-back per frame ({}): {:.1} textures, {:.2} MB [{}]; at presents {:.2} ms (scan {:.2}, flush ahead {:.2}, copies {:.2}, tiling {:.2}); landing thread: GPU wait {:.2} ms, {:.0} batches, {latency:.1} ms from submission to title memory; presents with copies in flight {}, landings given up {}",
+        if texback_async() { "async" } else { "at the present, waiting for the GPU" },
+        v[TbStat::Count as usize] as f64 / f,
+        v[TbStat::Bytes as usize] as f64 / 1e6 / f,
+        kinds.join(", "),
+        ms(TbStat::Present),
+        ms(TbStat::Scan),
+        ms(TbStat::Flush),
+        ms(TbStat::Copy),
+        ms(TbStat::Tile),
+        ms(TbStat::LandWait),
+        batches,
+        v[TbStat::LatePresents as usize],
+        v[TbStat::Dropped as usize],
+    ))
+}
+
+/// One texture of a batch copied back asynchronously.
+struct Back {
+    image: Arc<Image>,
+    va: u64,
+    texture: xl_formats::texture::Texture,
+    row: usize,
+    bytes: usize,
+    /// Where its texels are in the batch's buffer.
+    offset: u64,
+}
+
+/// The copies of a present, submitted with timeline `value`: landed in
+/// title memory by [`landing`] once the GPU has reached it.
+struct Batch {
+    value: u64,
+    pool: vk::CommandPool,
+    host: xl_vk::HostBuffer,
+    backs: Vec<Back>,
+    sent: std::time::Instant,
+}
+
+// SAFETY: our objects; the mapping is only read by the thread that lands it.
+unsafe impl Send for Batch {}
+
+static LANDING: Mutex<std::collections::VecDeque<Batch>> = Mutex::new(std::collections::VecDeque::new());
+static LANDING_MOVED: std::sync::Condvar = std::sync::Condvar::new();
+/// Batches submitted and not yet landed.
+static TEXBACK_IN_FLIGHT: AtomicU64 = AtomicU64::new(0);
+/// The most batches in flight: a present beyond it waits for the oldest
+/// (the GPU more than that many presents behind).
+const MOST_IN_FLIGHT: u64 = 4;
+
+/// The textures `due` copied back without the present waiting for the GPU:
+/// the copies are recorded into a command buffer of their own and
+/// submitted behind everything submitted so far (the work ahead in front),
+/// with a timeline value; [`landing`] tiles the texels into title memory
+/// once the GPU has run them. The title sees them as soon as the GPU has
+/// run its frame, not at its present: a read in between sees the frame
+/// before, as on the console before its GPU has run (VIctoria's
+/// `texback` lands them the same way, once the list has run). The water's
+/// height maps are sampled for what floats, the phone's photo is encoded
+/// after the title waited for the frame that drew it: a frame late at most.
+fn write_back_async(gpu: &Gpu, due: &[(Arc<Image>, u64, ResourceDesc)]) -> Result<()> {
+    let mut backs = Vec::new();
+    let mut copies = Vec::new();
+    let mut total = 0u64;
+    for (image, va, desc) in due {
+        let Some((texture, row, bytes, copy)) = texback_shape(image, desc) else { continue };
+        let offset = total.next_multiple_of(256);
+        total = offset + bytes as u64;
+        copies.push((image.image, copy.buffer_offset(offset)));
+        backs.push(Back { image: image.clone(), va: *va, texture, row, bytes, offset });
+    }
+    if backs.is_empty() {
+        return Ok(());
+    }
+    // The GPU this many presents behind: wait for the oldest batch.
+    if TEXBACK_IN_FLIGHT.load(Ordering::Acquire) >= MOST_IN_FLIGHT {
+        let waited = std::time::Instant::now();
+        let mut q = LANDING.lock().unwrap_or_else(|e| e.into_inner());
+        while TEXBACK_IN_FLIGHT.load(Ordering::Acquire) >= MOST_IN_FLIGHT {
+            q = LANDING_MOVED.wait(q).unwrap_or_else(|e| e.into_inner());
+        }
+        drop(q);
+        tb_add(TbStat::Flush, waited);
+    }
+    let recording = std::time::Instant::now();
+    let host = gpu.host_buffer(total, vk::BufferUsageFlags::TRANSFER_DST)?;
+    let d = &gpu.device;
+    // SAFETY: our own pool and command buffer, recorded here, submitted
+    // once, freed by the landing thread after the GPU has run it.
+    let made = unsafe {
+        (|| -> Result<(vk::CommandPool, u64)> {
+            let pool = d.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(gpu.family), None)?;
+            let cb = d.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1))?[0];
+            d.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))?;
+            super::record::full_barrier(gpu, cb);
+            for (image, copy) in &copies {
+                // Our image, in GENERAL layout.
+                d.cmd_copy_image_to_buffer(cb, *image, vk::ImageLayout::GENERAL, host.buffer, std::slice::from_ref(copy));
+            }
+            super::record::full_barrier(gpu, cb);
+            d.end_command_buffer(cb)?;
+            match super::record::submit_alone(gpu, cb) {
+                Ok(value) => Ok((pool, value)),
+                Err(e) => {
+                    d.destroy_command_pool(pool, None);
+                    Err(e)
+                }
+            }
+        })()
+    };
+    let (pool, value) = match made {
+        Ok(m) => m,
+        Err(e) => {
+            host.destroy(gpu);
+            return Err(e);
+        }
+    };
+    tb_add(TbStat::Copy, recording);
+    TEXBACK_IN_FLIGHT.fetch_add(1, Ordering::AcqRel);
+    LANDING.lock().unwrap_or_else(|e| e.into_inner()).push_back(Batch { value, pool, host, backs, sent: std::time::Instant::now() });
+    start_landing();
+    LANDING_MOVED.notify_all();
+    Ok(())
+}
+
+fn start_landing() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        std::thread::Builder::new().name("xcl-texback".into()).spawn(landing).expect("the write-back thread");
+    });
+}
+
+/// Our thread: each batch, in order, landed once the GPU has run it.
+fn landing() {
+    let Ok(gpu) = xl_vk::gpu() else { return };
+    loop {
+        let value = {
+            let mut q = LANDING.lock().unwrap_or_else(|e| e.into_inner());
+            while q.is_empty() {
+                q = LANDING_MOVED.wait(q).unwrap_or_else(|e| e.into_inner());
+            }
+            q[0].value
+        };
+        let waited = std::time::Instant::now();
+        super::record::wait_for(gpu, value);
+        tb_add(TbStat::LandWait, waited);
+        let Some(batch) = LANDING.lock().unwrap_or_else(|e| e.into_inner()).pop_front() else { continue };
+        land(gpu, batch);
+        // Under the lock, so a waiter is either before its check or waiting.
+        let q = LANDING.lock().unwrap_or_else(|e| e.into_inner());
+        TEXBACK_IN_FLIGHT.fetch_sub(1, Ordering::AcqRel);
+        drop(q);
+        LANDING_MOVED.notify_all();
+    }
+}
+
+/// Tiles the texels of `batch` (run by the GPU) into title memory, and
+/// frees what it holds. A texture whose memory a later texture has taken
+/// since ([`supersede_under`]) is left alone: that memory is no longer its.
+fn land(gpu: &Gpu, batch: Batch) {
+    let tiling = std::time::Instant::now();
+    for back in &batch.backs {
+        if back.image.superseded.load(Ordering::Relaxed) || back.image.replaced.load(Ordering::Relaxed) {
+            TB[TbStat::Dropped as usize].fetch_add(1, Ordering::Relaxed);
+            continue;
+        }
+        // SAFETY: the mapping holds every back's bytes at its offset; the
+        // GPU has run the copies (the batch's value reached).
+        let linear = unsafe { std::slice::from_raw_parts(batch.host.ptr.add(back.offset as usize), back.bytes) };
+        tile_into_title(&back.texture, back.va, linear, back.row, back.bytes);
+    }
+    tb_add(TbStat::Tile, tiling);
+    TB[TbStat::Latency as usize].fetch_add(batch.sent.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    TB[TbStat::Batches as usize].fetch_add(1, Ordering::Relaxed);
+    // SAFETY: the pool's command buffer has run.
+    unsafe { gpu.device.destroy_command_pool(batch.pool, None) };
+    batch.host.destroy(gpu);
+}
+
+/// The first mip's `linear` texels tiled into the texture's title memory
+/// at `va` (the console's layout; the other levels left as they are).
+fn tile_into_title(texture: &xl_formats::texture::Texture, va: u64, linear: &[u8], row: usize, bytes: usize) {
+    let Some(plane) = texture.planes.first() else { return };
+    let layout = &plane.layout;
+    let mut tiled = vec![0u8; layout.size as usize];
+    let at = va + plane.offset;
+    read_title(at, &mut tiled);
+    if layout.tile(&mut tiled, 0, 0, linear, row, bytes).is_ok() {
+        crate::host::write_from(at as *mut u8, &tiled);
+    }
+}
+
+/// Waits until every batch copied back asynchronously has landed (tests).
+#[cfg(test)]
+fn texback_settle() {
+    let mut q = LANDING.lock().unwrap_or_else(|e| e.into_inner());
+    while TEXBACK_IN_FLIGHT.load(Ordering::Acquire) > 0 {
+        q = LANDING_MOVED.wait(q).unwrap_or_else(|e| e.into_inner());
     }
 }
 
@@ -2555,7 +2860,9 @@ fn texback_shape(image: &Image, desc: &ResourceDesc) -> Option<(xl_formats::text
 /// [`write_back_one`] for each of `due`, in one GPU round trip: the
 /// uploads ahead flushed once, every copy in one submission.
 fn write_back_all(gpu: &Gpu, due: &[(Arc<Image>, u64, ResourceDesc)]) -> Result<()> {
+    let flushing = std::time::Instant::now();
     super::record::flush_ahead(gpu)?;
+    tb_add(TbStat::Flush, flushing);
     let mut work = Vec::new();
     for (image, va, desc) in due {
         let Some((texture, row, bytes, copy)) = texback_shape(image, desc) else { continue };
@@ -2565,6 +2872,7 @@ fn write_back_all(gpu: &Gpu, due: &[(Arc<Image>, u64, ResourceDesc)]) -> Result<
     if work.is_empty() {
         return Ok(());
     }
+    let copying = std::time::Instant::now();
     let ran = gpu.run_once(|cb| {
         super::record::full_barrier(gpu, cb);
         for (image, _, _, _, _, copy, host) in &work {
@@ -2573,22 +2881,17 @@ fn write_back_all(gpu: &Gpu, due: &[(Arc<Image>, u64, ResourceDesc)]) -> Result<
         }
         super::record::full_barrier(gpu, cb);
     });
+    tb_add(TbStat::Copy, copying);
+    let tiling = std::time::Instant::now();
     for (_, va, texture, row, bytes, _, host) in work {
-        if ran.is_ok()
-            && let Some(plane) = texture.planes.first()
-        {
-            let layout = &plane.layout;
-            let mut tiled = vec![0u8; layout.size as usize];
-            let at = va + plane.offset;
-            read_title(at, &mut tiled);
+        if ran.is_ok() {
             // SAFETY: the mapping holds `bytes`.
             let linear = unsafe { std::slice::from_raw_parts(host.ptr, bytes) };
-            if layout.tile(&mut tiled, 0, 0, linear, row, bytes).is_ok() {
-                crate::host::write_from(at as *mut u8, &tiled);
-            }
+            tile_into_title(&texture, va, linear, row, bytes);
         }
         host.destroy(gpu);
     }
+    tb_add(TbStat::Tile, tiling);
     ran
 }
 
@@ -2990,6 +3293,84 @@ mod tests {
             assert_eq!(one, mem(3 + i), "image {i}: together as alone");
         }
         assert_ne!(mem(0), mem(1), "each image its own");
+    }
+
+    /// Textures copied back asynchronously ([`write_back_async`]) land in
+    /// title memory as copied back waiting ([`write_back_one`]), once our
+    /// thread has seen the GPU run them; the present does not wait.
+    #[test]
+    fn textures_copied_back_async_land_as_copied_back_waiting() {
+        let name = "textures_copied_back_async_land_as_copied_back_waiting";
+        let gpu = match xl_vk::gpu() {
+            Ok(g) => g,
+            Err(e) => return xl_vk::skip_test(name, e),
+        };
+        if !crate::vk_memory::install() {
+            return xl_vk::skip_test(name, "no space");
+        }
+        use xl_nt::um::{self, GRANULE, SPACE};
+        let mut w = [0u32; 14];
+        // 2D, 64x64, one mip, R32G32_FLOAT (as texback's 64x64f16).
+        w[0] = 3;
+        w[4] = 64;
+        w[6] = 64;
+        w[7] = 1 | 1 << 16;
+        w[8] = 16;
+        w[9] = 1;
+        let desc = crate::resource::ResourceDesc::from_words(&w);
+        let size = crate::resource::texture_layout(&desc).expect("a layout").planes[0].layout.size as usize;
+        let room = size.next_multiple_of(4096);
+        let bytes = (6 * room).next_multiple_of(GRANULE);
+        let va = um::reserve(0, bytes, GRANULE, um::HIGH, SPACE.1, 0x04, um::Kind::Private).unwrap() as u64;
+        assert!(um::commit(va as usize, bytes, 0x04));
+        let images: Vec<Arc<Image>> = (0..3).map(|i| Arc::new(make(gpu, &desc, va + (i * room) as u64).expect("an image"))).collect();
+        let dv = &gpu.device;
+        let range = |a| vk::ImageSubresourceRange::default().aspect_mask(a).level_count(1).layer_count(1);
+        super::super::record::flush_ahead(gpu).expect("ahead");
+        gpu.run_once(|cb| unsafe {
+            for (i, x) in images.iter().enumerate() {
+                let v = 1.25 + i as f32;
+                dv.cmd_clear_color_image(cb, x.image, vk::ImageLayout::GENERAL, &vk::ClearColorValue { float32: [v, -v, 0.0, 0.0] }, &[range(vk::ImageAspectFlags::COLOR)]);
+            }
+            super::super::record::full_barrier(gpu, cb);
+        })
+        .expect("a run");
+        for (i, x) in images.iter().enumerate() {
+            write_back_one(gpu, x, va + (i * room) as u64, &desc).expect("copied back");
+        }
+        let due: Vec<(Arc<Image>, u64, ResourceDesc)> = images.iter().enumerate().map(|(i, x)| (x.clone(), va + ((3 + i) * room) as u64, desc)).collect();
+        write_back_async(gpu, &due).expect("submitted");
+        texback_settle();
+        // SAFETY: committed title memory.
+        let mem = |i: usize| unsafe { std::slice::from_raw_parts((va as usize + i * room) as *const u8, size).to_vec() };
+        for i in 0..3 {
+            let one = mem(i);
+            assert!(one.iter().any(|&b| b != 0), "image {i} was copied back");
+            assert_eq!(one, mem(3 + i), "image {i}: landed as copied back waiting");
+        }
+        // A texture whose memory another took meanwhile is not landed.
+        let room5 = va + (5 * room) as u64;
+        // SAFETY: committed title memory.
+        unsafe { std::ptr::write_bytes(room5 as *mut u8, 0, size) };
+        images[2].superseded.store(true, Ordering::Relaxed);
+        write_back_async(gpu, &[(images[2].clone(), room5, desc)]).expect("submitted");
+        texback_settle();
+        assert!(mem(5).iter().all(|&b| b == 0), "superseded: left alone");
+    }
+
+    /// The per-second line tells textures, megabytes and kinds per frame,
+    /// and says nothing when nothing was due.
+    #[test]
+    fn the_write_back_line_tells_count_bytes_and_kinds() {
+        let _ = texback_line(1);
+        TB[TbStat::Count as usize].fetch_add(4, Ordering::Relaxed);
+        TB[TbStat::Bytes as usize].fetch_add(2_000_000, Ordering::Relaxed);
+        TB_KINDS.lock().unwrap().push(((256, 256, 41), 4));
+        let line = texback_line(2).expect("a line");
+        assert!(line.contains("2.0 textures"), "{line}");
+        assert!(line.contains("256x256f41 x2.0"), "{line}");
+        // (Other tests may copy back meanwhile; this one alone has bytes.)
+        assert!(line.contains("MB"), "{line}");
     }
 
     /// A present's eviction asked for on our thread runs, once for those
