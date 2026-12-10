@@ -1,6 +1,6 @@
 //! Rule #1, enforced at runtime: game-derived data never lands in the repo.
 //!
-//! Everything VIctory produces from the user's files (converted assets,
+//! Everything XEL-Linux produces from the user's files (converted assets,
 //! prepared images, shader caches, crash dumps) is as much "from the game"
 //! as the files themselves. Every tool that writes such output must call
 //! [`ensure_outside_repo`] on the destination first. The static half of the
@@ -30,7 +30,7 @@ fn compiled_workspace_root() -> PathBuf {
 #[derive(Debug, thiserror::Error)]
 pub enum PolicyError {
     #[error(
-        "refusing to use {path} for game-derived data: it is inside the VIctory source tree \
+        "refusing to use {path} for game-derived data: it is inside the XEL-Linux source tree \
          ({root}). Keep game files, caches and outputs outside the repository or under \
          its git-ignored local folder"
     )]
@@ -42,7 +42,7 @@ pub enum PolicyError {
     },
 }
 
-/// Returns `Ok` only if `path` is outside every VIctory source tree, or under
+/// Returns `Ok` only if `path` is outside every XEL-Linux source tree, or under
 /// a tree's [`LOCAL_DIR`].
 ///
 /// `path` does not have to exist yet. Two checks are made:
@@ -161,16 +161,29 @@ mod tests {
         assert!(ensure_outside_repo(&path).is_err());
     }
 
+    /// A temporary folder outside this source tree. Tests are given a
+    /// `TMPDIR` inside it (`local/tmp`, see `.cargo/config.toml`), where
+    /// the guard allows everything, so these tests use the system's.
+    fn outside_tempdir() -> tempfile::TempDir {
+        let root = std::fs::canonicalize(compiled_workspace_root()).unwrap();
+        let base = [std::env::temp_dir(), PathBuf::from("/tmp")]
+            .into_iter()
+            .filter_map(|d| std::fs::canonicalize(d).ok())
+            .find(|d| d.is_dir() && !d.starts_with(&root))
+            .expect("a temporary folder outside the source tree");
+        tempfile::Builder::new().prefix("xel-policy-").tempdir_in(base).unwrap()
+    }
+
     #[test]
     fn rejects_other_clones_via_marker() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = outside_tempdir();
         std::fs::write(tmp.path().join(ROOT_MARKER), "").unwrap();
         assert!(ensure_outside_repo(&tmp.path().join("cache")).is_err());
     }
 
     #[test]
     fn accepts_unrelated_directories() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = outside_tempdir();
         ensure_outside_repo(&tmp.path().join("does").join("not").join("exist")).unwrap();
     }
 
