@@ -306,6 +306,11 @@ fn shader_input(build: &[u8; 32], container: &[u8]) -> Vec<u8> {
     if xl_shader::emit::sick::applies_to(container) {
         key = blake3::derive_key(&xl_shader::emit::sick::revision(), build);
     }
+    // A listed trace program with host ray queries (`XEL_HOST_RT=1`); off,
+    // every key stays as it was.
+    if xl_shader::emit::sites::applies_to(container) {
+        key = blake3::derive_key(&xl_shader::emit::sites::revision(), &key);
+    }
     [&key[..], container].concat()
 }
 

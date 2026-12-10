@@ -110,6 +110,7 @@ pub mod ray_probe;
 mod rect;
 mod sampler;
 mod shader;
+pub mod sites;
 pub mod shadow_mask;
 pub mod glass_dirt;
 pub mod glass_dither;
@@ -602,13 +603,26 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     let mut native = native;
     debug_patch(&mut native.code);
     let p = crate::spill::build(&native)?;
+    // Host ray queries in place of listed structure walks (`XEL_HOST_RT=1`,
+    // [`sites`]); as before if that form does not translate.
+    if let Some(q) = sites::substituted(&c, &native, &p) {
+        match emit_stages(&c, &native, &q) {
+            Ok(shader) => return Ok(shader),
+            Err(e) => sites::note(sites::hash(container), &format!("translated with its walks: {e}")),
+        }
+    }
+    emit_stages(&c, &native, &p)
+}
+
+/// The stages after the program is built: structure, resources, I/O, emission.
+fn emit_stages(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<HostShader, ShaderError> {
     // Structurisation first: tracing per-lane descriptors needs it (its
     // failure is reported after the earlier stages').
-    let st = structure::structure(&p);
-    let res = resource::track(&p, &native.layout, native.stage, st.as_ref().ok())?;
-    let io = io::raise(&p, &native)?;
+    let st = structure::structure(p);
+    let res = resource::track(p, &native.layout, native.stage, st.as_ref().ok())?;
+    let io = io::raise(p, native)?;
     let st = st?;
-    emit(&c, &native, &p, &st, &io, &res)
+    emit(c, native, p, &st, &io, &res)
 }
 
 /// [`emit`] with the same second tries as [`translate`] (first halves of

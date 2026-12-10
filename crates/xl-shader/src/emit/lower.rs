@@ -32,6 +32,10 @@ mod halves;
 #[path = "f16_round_tests.rs"]
 mod f16_round_tests;
 
+/// Host ray queries in place of listed structure walks (`super::sites`).
+#[path = "rayquery.rs"]
+pub(super) mod rayquery;
+
 type Why = &'static str;
 
 fn one_guest_page(bits: u32, residue: u32, offset: i32, words: u32) -> bool {
@@ -745,6 +749,9 @@ struct Lower<'a> {
     fault_tag: Option<u32>,
     sick: bool,
     sick_marks: HashMap<u8, V>,
+    /// The open ray queries of sites with a candidate body, by site ordinal
+    /// ([`rayquery::OpenQuery`]).
+    ray_queries: HashMap<u32, rayquery::OpenQuery>,
 }
 
 /// Iterations after which a loop is left (per entry into it), unless
@@ -2675,6 +2682,7 @@ impl<'a> Lower<'a> {
             s,
             x,
             bad,
+            ray_queries: HashMap::new(),
             lane_fail: HashMap::new(),
             vals: HashMap::new(),
             floats: HashMap::new(),
@@ -8266,6 +8274,10 @@ impl<'a> Lower<'a> {
             && super::builder_fences();
         if ordered {
             self.memory_fence();
+        }
+        // A host ray query's step in place of a structure walk (`super::sites`).
+        if let Some(s) = super::sites::Synthetic::of(&inst.machine) {
+            return self.synthetic(inst, b, i, s).map_err(|why| unsupported(offset, why));
         }
         let r = match &inst.fields {
             Fields::Sop { .. } => self.sop(inst),

@@ -505,7 +505,6 @@ impl State {
 /// The device address of the host top level at title address `at` (for
 /// a program that queries the structure a view names), with the shadow
 /// to hold while work that uses it may run.
-#[allow(dead_code)]
 pub(crate) fn top_level(at: u64) -> Option<Arc<Shadow>> {
     state().map.get(&at).filter(|s| s.top).cloned()
 }
@@ -686,7 +685,6 @@ fn empty_top(gpu: &Gpu, rt: &xl_vk::RayTracing) -> Option<Arc<Shadow>> {
 }
 
 /// The empty top level's device address and shadow.
-#[allow(dead_code)]
 pub(crate) fn empty_top_level() -> Option<Arc<Shadow>> {
     let gpu = crate::vk::gpu().or_else(|| xl_vk::gpu().ok())?;
     ready(gpu).map(|r| r.empty.clone())
@@ -1231,6 +1229,7 @@ fn report() {
         let s = state();
         (s.map.len(), s.map.values().filter(|s| s.top).count())
     };
+    let bound = super::bind::counts();
     tracing::info!(
         calls = format_args!("{} builds, {} rehydrates, {} copies", c(C_CALL_BUILDS), c(C_CALL_REHYDRATES), c(C_CALL_COPIES)),
         built = format_args!("{} bottom, {} top, {} updates ({} made full builds), {} rehydrated, {} compacted, {} cloned", c(C_BOTTOMS), c(C_TOPS), c(C_UPDATES), c(C_UPDATE_AS_BUILD), c(C_REHYDRATED), c(C_COMPACTED), c(C_CLONED)),
@@ -1240,6 +1239,7 @@ fn report() {
         not_built = format_args!("refused {:?}, not in GPU memory {}, no memory {}, vertex format {}, copies without source {}", refused, c(C_NO_GPU_MEMORY), c(C_NO_MEMORY), c(C_FORMAT), c(C_COPY_WITHOUT)),
         posts = format_args!("{} answered, {} of other types", c(C_POSTS), c(C_POSTS_OTHER)),
         freed = c(C_FREED),
+        queried = format_args!("{} views bound to a host top level, {} to the empty one, {} to none", bound.0, bound.1, bound.2),
         "host ray tracing"
     );
 }

@@ -342,6 +342,8 @@ pub(crate) mod flags {
     pub(crate) const ATOMIC_HEAP64: u64 = 1 << 32;
     pub(crate) const RESOURCE_HEAP: u64 = 1 << 30;
     pub(crate) const SAMPLER_HEAP: u64 = 1 << 31;
+    /// Inline ray queries (`super::super::sites`).
+    pub(crate) const RAYTRACING_TIER_1_1: u64 = 1 << 25;
 }
 
 pub(crate) struct Types {
@@ -632,7 +634,7 @@ impl Shader {
     }
 
     /// The handle of the user-data constant buffer, made in the entry block.
-    fn user_data_handle(&mut self) -> V {
+    pub(crate) fn user_data_handle(&mut self) -> V {
         let bind = [
             self.m.i32(0),
             self.m.i32(0),
@@ -698,6 +700,26 @@ impl Shader {
         );
         let h = self.annotate(block, h, 11, 0);
         self.flags |= flags::RAW_BUFFERS;
+        self.root_srvs.push((slot, h));
+        h
+    }
+
+    /// The handle of the host ray-tracing structure `t<slot>` in [`ROOT_CBV_SPACE`]
+    /// (`super::sites::SLOT_RTAS`), made in the entry block. After LarpCity
+    /// crates/larp-shader/src/emit/shader.rs (larpcity/larp, GPL-3.0-or-later).
+    pub(crate) fn rtas_handle(&mut self, slot: u8) -> V {
+        if let Some(&(_, h)) = self.root_srvs.iter().find(|r| r.0 == slot) {
+            return h;
+        }
+        let r = self.m.i32(u32::from(slot));
+        let bind = [r, r, self.m.i32(ROOT_CBV_SPACE), self.m.i8(0)];
+        let bind = self.m.aggregate(self.t.bind, &bind);
+        let f = self.m.bool(false);
+        let block = self.entry;
+        let h = self.op(block, "createHandleFromBinding", Attr::ReadNone, self.t.handle, 217, &[bind, r, f]);
+        // (shape 16: a ray-tracing structure)
+        let h = self.annotate(block, h, 16, 0);
+        self.flags |= flags::RAW_BUFFERS | flags::RAYTRACING_TIER_1_1;
         self.root_srvs.push((slot, h));
         h
     }
@@ -1020,6 +1042,16 @@ impl Shader {
                 let u = self.m.undef(p);
                 let mut list = Vec::new();
                 for (n, (slot, _)) in self.root_srvs.clone().into_iter().enumerate() {
+                    // A host ray-tracing structure (`super::sites`): shape 16, its element
+                    // type (tag 0) i32 (4), as the HLSL compiler declares one.
+                    let (u, shape, extra) = if super::sites::is_rtas_slot(slot) {
+                        let ty = self.m.named_struct("struct.RaytracingAccelerationStructure", vec![self.t.i32]);
+                        let p = self.m.ptr(ty);
+                        let extra = vec![Some(i32c(&mut self, 0)), Some(i32c(&mut self, 4))];
+                        (self.m.undef(p), 16, Some(self.m.md_node(extra)))
+                    } else {
+                        (u, 11, None)
+                    };
                     let ops = vec![
                         Some(i32c(&mut self, n as u32)),
                         Some(self.m.md_value(u)),
@@ -1027,16 +1059,16 @@ impl Shader {
                         Some(i32c(&mut self, ROOT_CBV_SPACE)),
                         Some(i32c(&mut self, u32::from(slot))),
                         Some(i32c(&mut self, 1)),
-                        Some(i32c(&mut self, 11)),
+                        Some(i32c(&mut self, shape)),
                         Some(i32c(&mut self, 0)),
-                        None,
+                        extra,
                     ];
                     list.push(Some(self.m.md_node(ops)));
                     bindings.push(Binding {
                         kind: 4,
                         space: ROOT_CBV_SPACE,
                         register: u32::from(slot),
-                        dxil_kind: 11,
+                        dxil_kind: shape,
                     });
                 }
                 srvs = Some(self.m.md_node(list));
@@ -1296,6 +1328,9 @@ impl Shader {
         }
         if self.flags & flags::SAMPLER_HEAP != 0 {
             features |= 0x400_0000;
+        }
+        if self.flags & flags::RAYTRACING_TIER_1_1 != 0 {
+            features |= 0x10_0000;
         }
         if self.flags & flags::ATOMIC_TYPED64 != 0 {
             features |= 0x40_0000;
