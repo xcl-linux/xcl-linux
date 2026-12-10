@@ -1074,7 +1074,37 @@ pub(crate) fn twin_copy(gpu: &Gpu, cb: vk::CommandBuffer, image: &Image, twins: 
 /// Images by resource object.
 static BY_RESOURCE: Mutex<Option<HashMap<usize, (u64, Arc<Image>)>>> = Mutex::new(None);
 /// Images of placed memory by address and shape.
-static BY_ADDRESS: Mutex<Option<HashMap<(u64, [u32; 6]), Arc<Image>>>> = Mutex::new(None);
+static BY_ADDRESS: Mutex<Option<HashMap<(u64, [u32; 6]), Arc<Image>, std::hash::BuildHasherDefault<Words>>>> = Mutex::new(None);
+
+/// A hash of [`BY_ADDRESS`]'s keys, a multiply a word: looked up under its
+/// lock at each first slot write of a texture record in a heap sync (some
+/// 10,000 a frame), where SipHash was a third of the look-up.
+#[derive(Default)]
+struct Words(u64);
+
+impl std::hash::Hasher for Words {
+    fn finish(&self) -> u64 {
+        // The high bits of the product are the well mixed ones.
+        self.0.rotate_left(26)
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        let mut chunks = bytes.chunks_exact(8);
+        for c in &mut chunks {
+            self.write_u64(u64::from_le_bytes(c.try_into().expect("8 bytes")));
+        }
+        let rest = chunks.remainder();
+        if !rest.is_empty() {
+            let mut w = [0u8; 8];
+            w[..rest.len()].copy_from_slice(rest);
+            self.write_u64(u64::from_le_bytes(w));
+        }
+    }
+
+    fn write_u64(&mut self, v: u64) {
+        self.0 = (self.0.rotate_left(5) ^ v).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
 
 /// Every image by the title memory it stands for and its shape without the
 /// format (address, width, height, depth, mips, dimension), with the
@@ -1218,7 +1248,7 @@ pub(crate) fn let_go_placed(address: u64) {
 pub(crate) fn of_placed(gpu: &Gpu, address: u64, desc: &ResourceDesc) -> Option<Arc<Image>> {
     let key = (address, shape(desc));
     let mut all = BY_ADDRESS.lock().unwrap_or_else(|e| e.into_inner());
-    let all = all.get_or_insert_with(HashMap::new);
+    let all = all.get_or_insert_with(Default::default);
     if let Some(i) = all.get(&key) {
         i.touch();
         return Some(i.clone());
