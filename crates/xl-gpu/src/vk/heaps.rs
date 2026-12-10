@@ -1540,6 +1540,41 @@ impl VkHeap {
         self.sync_ranges(gpu, &mut shadow, slots, ranges, true)
     }
 
+    /// Mirrors slots `first..end` now if the mirror is free ([`table_filled`]):
+    /// a sync of its own, as [`presync`]'s, on the calling thread (a title
+    /// thread: it never waits for the locks). Whether it did.
+    pub(crate) fn capture(&self, gpu: &Gpu, first: u32, end: u32) -> bool {
+        if self.samplers || first >= end || self.fresh.load(std::sync::atomic::Ordering::Relaxed) {
+            return false;
+        }
+        // Never waited for: a title thread waiting on another's fill spent
+        // more than the fills saved (`table_fill_cost`: on 8 threads
+        // spinning up to 40 us, 151 ms of the fill threads a frame for 8 ms
+        // of the sync's 17).
+        let (Ok(mut shadow), Ok(mut slots)) = (self.shadow.try_lock(), self.slots.try_lock()) else {
+            super::timing::counted("table fill: heap busy", 0);
+            return false;
+        };
+        let _fills = super::ahead::fills();
+        slots.begin();
+        self.ensure_ids(&slots, end - first);
+        // Not shared among threads: a table is a few slots, and the
+        // fills are many threads' already. (Timed apart from the syncs'
+        // slot writes.)
+        let time = std::time::Instant::now();
+        // Read now, so not again by the next sync: their marks are cleared
+        // first (a write after this marks its slot again).
+        if self.marked {
+            xl_nt::marks::unmark(self.start, first, end);
+        }
+        FILLING.set(true);
+        let (changed, _) = self.sync_serial(gpu, &mut shadow, &mut slots, vec![(first, end)], true);
+        FILLING.set(false);
+        slots.charge_got();
+        super::timing::fill_mirrored(time.elapsed(), changed);
+        true
+    }
+
     /// [`presync`] of this heap: its marked slots alone (no audit, no
     /// sweep: those belong to [`VkHeap::sync`]). Nothing before the heap's
     /// first sync, which reads it whole.
@@ -1602,9 +1637,11 @@ impl VkHeap {
         // The changed slots' views are looked up a batch at a time
         // ([`view_batch`]), then written in the same order.
         let batch = view_batch();
-        let mut at_slots: Vec<u32> = Vec::with_capacity(batch);
-        let mut records: Vec<[u32; 3]> = Vec::with_capacity(batch);
-        let mut views: Vec<Option<View>> = Vec::with_capacity(batch);
+        // (Room for no more than the slots read: a table's sync is a few.)
+        let room = batch.min(ranges.iter().map(|&(a, b)| b.saturating_sub(a) as usize).sum());
+        let mut at_slots: Vec<u32> = Vec::with_capacity(room);
+        let mut records: Vec<[u32; 3]> = Vec::with_capacity(room);
+        let mut views: Vec<Option<View>> = Vec::with_capacity(room);
         for i in ranges.into_iter().flat_map(|(a, b)| a..b) {
             read += 1;
             let at = self.start + u64::from(i) * self.step;
@@ -1633,7 +1670,7 @@ impl VkHeap {
             }
         }
         self.write_batch(gpu, slots, &mut at_slots, &mut records, &mut views);
-        if changed > 0 {
+        if changed > 0 && !FILLING.get() {
             super::timing::part_add(super::timing::Part::SlotWrite, time.elapsed(), u64::from(changed));
         }
         (changed, read)
@@ -2657,6 +2694,41 @@ pub(crate) fn buffer_view(v: &View) -> Option<BufferView> {
 
 static HEAPS: Mutex<Option<HashMap<usize, Arc<VkHeap>>>> = Mutex::new(None);
 
+/// The view heap the title fills its descriptor tables in
+/// ([`table_filled`]): the last large view heap mirrored, never let go of.
+static FILLED_HEAP: std::sync::atomic::AtomicPtr<VkHeap> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+
+thread_local! {
+    /// The thread mirrors a table it filled ([`VkHeap::capture`]): its slot
+    /// writes are not the syncs'.
+    static FILLING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The fewest slots of a heap tables are filled in ([`FILLED_HEAP`]): the
+/// title's has 1.2M; small view heaps are a tool's.
+const FILLED_HEAP_LEAST: u32 = 1 << 16;
+
+/// The title has filled the descriptor table at `table` whole, `slots`
+/// slots of 32 bytes (`super::tablefill`): they are mirrored now, on the
+/// title's thread, unless the heap's mirror is busy (a sync, another
+/// fill) or not read whole yet; then the sync mirrors them, as their
+/// marks tell it. Whether they were.
+pub(crate) fn table_filled(table: u64, slots: u32) -> bool {
+    let p = FILLED_HEAP.load(std::sync::atomic::Ordering::Acquire);
+    // SAFETY: an `Arc`'s pointer, never let go of.
+    let Some(h) = (unsafe { p.as_ref() }) else { return false };
+    if slots == 0 || table < h.start || (table - h.start) % h.step != 0 {
+        return false;
+    }
+    let first = (table - h.start) / h.step;
+    if first >= u64::from(h.count) {
+        return false;
+    }
+    let first = first as u32;
+    let Ok(gpu) = xl_vk::gpu() else { return false };
+    h.capture(gpu, first, first.saturating_add(slots.min(1024)).min(h.count))
+}
+
 /// The mirror of title heap `heap`, made on first use; `None` for heaps
 /// shaders do not see.
 pub(crate) fn mirror(gpu: &Gpu, heap: This) -> Option<Arc<VkHeap>> {
@@ -2679,6 +2751,15 @@ pub(crate) fn mirror(gpu: &Gpu, heap: This) -> Option<Arc<VkHeap>> {
         Ok(m) => {
             let m = Arc::new(m);
             all.insert(heap as usize, m.clone());
+            // Only when the fills are mirrored: else nothing reads it, and
+            // each large heap's mirror (288 MiB of the 4 GiB descriptor
+            // buffers may take) was kept for the run for nothing, the one
+            // before it too once another was made.
+            if !m.samplers && m.count >= FILLED_HEAP_LEAST && super::tablefill::on() {
+                // Kept for the run (a fill may be reading it as another
+                // mirror is made).
+                FILLED_HEAP.store(Arc::into_raw(m.clone()).cast_mut(), std::sync::atomic::Ordering::Release);
+            }
             Some(m)
         }
         Err(e) => {
@@ -3063,6 +3144,31 @@ pub(crate) mod tests {
         xl_nt::marks::mark_range(slot(71_000), 32);
         assert_eq!(m.sync(gpu).0, 1);
         assert_eq!(slot_bytes_all(gpu, &m, 71_000), after, "as the sync mirrors it");
+        // A table filled whole (`tablefill`): mirrored at the fill, its
+        // marks cleared, so the next sync does not visit it again.
+        for i in 80_000..80_008 {
+            // SAFETY: as above.
+            unsafe { (slot(i) as *mut [u32; 3]).write_unaligned(w) };
+        }
+        xl_nt::marks::mark_range(slot(80_000), 8 * 32);
+        assert!(m.capture(gpu, 80_000, 80_008), "mirrored at the fill");
+        for i in 80_000..80_008 {
+            assert_eq!(slot_bytes_all(gpu, &m, i), after, "slot {i} as the sync mirrors it");
+        }
+        assert_eq!(m.sync_marked(gpu), 0, "its marks were cleared");
+        assert_eq!(m.sync(gpu).0, 0, "nothing left for the sync");
+        // With the mirror busy the fill leaves the table to the sync, marked.
+        for i in 81_000..81_004 {
+            // SAFETY: as above.
+            unsafe { (slot(i) as *mut [u32; 3]).write_unaligned(w) };
+        }
+        xl_nt::marks::mark_range(slot(81_000), 4 * 32);
+        {
+            let _busy = m.shadow.lock().unwrap();
+            assert!(!m.capture(gpu, 81_000, 81_004), "busy: left");
+        }
+        assert_eq!(m.sync_marked(gpu), 4, "still marked, mirrored by the sync");
+        assert_eq!(slot_bytes_all(gpu, &m, 81_003), after);
         xl_nt::marks::let_go(start);
         assert_eq!(m.sync_marked(gpu), 0, "not once the heap is let go of");
     }
@@ -4353,6 +4459,138 @@ void main(uint3 id : SV_DispatchThreadID, uint3 g : SV_GroupID) {
                 nanos as f64 / changed.max(1) as f64,
                 changed / frames as u64,
                 read / frames as u64
+            );
+        }
+    }
+
+    /// Tables mirrored at their fill (`tablefill`) against by the sync
+    /// before each submission (`--nocapture` prints it): the frames of
+    /// [`slot_sync_cost`] (32 submissions of 5,200 slot writes in tables of
+    /// 8 to 64), lean, on 1 thread; the tables filled on 1, 4 or 8 threads at
+    /// once, each mirrored as it is filled unless the mirror is busy (then
+    /// by the submission's sync).
+    #[test]
+    #[ignore = "a benchmark: cargo test --release -- --ignored table_fill_cost --nocapture"]
+    fn table_fill_cost() {
+        let name = "table_fill_cost";
+        let gpu = match xl_vk::gpu() {
+            Ok(g) => g,
+            Err(e) => return xl_vk::skip_test(name, e),
+        };
+        let count = 1_245_184u32;
+        let (syncs, frames) = (32usize, 6usize);
+        let pool = test_records(512, 2048, 128);
+        let (m, start) = test_mirror(gpu, count);
+        let (_, scratch) = crate::descriptor::test_view_heap(1);
+        let mut x = 0x1234_5678u64;
+        let mut rand = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let put = |i: u32, r: [u32; 3]| {
+            // SAFETY: slot `i` of the heap.
+            unsafe { ((start + 32 * u64::from(i)) as *mut [u32; 3]).write_unaligned(r) };
+        };
+        for i in 0..count {
+            put(i, pool[(rand() % pool.len() as u64) as usize]);
+        }
+        {
+            let mut s = m.slots.lock().unwrap();
+            (s.forced, s.forced_puts, s.forced_threads, s.forced_lean) = (Some(Fast::On), Some(true), Some((1, 0)), Some(true));
+        }
+        sync_all(gpu, &m);
+        let mut cbv = 0u32;
+        // A submission's tables, each its writes.
+        let mut tables = |rand: &mut dyn FnMut() -> u64| -> Vec<(u32, Vec<[u32; 3]>)> {
+            let (mut out, mut n) = (Vec::new(), 0);
+            while n < 5200 {
+                let a = (rand() % u64::from(count - 64)) as u32;
+                let len = 8 + (rand() % 57) as usize;
+                let rs = (0..len)
+                    .map(|_| {
+                        let roll = rand() % 100;
+                        if roll < 20 {
+                            cbv += 1;
+                            crate::descriptor::create_cbv(std::ptr::null(), &[0x80_0000 + cbv * 256, 0, 256, 0], scratch);
+                            // SAFETY: the slot just written.
+                            unsafe { (scratch as *const [u32; 3]).read_unaligned() }
+                        } else if roll < 70 {
+                            pool[(rand() % 64) as usize]
+                        } else {
+                            pool[(rand() % pool.len() as u64) as usize]
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                n += len;
+                out.push((a, rs));
+            }
+            out
+        };
+        for fillers in [0usize, 1, 4, 8] {
+            // Every frame's submissions made first; the fill threads live
+            // through them all (as the title's: their id blocks and caches
+            // kept).
+            let work: Vec<Vec<(u32, Vec<[u32; 3]>)>> = (0..(frames + 1) * syncs).map(|_| tables(&mut rand)).collect();
+            let threads = fillers.max(1);
+            let gate = std::sync::Barrier::new(threads + 1);
+            let missed = std::sync::Mutex::new(Vec::new());
+            let busy = std::sync::atomic::AtomicU64::new(0);
+            let (mut submit, mut fill, mut left, mut all) = (0u128, 0u64, 0u64, 0u64);
+            std::thread::scope(|sc| {
+                for me in 0..threads {
+                    let (m, work, gate, missed, busy) = (&m, &work, &gate, &missed, &busy);
+                    sc.spawn(move || {
+                        for sub in work {
+                            gate.wait();
+                            let chunk = sub.len().div_ceil(threads);
+                            let mut mine = Vec::new();
+                            let mut t = std::time::Duration::ZERO;
+                            for (a, rs) in sub.chunks(chunk).nth(me).unwrap_or_default() {
+                                for (k, &r) in rs.iter().enumerate() {
+                                    put(a + k as u32, r);
+                                }
+                                let end = a + rs.len() as u32;
+                                let at = std::time::Instant::now();
+                                if fillers == 0 || !m.capture(gpu, *a, end) {
+                                    mine.push((*a, end));
+                                }
+                                t += at.elapsed();
+                            }
+                            busy.fetch_add(t.as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                            missed.lock().unwrap().extend(mine);
+                            gate.wait();
+                        }
+                    });
+                }
+                for (j, sub) in work.iter().enumerate() {
+                    gate.wait();
+                    gate.wait();
+                    let mut ranges = std::mem::take(&mut *missed.lock().unwrap());
+                    ranges.sort_unstable();
+                    let (n, k) = (sub.len() as u64, ranges.len() as u64);
+                    let b = busy.swap(0, std::sync::atomic::Ordering::Relaxed);
+                    let mut shadow = m.shadow.lock().unwrap();
+                    let mut s = m.slots.lock().unwrap();
+                    s.begin();
+                    let t = std::time::Instant::now();
+                    m.sync_ranges(gpu, &mut shadow, &mut s, ranges, true);
+                    let d = t.elapsed().as_nanos();
+                    if j >= syncs {
+                        submit += d;
+                        fill += b;
+                        left += k;
+                        all += n;
+                    }
+                }
+            });
+            let per = |n: u128| n as f64 / 1e6 / frames as f64;
+            eprintln!(
+                "table_fill_cost: tables filled on {fillers} threads: submitting thread {:.2} ms a frame, fill threads {:.2} ms (sum), {:.1}% of tables left to the sync",
+                per(submit),
+                per(u128::from(fill)),
+                100.0 * left as f64 / all.max(1) as f64
             );
         }
     }
