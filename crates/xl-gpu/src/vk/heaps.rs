@@ -528,6 +528,111 @@ static SYNCS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0
 /// Slot writes [`Fast::Check`] found would have shown another image.
 pub(crate) static FAST_WRONG: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// The fewest slots a sync reads that it shares among threads
+/// ([`VkHeap::sync_shared`]): fewer are done before helpers would wake.
+const SHARE_MIN: u32 = 4096;
+
+/// Chunks of a shared sync per thread (some take longer: more textures).
+const CHUNKS_PER_THREAD: usize = 4;
+
+/// The fewest slots of a chunk.
+const CHUNK_MIN: u32 = 256;
+
+/// A heap's per-slot state, for the chunks of a shared sync to write each
+/// its own slots of ([`VkHeap::sync_chunk`]).
+struct Raw {
+    shadow: *mut [u32; 3],
+    held: *mut Option<Arc<super::images::Image>>,
+    shown: *mut u16,
+    gone: *mut u64,
+}
+
+// SAFETY: each chunk touches only its own slots (`VkHeap::sync_chunk`).
+unsafe impl Sync for Raw {}
+
+/// What a chunk of a shared sync did and left ([`VkHeap::sync_chunk`]).
+#[derive(Default)]
+struct Shared {
+    changed: u32,
+    read: u32,
+    /// The changed slots read (step 1), and those of them left to the
+    /// sync's own thread (by index, in order; whether always so).
+    items: Vec<Item>,
+    left: Vec<(u32, bool)>,
+    /// Of those not always left, after step 1: the first of each record
+    /// in the chunk, and the others.
+    firsts: Vec<u32>,
+    others: Vec<u32>,
+    /// Keys found in the older generation of [`Slots::made`] and
+    /// [`Slots::made_constants`] (brought to the newer, as [`Made::get`]
+    /// does).
+    older: Vec<u64>,
+    older_constants: Vec<u64>,
+    /// Records made in the chunk, to keep.
+    made: Vec<([u32; 3], Finished)>,
+    /// Images slots held before (let go of on this thread).
+    release: Vec<Arc<super::images::Image>>,
+    /// The view look-ups' time and count.
+    view_ns: u64,
+    views: u64,
+    /// The descriptors got for records made: time and count.
+    made_ns: u64,
+    gets: u64,
+}
+
+/// A changed slot of a shared sync: the slot, its record and its view.
+type Item = (u32, [u32; 3], Option<View>);
+
+/// The fewest slots left after step 2 of [`VkHeap::sync_shared`] that are
+/// shared among threads again (fewer are written on the sync's thread).
+const REST_MIN: usize = 1024;
+
+/// `ranges` of slots below `count`, sorted and merged where they meet.
+fn merged(mut ranges: Vec<(u32, u32)>, count: u32) -> Vec<(u32, u32)> {
+    ranges.retain_mut(|r| {
+        r.1 = r.1.min(count);
+        r.0 < r.1
+    });
+    ranges.sort_unstable();
+    let mut out: Vec<(u32, u32)> = Vec::with_capacity(ranges.len());
+    for (a, b) in ranges {
+        match out.last_mut() {
+            Some(last) if a <= last.1 => last.1 = last.1.max(b),
+            _ => out.push((a, b)),
+        }
+    }
+    out
+}
+
+/// `ranges` (sorted, apart) cut into chunks of about the same number of
+/// slots for `threads` threads, each cut at a multiple of 64 (so no two
+/// chunks share a word of [`Slots::gone`]).
+fn chunked(ranges: &[(u32, u32)], threads: usize) -> Vec<Vec<(u32, u32)>> {
+    let total: u64 = ranges.iter().map(|&(a, b)| u64::from(b - a)).sum();
+    let want = (total / (threads * CHUNKS_PER_THREAD).max(1) as u64).max(u64::from(CHUNK_MIN));
+    let mut chunks = Vec::new();
+    let mut chunk: Vec<(u32, u32)> = Vec::new();
+    let mut size = 0u64;
+    for &(mut a, b) in ranges {
+        while a < b {
+            if size >= want && a % 64 == 0 {
+                chunks.push(std::mem::take(&mut chunk));
+                size = 0;
+            }
+            let room = want.saturating_sub(size);
+            // Where this chunk would end: rounded up to a multiple of 64.
+            let end = ((u64::from(a) + room).next_multiple_of(64).min(u64::from(b)) as u32).max(a + 1);
+            chunk.push((a, end));
+            size += u64::from(end - a);
+            a = end;
+        }
+    }
+    if !chunk.is_empty() {
+        chunks.push(chunk);
+    }
+    chunks
+}
+
 /// What a view heap's slots show besides their bytes.
 struct Slots {
     /// The image each slot shows, kept while it does: an image is let go of
@@ -554,6 +659,10 @@ struct Slots {
     forced: Option<Fast>,
     #[cfg(test)]
     forced_puts: Option<bool>,
+    /// Tests: threads a sync runs on ([`super::slotpool::threads`]) and
+    /// the fewest slots it shares out ([`SHARE_MIN`]).
+    #[cfg(test)]
+    forced_threads: Option<(usize, u32)>,
 }
 
 impl Slots {
@@ -571,7 +680,19 @@ impl Slots {
             forced: None,
             #[cfg(test)]
             forced_puts: None,
+            #[cfg(test)]
+            forced_threads: None,
         }
+    }
+
+    /// Threads a sync of these slots runs on, and the fewest slots it
+    /// shares out among them.
+    fn threads(&self) -> (usize, u32) {
+        #[cfg(test)]
+        if let Some(t) = self.forced_threads {
+            return t;
+        }
+        (super::slotpool::threads(), SHARE_MIN)
     }
 
     /// [`puts_later`], or what a test forced.
@@ -774,7 +895,23 @@ impl Made {
         self.gone.contains(&key)
     }
 
+    /// Keeps `f` as what was made of `key`, unless something is kept for
+    /// it already (made by another chunk of a shared sync).
+    fn keep(&mut self, key: u64, f: Finished) {
+        if self.before.contains_key(&key) {
+            return;
+        }
+        self.turn();
+        self.now.entry(key).or_insert(f);
+    }
+
     fn insert(&mut self, key: u64, f: Finished) {
+        self.turn();
+        self.now.insert(key, f);
+    }
+
+    /// The generations turn if the newer is full.
+    fn turn(&mut self) {
         if self.now.len() >= MADE {
             super::timing::counted("made: generation turned", 0);
             self.turns += 1;
@@ -784,9 +921,15 @@ impl Made {
             if super::timing::counts_on() {
                 self.gone.extend(self.before.keys().copied());
             }
-            self.before = std::mem::take(&mut self.now);
+            // (Room made at once: grown a doubling at a time, the newer was
+            // copied over 16 times a generation.)
+            let now = std::mem::replace(&mut self.now, HashMap::with_capacity_and_hasher(MADE, Default::default()));
+            let old = std::mem::replace(&mut self.before, now);
+            // Let go of on a worker thread: 65,536 entries and their bytes
+            // freed took a millisecond of the sync.
+            static DROPS: OnceLock<Arc<super::workers::Group>> = OnceLock::new();
+            super::workers::spawn(DROPS.get_or_init(super::workers::Group::new), move || drop(old));
         }
-        self.now.insert(key, f);
     }
 }
 
@@ -1032,6 +1175,19 @@ impl VkHeap {
     /// whole), so a slot [`let_go_stale_slots`] let go of is mirrored again
     /// even with the same record; else (the audit, the sweep) it stays null.
     fn sync_ranges(&self, gpu: &Gpu, shadow: &mut [[u32; 3]], slots: &mut Slots, ranges: Vec<(u32, u32)>, told: bool) -> (u32, u32) {
+        let (threads, least) = slots.threads();
+        if threads > 1 && self.shareable(slots) {
+            let ranges = merged(ranges, self.count.min(shadow.len() as u32));
+            if ranges.iter().map(|&(a, b)| b - a).sum::<u32>() >= least {
+                return self.sync_shared(gpu, shadow, slots, ranges, told, threads);
+            }
+            return self.sync_serial(gpu, shadow, slots, ranges, told);
+        }
+        self.sync_serial(gpu, shadow, slots, ranges, told)
+    }
+
+    /// [`VkHeap::sync_ranges`] on this thread alone.
+    fn sync_serial(&self, gpu: &Gpu, shadow: &mut [[u32; 3]], slots: &mut Slots, ranges: Vec<(u32, u32)>, told: bool) -> (u32, u32) {
         let mut changed = 0;
         let mut read = 0;
         // Timed as a whole (reading the slots that did not change is a
@@ -1075,6 +1231,377 @@ impl VkHeap {
             super::timing::part_add(super::timing::Part::SlotWrite, time.elapsed(), u64::from(changed));
         }
         (changed, read)
+    }
+
+    /// Whether a sync of this heap may be shared among threads
+    /// ([`VkHeap::sync_shared`]): a view heap, the fast copies on
+    /// ([`Fast::On`]), puts kept ([`puts_later`]), no counts
+    /// (`XEL_VK_COUNTS`), and the records made before made with the title's
+    /// memory where it is now (else [`Made::get`] starts them again).
+    fn shareable(&self, slots: &Slots) -> bool {
+        let spaced = crate::vk_memory::space().is_some();
+        !self.samplers
+            && slots.sync != 0
+            && slots.fast == Fast::On
+            && slots.puts_later()
+            && !super::timing::counts_on()
+            && slots.made.spaced == spaced
+            && slots.made_constants.spaced == spaced
+    }
+
+    /// [`VkHeap::sync_ranges`] of `ranges` (sorted, apart: [`merged`])
+    /// shared among `threads` threads ([`super::slotpool`]); the heap
+    /// is left as the serial sync leaves it.
+    ///
+    /// The slots are cut into chunks of whole 64-slot groups, so each
+    /// thread writes its own slots' shadow, `gone` bits, arrays shown,
+    /// images held and descriptor bytes (the buffer is write-combined
+    /// memory: threads may write it at once, at different places). While
+    /// chunks run, the records made before are only read.
+    ///
+    /// 1. In chunks: slots are read and compared with the shadow, their
+    ///    views looked up, and a slot whose outcome does not depend on the
+    ///    order of the writes is written: a record made before of no image
+    ///    or of an image looked up and shown in this sync, or one made from
+    ///    its view alone (constants, buffer views, null).
+    /// 2. Here, in slot order: the first slot left of each record is
+    ///    written as the serial sync writes it (a texture view made, or
+    ///    its image looked up and loaded: images are found and made on one
+    ///    thread), after what the chunks found (older entries used,
+    ///    records made) went into the records made before.
+    /// 3. In chunks again: the other slots left, now copies of what step 2
+    ///    looked up in this sync.
+    /// 4. Here, in slot order: what is still left (an image gone since, a
+    ///    view not made, the card copies told of a slot).
+    ///
+    /// Records are made and looked up in another order than the serial
+    /// sync's, but a record's outcome in a sync is the same whichever of
+    /// its slots comes first, so the bytes and images are the same
+    /// (`a_shared_sync_leaves_the_heap_as_the_serial_one`).
+    fn sync_shared(&self, gpu: &Gpu, shadow: &mut [[u32; 3]], slots: &mut Slots, ranges: Vec<(u32, u32)>, told: bool, threads: usize) -> (u32, u32) {
+        let time = std::time::Instant::now();
+        let chunks = chunked(&ranges, threads);
+        let raw = Raw { shadow: shadow.as_mut_ptr(), held: slots.held.as_mut_ptr(), shown: slots.sets.as_mut_ptr(), gone: slots.gone.as_mut_ptr() };
+        let sync = slots.sync;
+        // Step 1.
+        let outs: Vec<Mutex<Shared>> = chunks.iter().map(|_| Mutex::new(Shared::default())).collect();
+        {
+            let (made, made_constants) = (&slots.made, &slots.made_constants);
+            let job = |k: usize| {
+                let mut out = outs[k].lock().unwrap_or_else(|e| e.into_inner());
+                // SAFETY: the chunks' slots are apart, in whole 64-slot
+                // groups (`chunked`), and below `count` (`merged`); `slots`
+                // is not touched otherwise until all have run.
+                unsafe {
+                    let items = self.scan_chunk(&raw, &chunks[k], told, &mut out);
+                    self.place_chunk(gpu, &raw, &items, 0..items.len() as u32, made, made_constants, sync, &mut out);
+                    // The first slot left of each record, for step 2.
+                    let mut seen: std::collections::HashSet<u64, std::hash::BuildHasherDefault<Mix>> = Default::default();
+                    let Shared { left, firsts, others, .. } = &mut *out;
+                    left.retain(|&(at, alone)| {
+                        if alone {
+                            return true;
+                        }
+                        if seen.insert(Made::key(items[at as usize].1)) { firsts.push(at) } else { others.push(at) }
+                        false
+                    });
+                    out.items = items;
+                }
+            };
+            super::slotpool::run(threads, chunks.len(), &job);
+        }
+        let mut outs: Vec<Shared> = outs.into_iter().map(|o| o.into_inner().unwrap_or_else(|e| e.into_inner())).collect();
+        let (mut changed, mut read) = (0, 0);
+        let mut release = Vec::new();
+        // The constants' records made before take what the chunks found on
+        // another thread while step 2 runs (no texture is a constant).
+        let split = split_made();
+        let mut constants: (Vec<u64>, Vec<([u32; 3], Finished)>) = Default::default();
+        for out in &mut outs {
+            changed += out.changed;
+            read += out.read;
+            self.charge(out, &mut release);
+            if split {
+                constants.0.append(&mut out.older_constants);
+                let (c, other): (Vec<_>, Vec<_>) = std::mem::take(&mut out.made).into_iter().partition(|(w, _)| constant_record(*w));
+                constants.1.extend(c);
+                out.made = other;
+            }
+        }
+        // Step 2. The slots left: those of each chunk for step 3, and those
+        // for step 4 (chunk, index of the item).
+        let mut later = Sink::Later(Later::default());
+        let mut rest: Vec<Vec<u32>> = Vec::with_capacity(outs.len());
+        let mut leftover: Vec<(u32, u32, u32)> = Vec::new();
+        {
+            let mut made_constants = std::mem::take(&mut slots.made_constants);
+            let side = Mutex::new((&mut made_constants, constants));
+            let side = || {
+                let mut g = side.lock().unwrap_or_else(|e| e.into_inner());
+                let (made, (older, records)) = &mut *g;
+                for key in older.drain(..) {
+                    let _ = made.get(key);
+                }
+                for (words, f) in records.drain(..) {
+                    made.keep(Made::key(words), f);
+                }
+            };
+            // On this thread: textures are found, made and loaded here (as
+            // the serial sync does, with this thread's uploads kept for the
+            // workers: `ahead::fills`).
+            let main = || {
+                let (slots, outs, later, rest, leftover) = (&mut *slots, &mut outs, &mut later, &mut rest, &mut leftover);
+                let mut firsts: std::collections::HashSet<u64, std::hash::BuildHasherDefault<Mix>> = Default::default();
+                for (k, out) in outs.iter_mut().enumerate() {
+                    // What the chunk found, then the first slot left of each
+                    // record, in slot order.
+                    self.publish(slots, out);
+                    let mut others = std::mem::take(&mut out.others);
+                    for &(at, _) in &out.left {
+                        leftover.push((out.items[at as usize].0, k as u32, at));
+                    }
+                    out.left.clear();
+                    for &at in &out.firsts {
+                        let (i, words, ref view) = out.items[at as usize];
+                        if firsts.insert(Made::key(words)) {
+                            self.write_to(gpu, i, slots, words, view.as_ref(), later);
+                        } else {
+                            others.push(at);
+                        }
+                    }
+                    rest.push(others);
+                }
+            };
+            super::slotpool::run_beside(&side, main);
+            slots.made_constants = made_constants;
+        }
+        // Step 3.
+        if rest.iter().map(Vec::len).sum::<usize>() >= REST_MIN {
+            let again: Vec<Mutex<Shared>> = rest.iter().map(|_| Mutex::new(Shared::default())).collect();
+            {
+                let (made, made_constants, outs) = (&slots.made, &slots.made_constants, &outs);
+                let job = |k: usize| {
+                    let mut out = again[k].lock().unwrap_or_else(|e| e.into_inner());
+                    // SAFETY: as in step 1: chunk `k`'s slots, which step 2
+                    // did not write (it wrote others).
+                    unsafe { self.place_chunk(gpu, &raw, &outs[k].items, rest[k].iter().copied(), made, made_constants, sync, &mut out) };
+                };
+                super::slotpool::run(threads, rest.len(), &job);
+            }
+            for (k, out) in again.into_iter().enumerate() {
+                let mut out = out.into_inner().unwrap_or_else(|e| e.into_inner());
+                self.charge(&mut out, &mut release);
+                self.publish(slots, &mut out);
+                leftover.extend(out.left.iter().map(|&(at, _)| (outs[k].items[at as usize].0, k as u32, at)));
+            }
+        } else {
+            for (k, r) in rest.iter().enumerate() {
+                leftover.extend(r.iter().map(|&at| (outs[k].items[at as usize].0, k as u32, at)));
+            }
+        }
+        // Step 4.
+        leftover.sort_unstable();
+        for (_, k, at) in leftover {
+            let (i, words, ref view) = outs[k as usize].items[at as usize];
+            self.write_to(gpu, i, slots, words, view.as_ref(), &mut later);
+        }
+        if let Sink::Later(l) = later {
+            l.finish(self, slots);
+        }
+        // Images let go of here, as the serial sync does.
+        drop(release);
+        if changed > 0 {
+            super::timing::part_add(super::timing::Part::SlotWrite, time.elapsed(), u64::from(changed));
+        }
+        (changed, read)
+    }
+
+    /// The times a chunk of [`VkHeap::sync_shared`] took are charged, and
+    /// the images it let go of go to `release`.
+    fn charge(&self, out: &mut Shared, release: &mut Vec<Arc<super::images::Image>>) {
+        super::timing::part_add(super::timing::Part::SlotView, std::time::Duration::from_nanos(out.view_ns), out.views);
+        super::timing::part_add(super::timing::Part::GetDescriptor, std::time::Duration::from_nanos(out.made_ns), out.gets);
+        (out.view_ns, out.views, out.made_ns, out.gets) = (0, 0, 0, 0);
+        release.append(&mut out.release);
+    }
+
+    /// What a chunk of [`VkHeap::sync_shared`] found goes into the records
+    /// made before: older entries used, records made.
+    fn publish(&self, slots: &mut Slots, out: &mut Shared) {
+        for key in out.older.drain(..) {
+            let _ = slots.made.get(key);
+        }
+        for key in out.older_constants.drain(..) {
+            let _ = slots.made_constants.get(key);
+        }
+        let split = split_made();
+        for (words, f) in out.made.drain(..) {
+            let made = if split && constant_record(words) { &mut slots.made_constants } else { &mut slots.made };
+            made.keep(Made::key(words), f);
+        }
+    }
+
+    /// Step 1 of [`VkHeap::sync_shared`] for one chunk: the slots of
+    /// `chunk` that changed (their shadow and `gone` bits as the serial
+    /// sync leaves them), with their records and views.
+    ///
+    /// # Safety
+    /// No other thread touches `chunk`'s slots in `raw` meanwhile, nor the
+    /// bits of `raw.gone` of their 64-slot groups; they are below the
+    /// heap's count.
+    unsafe fn scan_chunk(&self, raw: &Raw, chunk: &[(u32, u32)], told: bool, out: &mut Shared) -> Vec<Item> {
+        let mut at: Vec<(u32, [u32; 3])> = Vec::new();
+        for i in chunk.iter().flat_map(|&(a, b)| a..b) {
+            out.read += 1;
+            let p = self.start + u64::from(i) * self.step;
+            // SAFETY: the heap's memory (ours or the title's, committed while
+            // the heap lives).
+            let words = unsafe { (p as *const [u32; 3]).read_unaligned() };
+            // SAFETY: slot `i` is this chunk's (the caller).
+            let (shadow, gone) = unsafe { (&mut *raw.shadow.add(i as usize), &mut *raw.gone.add(i as usize / 64)) };
+            let was_gone = *gone >> (i % 64) & 1 != 0;
+            if *shadow == words {
+                if !(told && was_gone) {
+                    continue;
+                }
+                *gone &= !(1 << (i % 64));
+            } else if was_gone {
+                *gone &= !(1 << (i % 64));
+            }
+            *shadow = words;
+            at.push((i, words));
+        }
+        out.changed += at.len() as u32;
+        if at.is_empty() {
+            return Vec::new();
+        }
+        let time = std::time::Instant::now();
+        let mut items = Vec::with_capacity(at.len());
+        let mut views = Vec::with_capacity(view_batch());
+        let mut records = Vec::with_capacity(view_batch());
+        for c in at.chunks(view_batch()) {
+            records.clear();
+            records.extend(c.iter().map(|&(_, w)| w));
+            crate::descriptor::views_of(&records, &mut views);
+            items.extend(c.iter().zip(views.drain(..)).map(|(&(i, w), v)| (i, w, v)));
+        }
+        out.view_ns += time.elapsed().as_nanos() as u64;
+        out.views += items.len() as u64;
+        items
+    }
+
+    /// Steps 1 and 3 of [`VkHeap::sync_shared`] for one chunk: of the slots
+    /// `which` of `items`, those whose outcome does not depend on the order
+    /// of the writes are written; the others are left (`out.left`, in
+    /// order).
+    ///
+    /// # Safety
+    /// As [`VkHeap::scan_chunk`], for the slots of `items`.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn place_chunk(&self, gpu: &Gpu, raw: &Raw, items: &[Item], which: impl Iterator<Item = u32>, made: &Made, made_constants: &Made, sync: u64, out: &mut Shared) {
+        if items.is_empty() {
+            return;
+        }
+        let l = layouts(gpu);
+        let split = split_made();
+        let cache = super::cache::on();
+        // Each slot's descriptors: made before, or made here.
+        enum From<'m> {
+            Made(&'m Finished),
+            Here(usize),
+        }
+        let null = Finished { sets: 0, bytes: Box::new([]), stride: (0, 0), image: None, checked: 0 };
+        // Made here, and the record of each to be kept.
+        let mut here: Vec<(Finished, Option<[u32; 3]>)> = Vec::new();
+        let mut puts: Vec<(u32, From<'_>)> = Vec::with_capacity(items.len());
+        let mut holds: Vec<(u32, Option<Arc<super::images::Image>>)> = Vec::new();
+        for at in which {
+            let (i, words, ref view) = items[at as usize];
+            let Some(v) = view else {
+                // What [`VkHeap::make`] makes of no view: null everywhere.
+                puts.push((i, From::Made(&null)));
+                holds.push((i, None));
+                continue;
+            };
+            // The card copies are told of such a slot on the sync's thread.
+            if cache && buffer_view(v).is_some_and(|b| b.unordered) {
+                out.left.push((at, true));
+                continue;
+            }
+            let constant = split && constant_record(words);
+            let (m, older) = if constant { (made_constants, &mut out.older_constants) } else { (made, &mut out.older) };
+            let key = Made::key(words);
+            let f = match m.now.get(&key) {
+                Some(f) => Some(f),
+                None => m.before.get(&key).inspect(|_| older.push(key)),
+            };
+            if let Some(f) = f {
+                match &f.image {
+                    None => {
+                        puts.push((i, From::Made(f)));
+                        holds.push((i, None));
+                        continue;
+                    }
+                    // Looked up and shown in this sync: copied (as the
+                    // serial sync's fast copies).
+                    Some((w, _)) if f.checked == sync => {
+                        // SAFETY: slot `i` is this chunk's.
+                        let held = unsafe { &*raw.held.add(i as usize) };
+                        if held.as_ref().is_some_and(|h| std::ptr::eq(Arc::as_ptr(h), w.as_ptr())) {
+                            puts.push((i, From::Made(f)));
+                            continue;
+                        }
+                        if let Some(image) = w.upgrade() {
+                            puts.push((i, From::Made(f)));
+                            holds.push((i, Some(image)));
+                            continue;
+                        }
+                    }
+                    Some(_) => {}
+                }
+                out.left.push((at, false));
+                continue;
+            }
+            // Not made before: made here when its view alone says what it
+            // is (no texture).
+            if !matches!(v, View::Constant(..)) && buffer_view(v).is_none() {
+                out.left.push((at, false));
+                continue;
+            }
+            let mut got = (out.made_ns, out.gets);
+            let (mut f, image, keep) = self.make_in(gpu, Some(v), &mut got);
+            (out.made_ns, out.gets) = got;
+            debug_assert!(image.is_none());
+            f.checked = sync;
+            puts.push((i, From::Here(here.len())));
+            holds.push((i, None));
+            here.push((f, keep.then_some(words)));
+        }
+        // The bytes first, then the images held (an atomic operation waits
+        // for the write-combined bytes to drain: [`puts_later`]).
+        for &(i, ref from) in &puts {
+            let f = match *from {
+                From::Made(f) => f,
+                From::Here(k) => &here[k].0,
+            };
+            // SAFETY: slot `i` is this chunk's.
+            let shown = unsafe { &mut *raw.shown.add(i as usize) };
+            self.put_bytes(l, i, *shown, f.sets, f.stride, &f.bytes);
+            *shown = f.sets;
+        }
+        drop(puts);
+        for (i, image) in holds {
+            // SAFETY: slot `i` is this chunk's.
+            let held = unsafe { &mut *raw.held.add(i as usize) };
+            if held.is_none() && image.is_none() {
+                continue;
+            }
+            if let Some(old) = swap_held(held, image) {
+                out.release.push(old);
+            }
+        }
+        // What was made here goes to the records made before.
+        out.made.extend(here.into_iter().filter_map(|(f, w)| Some((w?, f))));
     }
 
     /// Writes the slots `at_slots` from their records (read already), in
@@ -1234,6 +1761,16 @@ impl VkHeap {
     /// record (not when a texture view could not be made: memory may be
     /// short only now).
     fn make(&self, gpu: &Gpu, view: Option<&View>) -> (Finished, Option<Arc<super::images::Image>>, bool) {
+        let mut got = (0, 0);
+        let r = self.make_in(gpu, view, &mut got);
+        super::timing::part_add(super::timing::Part::GetDescriptor, std::time::Duration::from_nanos(got.0), got.1);
+        r
+    }
+
+    /// [`VkHeap::make`], the time and count of the descriptors got added
+    /// to `got` (not to the shared counts: threads making at once would
+    /// wait for each other's).
+    fn make_in(&self, gpu: &Gpu, view: Option<&View>, got: &mut (u64, u64)) -> (Finished, Option<Arc<super::images::Image>>, bool) {
         // Read once: looked up for each of ~90,000 slot writes a frame, the
         // environment cost more than the writes.
         static DUMMY: OnceLock<bool> = OnceLock::new();
@@ -1289,7 +1826,10 @@ impl VkHeap {
                 let at = bytes.len();
                 bytes.resize(at + l.size[set] as usize, 0);
                 let b = &mut bytes[at..];
-                super::timing::part(super::timing::Part::GetDescriptor, || get(gpu, t, d, b));
+                let t0 = std::time::Instant::now();
+                get(gpu, t, d, b);
+                got.0 += t0.elapsed().as_nanos() as u64;
+                got.1 += 1;
                 made |= 1 << set;
             }
         }
@@ -2524,6 +3064,292 @@ mod tests {
                 nanos as f64 / (f64::from(slots) * f64::from(rounds))
             })
             .collect()
+    }
+
+    #[test]
+    fn ranges_are_merged_and_chunked_at_whole_groups() {
+        assert_eq!(merged(vec![(10, 20), (0, 5), (15, 30), (30, 40), (50, 60), (90, 200)], 100), vec![(0, 5), (10, 40), (50, 60), (90, 100)]);
+        assert_eq!(merged(vec![(5, 5), (200, 300)], 100), vec![]);
+        let mut x = 7u64;
+        let mut rand = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        for round in 0..200 {
+            let ranges: Vec<(u32, u32)> = (0..(rand() % 64))
+                .map(|_| {
+                    let a = (rand() % 100_000) as u32;
+                    (a, a + 1 + (rand() % if round % 2 == 0 { 70 } else { 9000 }) as u32)
+                })
+                .collect();
+            let ranges = merged(ranges, 100_000);
+            for threads in [2, 3, 4, 8] {
+                let chunks = chunked(&ranges, threads);
+                let flat: Vec<u32> = chunks.iter().flatten().flat_map(|&(a, b)| a..b).collect();
+                let want: Vec<u32> = ranges.iter().flat_map(|&(a, b)| a..b).collect();
+                assert_eq!(flat, want, "every slot once, in order");
+                for w in chunks.windows(2) {
+                    let (end, start) = (w[0].last().unwrap().1 - 1, w[1][0].0);
+                    assert!(end / 64 < start / 64, "chunks share no 64-slot group: {end} {start}");
+                }
+                assert!(chunks.iter().all(|c| !c.is_empty()));
+            }
+        }
+    }
+
+    /// A sync shared among threads ([`VkHeap::sync_shared`]) leaves the
+    /// heap as the serial one does: every array's bytes, the strides
+    /// table, the images held, the shadow and the slots let go of, through
+    /// rounds of syncs of unsorted, overlapping ranges (told and not) over
+    /// textures, constants made anew each round, buffer views, null and
+    /// stale records, slots let go of, and an image that went. Each round
+    /// runs both ways from the same state on one mirror (a test process
+    /// makes only so many), the shared one first every other round (so it
+    /// makes what the round makes anew).
+    #[test]
+    fn a_shared_sync_leaves_the_heap_as_the_serial_one() {
+        let name = "a_shared_sync_leaves_the_heap_as_the_serial_one";
+        let gpu = match xl_vk::gpu() {
+            Ok(g) => g,
+            Err(e) => return xl_vk::skip_test(name, e),
+        };
+        let mut records = test_records(6, 8, 6);
+        records.push([0; 3]);
+        // A record no view answers to (a stale table entry).
+        records.push([crate::descriptor::VIEW_TAG, 0xfff_fff0, 7]);
+        let n = 4096u32;
+        let (m, start) = test_mirror(gpu, n);
+        {
+            let mut s = m.slots.lock().unwrap();
+            (s.forced, s.forced_puts) = (Some(Fast::On), Some(true));
+        }
+        let mut x = 0x9e37_79b9u64;
+        let mut rand = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let state = |m: &VkHeap| {
+            let shadow = m.shadow.lock().unwrap().clone();
+            let (gone, sets) = {
+                let s = m.slots.lock().unwrap();
+                (s.gone.clone(), s.sets.clone())
+            };
+            (all_slots(gpu, m, n), shadow, (gone, sets))
+        };
+        let l = layouts(gpu);
+        let (_, scratch) = crate::descriptor::test_view_heap(1);
+        let mut shared_ran = 0;
+        for round in 0..14u32 {
+            if round == 7 {
+                // An image goes: its records are made anew.
+                let Some(View::Placed(_, _, d)) = crate::descriptor::view_of(records[0]) else { panic!("a placed view") };
+                let mut s = m.slots.lock().unwrap();
+                let Slots { held, sets, .. } = &mut *s;
+                for i in 0..n as usize {
+                    if held[i].is_some() {
+                        m.null_slot(i as u32, &mut sets[i]);
+                        swap_held(&mut held[i], None);
+                    }
+                }
+                drop(s);
+                super::super::images::let_go_placed(u64::from(d[10]) | u64::from(d[11]) << 32);
+            }
+            // Constants of new addresses this round (made anew, in the chunks).
+            let mut these = records.clone();
+            for c in 0..16 {
+                crate::descriptor::create_cbv(std::ptr::null(), &[0x40_0000 + (round * 64 + c) * 256, 0, 256, 0], scratch);
+                // SAFETY: the slot just written.
+                these.push(unsafe { (scratch as *const [u32; 3]).read_unaligned() });
+            }
+            let these = &these;
+            let writes: Vec<(u32, [u32; 3])> = (0..1500)
+                .flat_map(|_| {
+                    let a = (rand() % u64::from(n)) as u32;
+                    let len = 1 + (rand() % 24) as u32;
+                    let r = these[(rand() % these.len() as u64) as usize];
+                    let mixed = rand() % 3 == 0;
+                    let pick = rand();
+                    (a..(a + len).min(n)).map(move |i| (i, if mixed { these[((pick + u64::from(i)) % these.len() as u64) as usize] } else { r })).collect::<Vec<_>>()
+                })
+                .collect();
+            let mut ranges: Vec<(u32, u32)> = (0..300)
+                .map(|_| {
+                    let a = (rand() % u64::from(n)) as u32;
+                    (a, (a + 1 + (rand() % 64) as u32).min(n))
+                })
+                .collect();
+            ranges.push((n - 10, n));
+            let audit = (rand() % u64::from(n)) as u32;
+            let let_go: Vec<u32> = (0..64).map(|_| (rand() % u64::from(n)) as u32).collect();
+            for &(i, r) in &writes {
+                // SAFETY: slot `i` of the heap.
+                unsafe { ((start + 32 * u64::from(i)) as *mut [u32; 3]).write_unaligned(r) };
+            }
+            // The state both ways start from.
+            let bytes: Vec<_> = (0..n).map(|i| slot_bytes_all(gpu, &m, i)).collect();
+            let shadow0 = m.shadow.lock().unwrap().clone();
+            let (held0, sets0, gone0) = {
+                let s = m.slots.lock().unwrap();
+                (s.held.clone(), s.sets.clone(), s.gone.clone())
+            };
+            let ways: [usize; 2] = if round % 2 == 0 { [1, 4] } else { [4, 1] };
+            let mut after = Vec::new();
+            for (k, &threads) in ways.iter().enumerate() {
+                if k == 1 {
+                    for (i, (b, stride)) in bytes.iter().enumerate() {
+                        let sets = (1..HEAP_SETS).filter(|&s| set_type(s as u32).is_some());
+                        for (set, b) in sets.zip(b) {
+                            m.put_in(l, set as u32, i as u32, b);
+                        }
+                        m.put_stride_word(i as u32, *stride);
+                    }
+                    m.shadow.lock().unwrap().clone_from(&shadow0);
+                    let mut s = m.slots.lock().unwrap();
+                    (s.held, s.sets, s.gone) = (held0.clone(), sets0.clone(), gone0.clone());
+                }
+                let mut shadow = m.shadow.lock().unwrap();
+                let mut s = m.slots.lock().unwrap();
+                s.forced_threads = Some((threads, 0));
+                // Slots let go of, as `let_go_stale_slots` leaves them.
+                for &i in &let_go {
+                    let Slots { held, sets, gone, .. } = &mut *s;
+                    m.null_slot(i, &mut sets[i as usize]);
+                    swap_held(&mut held[i as usize], None);
+                    set_bit(gone, i, true);
+                }
+                s.begin();
+                if round == 0 {
+                    m.sync_ranges(gpu, &mut shadow, &mut s, vec![(0, n)], true);
+                } else {
+                    m.sync_ranges(gpu, &mut shadow, &mut s, ranges.clone(), true);
+                    m.sync_ranges(gpu, &mut shadow, &mut s, vec![(audit, (audit + 1024).min(n))], false);
+                    // And the same ranges again, in the same sync.
+                    m.sync_ranges(gpu, &mut shadow, &mut s, ranges.iter().rev().copied().collect(), true);
+                }
+                drop((shadow, s));
+                if threads > 1 {
+                    shared_ran += 1;
+                }
+                after.push(state(&m));
+            }
+            let (a, b) = (&after[0], &after[1]);
+            assert_eq!(a.1, b.1, "round {round}: the shadows");
+            assert_eq!(a.2, b.2, "round {round}: the slots let go of, the arrays each slot is not null in");
+            for (i, (x, y)) in a.0.iter().zip(&b.0).enumerate() {
+                assert_eq!(x, y, "round {round}: slot {i}'s bytes, stride and image held");
+            }
+        }
+        assert_eq!(shared_ran, 14);
+    }
+
+    /// The cost of the slot writes of a frame of the world as the title's
+    /// play runs showed it (`--nocapture` prints it): a heap of 1.2M
+    /// slots, 32 syncs a frame, each of some 5,000 marked slots in runs of
+    /// 8-64 (copies of records made before, a fifth of them constants of
+    /// new addresses) and an audit of 8,192; on 1, 2, 3, 4, 6 and 8
+    /// threads.
+    #[test]
+    #[ignore = "a benchmark: cargo test --release -- --ignored slot_sync_cost --nocapture"]
+    fn slot_sync_cost() {
+        let name = "slot_sync_cost";
+        let gpu = match xl_vk::gpu() {
+            Ok(g) => g,
+            Err(e) => return xl_vk::skip_test(name, e),
+        };
+        let count = 1_245_184u32;
+        let (syncs, frames) = (32usize, 6usize);
+        let pool = test_records(512, 2048, 128);
+        let (m, start) = test_mirror(gpu, count);
+        let (_, scratch) = crate::descriptor::test_view_heap(1);
+        let mut x = 0x1234_5678u64;
+        let mut rand = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        // Every slot something made first (the heap read whole).
+        for i in 0..count {
+            let r = pool[(rand() % pool.len() as u64) as usize];
+            // SAFETY: slot `i` of the heap.
+            unsafe { ((start + 32 * u64::from(i)) as *mut [u32; 3]).write_unaligned(r) };
+        }
+        {
+            let mut s = m.slots.lock().unwrap();
+            (s.forced, s.forced_puts, s.forced_threads) = (Some(Fast::On), Some(true), Some((1, 0)));
+        }
+        sync_all(gpu, &m);
+        let mut cbv = 0u32;
+        let mut frame = |rand: &mut dyn FnMut() -> u64| -> Vec<(Vec<(u32, [u32; 3])>, Vec<(u32, u32)>)> {
+            (0..syncs)
+                .map(|_| {
+                    let mut writes = Vec::new();
+                    let mut ranges = Vec::new();
+                    // Tables of a material: hot records (a few textures and
+                    // buffers used everywhere), the rest of the pool, and new
+                    // constants.
+                    while writes.len() < 5200 {
+                        let a = (rand() % u64::from(count - 64)) as u32;
+                        let len = 8 + (rand() % 57) as u32;
+                        ranges.push((a, a + len));
+                        for i in a..a + len {
+                            let roll = rand() % 100;
+                            let r = if roll < 20 {
+                                cbv += 1;
+                                crate::descriptor::create_cbv(std::ptr::null(), &[0x80_0000 + cbv * 256, 0, 256, 0], scratch);
+                                // SAFETY: the slot just written.
+                                unsafe { (scratch as *const [u32; 3]).read_unaligned() }
+                            } else if roll < 70 {
+                                pool[(rand() % 64) as usize]
+                            } else {
+                                pool[(rand() % pool.len() as u64) as usize]
+                            };
+                            writes.push((i, r));
+                        }
+                    }
+                    (writes, ranges)
+                })
+                .collect()
+        };
+        for threads in [1usize, 2, 3, 4, 6, 8] {
+            m.slots.lock().unwrap().forced_threads = Some((threads, SHARE_MIN));
+            // A frame to warm up, then the frames timed.
+            let (mut nanos, mut changed, mut read) = (0u128, 0u64, 0u64);
+            let mut audit = 0u32;
+            for f in 0..=frames {
+                let work = frame(&mut rand);
+                for (writes, ranges) in work {
+                    for &(i, r) in &writes {
+                        // SAFETY: slot `i` of the heap.
+                        unsafe { ((start + 32 * u64::from(i)) as *mut [u32; 3]).write_unaligned(r) };
+                    }
+                    let mut shadow = m.shadow.lock().unwrap();
+                    let mut s = m.slots.lock().unwrap();
+                    s.begin();
+                    let t = std::time::Instant::now();
+                    let (c, r) = m.sync_ranges(gpu, &mut shadow, &mut s, ranges, true);
+                    let (c2, r2) = m.sync_ranges(gpu, &mut shadow, &mut s, vec![(audit, (audit + AUDIT).min(count))], false);
+                    let d = t.elapsed().as_nanos();
+                    audit = (audit + AUDIT) % count;
+                    if f > 0 {
+                        nanos += d;
+                        changed += u64::from(c + c2);
+                        read += u64::from(r + r2);
+                    }
+                }
+            }
+            let ms = nanos as f64 / 1e6 / frames as f64;
+            eprintln!(
+                "slot_sync_cost: {threads} threads: {ms:.2} ms a frame, {:.0} ns per slot write ({} written, {} read a frame)",
+                nanos as f64 / changed.max(1) as f64,
+                changed / frames as u64,
+                read / frames as u64
+            );
+        }
     }
 
     /// What a slot write costs (`--nocapture` prints it): slots rewritten

@@ -19,6 +19,7 @@ pub(crate) mod formats;
 pub(crate) mod heaps;
 pub(crate) mod timing;
 pub(crate) mod workers;
+pub(crate) mod slotpool;
 pub(crate) mod completion;
 pub(crate) mod ahead;
 pub(crate) mod lane;
@@ -46,7 +47,8 @@ pub(crate) fn address(va: u64) -> u64 {
         Some(a) => a,
         None => {
             static SEEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-            if SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 32 {
+            // (Read first: slot syncs on several threads come here at once.)
+            if SEEN.load(std::sync::atomic::Ordering::Relaxed) < 32 && SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 32 {
                 tracing::warn!("vulkan: title address {va:#x} is not in the GPU's space (given as 0) at frame {}", crate::queue::frames_now());
             }
             0
