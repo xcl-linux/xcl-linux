@@ -530,7 +530,9 @@ fn collect_at(gpu: &Gpu, now: u64) {
 }
 
 /// What images may hold of device memory before old ones go
-/// (`XCL_VK_IMAGE_MB`; else 40 % of the largest device-local heap).
+/// (`XCL_VK_IMAGE_MB`; else 40 % of the largest device-local heap, 25 % in
+/// the low-memory mode, `crate::lowmem`: images over the card's memory
+/// spill into system RAM).
 fn budget(gpu: &Gpu) -> u64 {
     static B: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *B.get_or_init(|| {
@@ -540,7 +542,7 @@ fn budget(gpu: &Gpu) -> u64 {
         // SAFETY: a query.
         let props = unsafe { gpu.instance.get_physical_device_memory_properties(gpu.physical) };
         let heap = props.memory_heaps_as_slice().iter().filter(|h| h.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL)).map(|h| h.size).max().unwrap_or(8 << 30);
-        let b = heap / 5 * 2;
+        let b = heap / 100 * crate::lowmem::current().image_percent;
         tracing::info!(heap_mb = heap >> 20, budget_mb = b >> 20, "vulkan: images may hold this much before old ones go");
         b
     })

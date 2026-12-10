@@ -1814,5 +1814,7 @@ mod tests {
 /// write them.
 pub(crate) fn on_card() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("XCL_VK_HEAPS").is_ok_and(|v| v == "card"))
+    // `XCL_VK_HEAPS=card`, or the low-memory mode with a large BAR
+    // (`crate::lowmem`): the buffers (about 330 MiB) out of system RAM.
+    *ON.get_or_init(|| crate::lowmem::current().heaps_on_card.unwrap_or_else(|| std::env::var("XCL_VK_HEAPS").is_ok_and(|v| v == "card")))
 }

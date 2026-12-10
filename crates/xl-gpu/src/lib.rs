@@ -113,6 +113,8 @@ mod texlate;
 #[cfg(windows)]
 mod texture;
 pub mod timeline;
+#[cfg(not(windows))]
+pub mod lowmem;
 pub mod vk_memory;
 #[cfg(not(windows))]
 pub(crate) mod vk;

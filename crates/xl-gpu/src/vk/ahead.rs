@@ -41,6 +41,18 @@ const CHUNK: u64 = 32 << 20;
 /// Where in a chunk an upload starts (any texel block, any copy).
 const ALIGN: u64 = 256;
 
+/// Free staging chunks kept for reuse, at most: `XCL_VK_STAGING_KEEP_MB`
+/// (256 MiB; 64 in the low-memory mode, `crate::lowmem`) over [`CHUNK`].
+fn keep_chunks() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| keep_of(crate::lowmem::current().staging_keep))
+}
+
+/// Chunks of [`CHUNK`] in `bytes` (at least one: a chunk per batch).
+fn keep_of(bytes: u64) -> usize {
+    (bytes / CHUNK).max(1) as usize
+}
+
 /// Chunks free for batches to take.
 static CHUNKS: Mutex<Vec<Chunk>> = Mutex::new(Vec::new());
 struct Chunk(HostBuffer);
@@ -253,7 +265,15 @@ fn batch(gpu: &Gpu) -> Result<Batch> {
             for h in b.keep.drain(..) {
                 h.destroy(gpu);
             }
-            CHUNKS.lock().unwrap_or_else(|e| e.into_inner()).extend(b.chunks.drain(..).map(Chunk));
+            let mut chunks = CHUNKS.lock().unwrap_or_else(|e| e.into_inner());
+            chunks.extend(b.chunks.drain(..).map(Chunk));
+            // Kept for reuse up to a cap; the rest freed (a loading burst
+            // left every chunk it took mapped for good: system RAM).
+            let keep = keep_chunks().min(chunks.len());
+            for c in chunks.drain(keep..) {
+                c.0.destroy(gpu);
+            }
+            drop(chunks);
             b.used = 0;
             b.bytes = 0;
             // SAFETY: the pool's command buffer has run (its value reached).
@@ -290,4 +310,18 @@ fn batch(gpu: &Gpu) -> Result<Batch> {
 /// The device (a batch exists only once there is one).
 fn gpu_of() -> &'static Gpu {
     xl_vk::gpu().expect("device")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The staging kept for reuse: whole chunks, at least one.
+    #[test]
+    fn staging_kept_is_whole_chunks() {
+        assert_eq!(keep_of(256 << 20), 8);
+        assert_eq!(keep_of(64 << 20), 2);
+        assert_eq!(keep_of(0), 1);
+        assert_eq!(keep_of(CHUNK + 1), 1);
+    }
 }
