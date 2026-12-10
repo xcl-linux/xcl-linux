@@ -232,6 +232,48 @@ pub fn take(start: u64) -> Option<Vec<(u32, u32)>> {
     Some(runs)
 }
 
+/// The marked heap: its start and slots.
+pub fn heap() -> Option<(u64, u32)> {
+    ADOPTED.read().unwrap_or_else(|e| e.into_inner()).as_ref().map(|a| (a.start, a.count as u32))
+}
+
+/// The marked slots of the heap at `start` as runs `f(first, count)`,
+/// marks left as they are (a look ahead of [`take`]: slots taken meanwhile
+/// are not told of again). Whether it is the marked heap.
+pub fn peek(start: u64, mut f: impl FnMut(u32, u32)) -> bool {
+    let adopted = ADOPTED.read().unwrap_or_else(|e| e.into_inner());
+    let Some(a) = adopted.as_ref().filter(|a| a.start == start) else { return false };
+    for (c, chunk) in a.chunks.iter().enumerate() {
+        if chunk.load(Relaxed) == 0 {
+            continue;
+        }
+        let first = c * CHUNK;
+        let mut run: Option<(u32, u32)> = None;
+        for (i, slot) in a.slots[first..(first + CHUNK).min(a.count)].iter().enumerate() {
+            if slot.load(Relaxed) == 0 {
+                continue;
+            }
+            let index = (first + i) as u32;
+            run = match run {
+                Some((at, len)) if at + len == index => Some((at, len + 1)),
+                Some((at, len)) => {
+                    f(at, len);
+                    Some((index, 1))
+                }
+                None => Some((index, 1)),
+            };
+        }
+        if let Some((at, len)) = run {
+            f(at, len);
+        }
+    }
+    let spans: Vec<(u32, u32)> = a.spans.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(&s, &e)| (s, e - s)).collect();
+    for (s, n) in spans {
+        f(s, n);
+    }
+    true
+}
+
 /// Pages of the marked heap made read-only to catch a writer no mark
 /// tells of (`XEL_DESC_CATCH=1`, diagnostics): 0 is a free entry.
 static CAUGHT: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
@@ -376,6 +418,33 @@ pub(crate) mod tests {
     }
 
     pub(crate) static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// A look at the marks tells the same runs as a take, and leaves them
+    /// for the take.
+    #[test]
+    fn a_peek_leaves_the_marks_for_the_take() {
+        let _s = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let (start, _) = heap();
+        let _ = take(start);
+        assert!(mark(start + 3 * 32));
+        assert!(mark(start + 4 * 32));
+        assert!(mark(start + 200 * 32));
+        assert_eq!(mark_range(start + 300 * 32, 200 * 32), 200);
+        let mut seen = Vec::new();
+        assert!(peek(start, |a, n| seen.push((a, n))));
+        seen.sort_unstable();
+        assert_eq!(seen, vec![(3, 2), (200, 1), (300, 200)]);
+        assert_eq!(heap_of(), Some(start));
+        assert_eq!(take(start), Some(vec![(3, 2), (200, 1), (300, 200)]), "still there for the take");
+        let mut after = Vec::new();
+        peek(start, |a, n| after.push((a, n)));
+        assert!(after.is_empty(), "taken");
+        assert!(!peek(start + 32, |_, _| {}), "not the marked heap");
+    }
+
+    fn heap_of() -> Option<u64> {
+        super::heap().map(|h| h.0)
+    }
 
     #[test]
     fn marks_are_taken_once_as_runs() {

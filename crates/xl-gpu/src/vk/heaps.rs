@@ -1002,6 +1002,10 @@ impl VkHeap {
         let marked = false;
         if marked {
             tracing::info!(start = format_args!("{:#x}", heap.start), count, "vulkan: the view heap's slots are told by the title's code that writes them, not looked for on its pages");
+            // Its new textures prepared ahead of the lane (`texahead`).
+            if let Ok(g) = xl_vk::gpu() {
+                super::texahead::start_looking(g);
+            }
         }
         let h = VkHeap {
             marked,
@@ -2688,7 +2692,7 @@ mod tests {
         };
         let records = test_records(3, 3, 3);
         let n = records.len() as u32;
-        let (m, start) = test_mirror(gpu, 4 * n);
+        let (m, start) = ahead_mirror(gpu);
         put_records(start, 0, &records);
         assert_eq!(sync_all(gpu, &m), n);
         assert_eq!({ let s = m.slots.lock().unwrap(); s.made.now.len() + s.made_constants.now.len() }, n as usize, "each record made once");
@@ -3372,6 +3376,284 @@ mod tests {
                 eprintln!("slot_write_cost: {what}, {fast:?}: {ns:.0} ns per slot write ({slots} slots x {rounds} rounds, XEL_VK_SLOT_PUTS {})", u8::from(puts_later()));
             }
         }
+    }
+
+    /// The tests of textures prepared ahead, one at a time (the mode is
+    /// global).
+    static AHEAD: Mutex<()> = Mutex::new(());
+
+    /// Slots of [`ahead_mirror`]'s heap.
+    const AHEAD_SLOTS: u32 = 64;
+
+    /// The heap the tests of textures prepared ahead share (a mirror's
+    /// buffer is hundreds of MB: one each left too little for others').
+    fn ahead_mirror(gpu: &Gpu) -> (Arc<VkHeap>, u64) {
+        static M: std::sync::OnceLock<(Arc<VkHeap>, u64)> = std::sync::OnceLock::new();
+        M.get_or_init(|| test_mirror(gpu, AHEAD_SLOTS)).clone()
+    }
+
+    /// Placed textures of `kinds` (width, height, slices, mips, dxgi), each
+    /// in memory of its own (64 KiB aligned) filled with noise from `seed`:
+    /// their records, and each one's (address, description, bytes).
+    fn placed_textures(kinds: &[(u32, u32, u32, u32, u32)], seed: u64) -> (Vec<[u32; 3]>, Vec<(u64, crate::resource::ResourceDesc, usize)>) {
+        let (_, scratch) = crate::descriptor::test_view_heap(1);
+        let words = |&(w, h, s, m, f): &(u32, u32, u32, u32, u32)| {
+            let mut r = [0u32; 14];
+            (r[0], r[4], r[6], r[7], r[8], r[9]) = (3, w, h, s | m << 16, f, 1);
+            r
+        };
+        let sizes: Vec<usize> = kinds
+            .iter()
+            .map(|k| {
+                let t = crate::resource::texture_layout(&crate::resource::ResourceDesc::from_words(&words(k))).expect("a console layout");
+                (t.planes[0].offset + t.planes[0].layout.size) as usize
+            })
+            .collect();
+        let total: usize = sizes.iter().map(|s| s.next_multiple_of(1 << 16)).sum();
+        // SAFETY: a fresh anonymous mapping of our own, kept for the run.
+        let memory = unsafe { libc::mmap(std::ptr::null_mut(), total + (1 << 16), libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0) };
+        assert_ne!(memory, libc::MAP_FAILED);
+        let mut at = (memory as u64).next_multiple_of(1 << 16);
+        let (mut records, mut out) = (Vec::new(), Vec::new());
+        for (k, (kind, &size)) in kinds.iter().zip(&sizes).enumerate() {
+            let bytes = super::super::images::tests::noise(size, seed.wrapping_mul(1000) + k as u64);
+            // SAFETY: inside the mapping.
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), at as *mut u8, size) };
+            let r = words(kind);
+            let &(_, _, s, m, f) = kind;
+            let mut d = [0u32; 16];
+            d[0] = f;
+            if s > 1 {
+                (d[1], d[5], d[7]) = (5, m, s);
+            } else {
+                (d[1], d[5]) = (4, m);
+            }
+            (d[10], d[11]) = (at as u32, (at >> 32) as u32);
+            crate::descriptor::create_placed_srv(std::ptr::null(), &r, &d, scratch);
+            // SAFETY: the slot just written.
+            records.push(unsafe { (scratch as *const [u32; 3]).read_unaligned() });
+            out.push((at, crate::resource::ResourceDesc::from_words(&r), size));
+            at += size.next_multiple_of(1 << 16) as u64;
+        }
+        (records, out)
+    }
+
+    /// What the image of each of `textures` holds, read back, and its shape.
+    fn images_of(gpu: &Gpu, textures: &[(u64, crate::resource::ResourceDesc, usize)]) -> Vec<(Vec<u8>, (vk::Format, vk::Extent3D, u32, u32, vk::ImageType), Arc<super::super::images::Image>)> {
+        super::super::record::flush_ahead(gpu).expect("submitted");
+        textures
+            .iter()
+            .map(|(at, desc, _)| {
+                let i = super::super::images::of_placed(gpu, *at, desc).expect("an image");
+                let layout = crate::resource::texture_layout(desc).expect("a layout").planes[0].layout.clone();
+                (super::super::images::tests::texels_of(gpu, &i, &layout), (i.format, i.extent, i.mips, i.layers, i.kind), i)
+            })
+            .collect()
+    }
+
+    /// The kinds of the tests: block-compressed with mips (the streamed
+    /// kind), a full BC1 chain, an RGBA8 array with mips, single-mip
+    /// textures.
+    const KINDS: [(u32, u32, u32, u32, u32); 6] = [(2048, 256, 1, 7, 98), (512, 512, 1, 10, 71), (64, 64, 3, 4, 28), (1024, 1024, 1, 1, 61), (256, 256, 1, 7, 98), (128, 64, 1, 1, 28)];
+
+    /// Textures prepared ahead of a sync (`texahead`) are taken by it: the
+    /// same images, of the same texels, as the lane makes of the same
+    /// records and memory on its own; the slots hold them, and they are in
+    /// the maps as ones the lane made.
+    #[test]
+    fn textures_prepared_ahead_are_those_the_lane_makes() {
+        let name = "textures_prepared_ahead_are_those_the_lane_makes";
+        let gpu = match xl_vk::gpu() {
+            Ok(g) => g,
+            Err(e) => return xl_vk::skip_test(name, e),
+        };
+        let _one = AHEAD.lock().unwrap_or_else(|e| e.into_inner());
+        let n = KINDS.len() as u32;
+        let (m, start) = ahead_mirror(gpu);
+        let run = |ahead: bool| {
+            // The same bytes (seed) at other addresses each run.
+            let (records, textures) = placed_textures(&KINDS, 41);
+            super::super::texahead::set_for_test(ahead);
+            let taken = super::super::texahead::COUNTS[2].load(std::sync::atomic::Ordering::Relaxed);
+            put_records(start, 0, &records);
+            if ahead {
+                super::super::texahead::look_at(gpu, start, AHEAD_SLOTS, |visit| visit(0, n));
+                super::super::texahead::settle();
+            }
+            assert_eq!(sync_all(gpu, &m), n);
+            let taken = super::super::texahead::COUNTS[2].load(std::sync::atomic::Ordering::Relaxed) - taken;
+            super::super::texahead::set_for_test(true);
+            let got = images_of(gpu, &textures);
+            for (k, (_, _, i)) in got.iter().enumerate() {
+                let held = m.slots.lock().unwrap().held[k].clone();
+                assert!(held.is_some_and(|h| Arc::ptr_eq(&h, i)), "slot {k} holds the image that stands for its memory");
+            }
+            (got, taken)
+        };
+        let (lane, taken) = run(false);
+        assert_eq!(taken, 0, "nothing prepared with XEL_VK_TEX_AHEAD=0");
+        let (ahead, taken) = run(true);
+        assert_eq!(taken, u64::from(n), "each taken from what was prepared");
+        for (k, (a, b)) in lane.iter().zip(&ahead).enumerate() {
+            assert!(a.0.iter().any(|&x| x != 0), "kind {k}: something was loaded");
+            assert!(a.0 == b.0, "kind {k}: the same texels prepared ahead");
+            assert_eq!(a.1, b.1, "kind {k}: the same shape");
+            assert_eq!(a.2.where_from().1, b.2.where_from().1);
+        }
+    }
+
+    /// A texture written by the title after it was prepared (whole; a byte
+    /// its fingerprint samples; a byte only the kernel sees, after a poll)
+    /// is loaded by the lane as written, as one it made itself.
+    #[test]
+    fn a_texture_written_again_after_it_was_prepared_is_loaded_as_written() {
+        let name = "a_texture_written_again_after_it_was_prepared_is_loaded_as_written";
+        let gpu = match xl_vk::gpu() {
+            Ok(g) => g,
+            Err(e) => return xl_vk::skip_test(name, e),
+        };
+        let _one = AHEAD.lock().unwrap_or_else(|e| e.into_inner());
+        let n = KINDS.len() as u32;
+        let (m, start) = ahead_mirror(gpu);
+        // What the title writes, after the textures were prepared.
+        let write = |textures: &[(u64, crate::resource::ResourceDesc, usize)]| {
+            let (at, _, size) = textures[0];
+            let again = super::super::images::tests::noise(size, 0x5eed);
+            // SAFETY: the texture's memory, ours.
+            unsafe {
+                std::ptr::copy_nonoverlapping(again.as_ptr(), at as *mut u8, size);
+                *((textures[1].0) as *mut u8) ^= 0x5a;
+                // Past a sample (of 64 bytes at every 64th of it).
+                let (at, _, size) = textures[4];
+                let off = (size as u64 / 64 & !63) + 100;
+                *((at + off) as *mut u8) ^= 0x5a;
+            }
+        };
+        let stale = super::super::texahead::COUNTS[3].load(std::sync::atomic::Ordering::Relaxed);
+        let (records, prepared) = placed_textures(&KINDS, 43);
+        super::super::texahead::set_for_test(true);
+        put_records(start, 0, &records);
+        super::super::texahead::look_at(gpu, start, AHEAD_SLOTS, |visit| visit(0, n));
+        super::super::texahead::settle();
+        write(&prepared);
+        crate::dirty::poll();
+        assert_eq!(sync_all(gpu, &m), n);
+        let ahead = images_of(gpu, &prepared);
+        if crate::dirty::available().is_ok() {
+            assert_eq!(super::super::texahead::COUNTS[3].load(std::sync::atomic::Ordering::Relaxed) - stale, 3, "the three written again: their bytes not used");
+        }
+        // The lane alone, of memory as the title left it.
+        let (records, lane) = placed_textures(&KINDS, 43);
+        write(&lane);
+        super::super::texahead::set_for_test(false);
+        put_records(start, n, &records);
+        assert_eq!(sync_all(gpu, &m), n);
+        super::super::texahead::set_for_test(true);
+        let lane = images_of(gpu, &lane);
+        for (k, (a, b)) in lane.iter().zip(&ahead).enumerate() {
+            assert!(a.0 == b.0, "kind {k}: the texels as written");
+        }
+    }
+
+    /// What is prepared and not taken within a few frames goes, and was
+    /// never in the maps (nothing evicts it meanwhile, nothing else finds
+    /// it); what the budget or the cap leaves no room for is not prepared.
+    #[test]
+    fn textures_prepared_and_not_taken_go() {
+        let name = "textures_prepared_and_not_taken_go";
+        let gpu = match xl_vk::gpu() {
+            Ok(g) => g,
+            Err(e) => return xl_vk::skip_test(name, e),
+        };
+        let _one = AHEAD.lock().unwrap_or_else(|e| e.into_inner());
+        super::super::texahead::set_for_test(true);
+        let (_, textures) = placed_textures(&KINDS[..2], 47);
+        let before = super::super::images::all_of_resources().len();
+        for (at, desc, _) in &textures {
+            super::super::texahead::offer(gpu, *at, desc);
+        }
+        super::super::texahead::settle();
+        assert_eq!(super::super::images::all_of_resources().len(), before, "prepared images are in no map");
+        let dropped = super::super::texahead::COUNTS[4].load(std::sync::atomic::Ordering::Relaxed);
+        super::super::texahead::expire(crate::queue::frames_now() + 100);
+        assert_eq!(super::super::texahead::COUNTS[4].load(std::sync::atomic::Ordering::Relaxed) - dropped, 2, "both dropped");
+        for (at, desc, _) in &textures {
+            let key = (*at, super::super::images::shape_for_test(desc));
+            assert!(super::super::texahead::take(&key).is_none(), "gone");
+        }
+    }
+
+    /// What a frame of streaming costs the lane (`--nocapture` prints it),
+    /// as the heavy stretches of the intro (play11/12, 2026-12-10): ~250
+    /// new placed textures (~150 MB of BC7 with mips) among 4,096 other slot
+    /// writes, synced as the lane does; the textures made by the lane
+    /// (`XEL_VK_TEX_AHEAD=0`), prepared ahead, and offered just before the
+    /// sync (no lead).
+    #[test]
+    #[ignore = "a benchmark: cargo test --release -- --ignored texture_streaming_frame_cost --nocapture"]
+    fn texture_streaming_frame_cost() {
+        let name = "texture_streaming_frame_cost";
+        let gpu = match xl_vk::gpu() {
+            Ok(g) => g,
+            Err(e) => return xl_vk::skip_test(name, e),
+        };
+        let _one = AHEAD.lock().unwrap_or_else(|e| e.into_inner());
+        let mut kinds = Vec::new();
+        kinds.extend(std::iter::repeat_n((2048u32, 2048u32, 1u32, 12u32, 98u32), 10));
+        kinds.extend(std::iter::repeat_n((1024, 512, 1, 11, 98), 120));
+        kinds.extend(std::iter::repeat_n((256, 256, 1, 9, 98), 120));
+        let count = 16_384u32;
+        let (m, start) = test_mirror(gpu, count);
+        let pool = test_records(256, 512, 0);
+        // Every slot something made first.
+        let first: Vec<[u32; 3]> = (0..count).map(|i| pool[i as usize % pool.len()]).collect();
+        put_records(start, 0, &first);
+        sync_all(gpu, &m);
+        let frames = 4;
+        let mut shift = 1usize;
+        let mut results = Vec::new();
+        for (mode, label) in [(3, "no new textures (the floor)"), (0, "made by the lane (XEL_VK_TEX_AHEAD=0)"), (1, "prepared ahead"), (2, "offered just before the sync")] {
+            let (mut lane, mut lead, mut mb) = (0.0f64, 0.0f64, 0.0f64);
+            for f in 0..=frames {
+                let (records, textures) = placed_textures(&kinds, 1000 + shift as u64);
+                let bytes: usize = textures.iter().map(|t| t.2).sum();
+                shift += 1;
+                let others: Vec<[u32; 3]> = (0..4096).map(|i| pool[(i + shift * 7) % pool.len()]).collect();
+                put_records(start, 1024, &others);
+                if mode != 3 {
+                    put_records(start, 8192, &records);
+                }
+                super::super::texahead::set_for_test(mode == 1 || mode == 2);
+                let t = std::time::Instant::now();
+                if mode == 1 || mode == 2 {
+                    super::super::texahead::look_at(gpu, start, count, |visit| visit(8192, records.len() as u32));
+                }
+                if mode == 1 {
+                    super::super::texahead::settle();
+                }
+                let prepared = t.elapsed().as_secs_f64() * 1e3;
+                let t = std::time::Instant::now();
+                sync_all(gpu, &m);
+                super::super::ahead::wait_fills();
+                let ms = t.elapsed().as_secs_f64() * 1e3;
+                super::super::record::flush_ahead(gpu).expect("submitted");
+                super::super::record::wait_for(gpu, super::super::record::submitted());
+                super::super::texahead::set_for_test(true);
+                if f == 0 {
+                    let _ = super::super::timing::parts_for_test(1);
+                }
+                if f > 0 {
+                    lane += ms;
+                    lead += prepared;
+                    mb += bytes as f64 / 1e6;
+                }
+            }
+            let f = frames as f64;
+            eprintln!("{name}: {label}: lane {:.1} ms a frame ({} textures, {:.0} MB; ahead of it {:.1} ms)", lane / f, kinds.len(), mb / f, lead / f);
+            eprintln!("{name}:   parts: {}", super::super::timing::parts_for_test(frames as u64));
+            results.push(lane / f);
+        }
+        assert!(results[2] < results[1], "prepared ahead, the lane does less");
     }
 }
 

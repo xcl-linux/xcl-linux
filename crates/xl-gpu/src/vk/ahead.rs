@@ -32,6 +32,9 @@ struct Batch {
     marks: Option<(super::profile::Marks, u32)>,
     /// Bytes of staging its uploads took (the profile's label).
     bytes: u64,
+    /// What its work reads besides its own staging (textures prepared
+    /// ahead, [`record_holding`]): let go of once it has run.
+    held: Vec<Box<dyn Send>>,
 }
 
 /// Staging is handed out of chunks this big (an upload over it gets a
@@ -79,6 +82,36 @@ pub(crate) fn record(gpu: &Gpu, work: impl FnOnce(vk::CommandBuffer), keep: Opti
     b.keep.extend(keep);
     Ok(())
 }
+
+/// [`record`], `hold` (staging of another's that `work` reads: a texture
+/// prepared ahead, `super::texahead`) kept until that has run.
+pub(crate) fn record_holding(gpu: &Gpu, work: impl FnOnce(vk::CommandBuffer), hold: Box<dyn Send>) -> Result<()> {
+    let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+    if pending.is_none() {
+        *pending = Some(batch(gpu)?);
+    }
+    let b = pending.as_mut().expect("pending");
+    work(b.cb);
+    b.held.push(hold);
+    Ok(())
+}
+
+/// A staging chunk of [`CHUNK`] bytes for another's use (textures prepared
+/// ahead): a free one, or a new one. [`give_back`] returns it.
+pub(crate) fn chunk(gpu: &Gpu) -> Result<HostBuffer> {
+    match CHUNKS.lock().unwrap_or_else(|e| e.into_inner()).pop() {
+        Some(c) => Ok(c.0),
+        None => gpu.host_buffer(CHUNK, vk::BufferUsageFlags::TRANSFER_SRC),
+    }
+}
+
+/// A chunk of [`chunk`]'s back among the free ones (no work reads it).
+pub(crate) fn give_back(h: HostBuffer) {
+    CHUNKS.lock().unwrap_or_else(|e| e.into_inner()).push(Chunk(h));
+}
+
+/// Bytes of a staging chunk.
+pub(crate) const CHUNK_BYTES: u64 = CHUNK;
 
 /// Stages `size` bytes ahead of the next submission: `fill` writes them
 /// (and says what to copy, or `None`: nothing), then `record` records the
@@ -262,6 +295,8 @@ fn batch(gpu: &Gpu) -> Result<Batch> {
         let mut free = FREE.lock().unwrap_or_else(|e| e.into_inner());
         while retired.front().is_some_and(|(v, _)| *v <= done) {
             let (_, mut b) = retired.pop_front().expect("front");
+            // (Before the chunks are locked: what is held may give one back.)
+            b.held.clear();
             for h in b.keep.drain(..) {
                 h.destroy(gpu);
             }
@@ -289,7 +324,7 @@ fn batch(gpu: &Gpu) -> Result<Batch> {
             unsafe {
                 let pool = d.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(gpu.family), None)?;
                 let cb = d.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1))?[0];
-                Batch { pool, cb, keep: Vec::new(), chunks: Vec::new(), used: 0, fills: super::workers::Group::new(), marks: None, bytes: 0 }
+                Batch { pool, cb, keep: Vec::new(), chunks: Vec::new(), used: 0, fills: super::workers::Group::new(), marks: None, bytes: 0, held: Vec::new() }
             }
         }
     };
