@@ -24,6 +24,7 @@ pub(crate) mod completion;
 pub(crate) mod copyback;
 pub(crate) mod ahead;
 pub(crate) mod lane;
+pub(crate) mod merge;
 pub(crate) mod images;
 pub(crate) mod texahead;
 pub(crate) mod pipes;
