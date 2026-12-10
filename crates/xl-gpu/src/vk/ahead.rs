@@ -250,12 +250,20 @@ impl Drop for Fills {
 /// The pending command buffer, ended, if anything was recorded: the caller
 /// submits it in front of its own (and then calls [`submitted`]).
 pub(crate) fn take(gpu: &Gpu) -> Option<Taken> {
-    let b = PENDING.lock().unwrap_or_else(|e| e.into_inner()).take()?;
+    let mut b = {
+        let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+        let b = pending.take()?;
+        b
+    };
+    // Its uploads on the transfer queue go now, and the graphics queue
+    // waits for them just before this batch (`super::transfer`).
+    if let Some(retire) = super::transfer::flush(gpu) {
+        b.held.push(retire);
+    }
     // What it copies is all in staging before it is submitted.
     if b.fills.left() > 0 {
         super::timing::part(super::timing::Part::UploadWait, || super::workers::wait(&b.fills));
     }
-    let mut b = b;
     if let Some((m, at)) = &mut b.marks {
         m.end(gpu, b.cb, *at, format!("{} MB of staging", b.bytes >> 20), "ahead");
     }

@@ -5044,14 +5044,49 @@ void main(uint3 id : SV_DispatchThreadID, uint3 g : SV_GroupID) {
         };
         let (lane, taken) = run(false);
         assert_eq!(taken, 0, "nothing prepared with XEL_VK_TEX_AHEAD=0");
+        let on_transfer = super::super::transfer::COUNTS[0].load(std::sync::atomic::Ordering::Relaxed);
         let (ahead, taken) = run(true);
         assert_eq!(taken, u64::from(n), "each taken from what was prepared");
+        // With a transfer queue (`XEL_VK_TRANSFER_QUEUE=1`) the whole first
+        // uploads went there, and the texels are the same.
+        let on_transfer = super::super::transfer::COUNTS[0].load(std::sync::atomic::Ordering::Relaxed) - on_transfer;
+        if gpu.transfer.is_some() {
+            eprintln!("{name}: {on_transfer} uploads on the transfer queue");
+            assert!(on_transfer > 0, "uploads went on the transfer queue");
+        }
         for (k, (a, b)) in lane.iter().zip(&ahead).enumerate() {
             assert!(a.0.iter().any(|&x| x != 0), "kind {k}: something was loaded");
             assert!(a.0 == b.0, "kind {k}: the same texels prepared ahead");
             assert_eq!(a.1, b.1, "kind {k}: the same shape");
             assert_eq!(a.2.where_from().1, b.2.where_from().1);
         }
+    }
+
+    /// The test above in a process of its own with the transfer queue
+    /// (`XEL_VK_TRANSFER_QUEUE=1`, RADV asked for it): the same texels
+    /// when the uploads go through it. Passes (said) where the device has
+    /// no transfer-only family.
+    #[test]
+    fn textures_prepared_ahead_on_the_transfer_queue_are_those_the_lane_makes() {
+        let name = "textures_prepared_ahead_on_the_transfer_queue_are_those_the_lane_makes";
+        if xl_vk::gpu().is_err() {
+            return xl_vk::skip_test(name, "no device");
+        }
+        // The child process loads the machine while it runs: the upload
+        // timings (`images::tests::upload_cost`) wait for it.
+        let _quiet = super::super::images::tests::UPLOAD_MODE.lock().unwrap_or_else(|e| e.into_inner());
+        let out = std::process::Command::new(std::env::current_exe().expect("the test binary"))
+            .args(["--exact", "vk::heaps::tests::textures_prepared_ahead_are_those_the_lane_makes", "--test-threads=1", "--nocapture"])
+            .env("XEL_VK_TRANSFER_QUEUE", "1")
+            .output()
+            .expect("the test binary runs");
+        let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(out.status.success(), "{text}");
+        assert!(text.contains("1 passed"), "{text}");
+        if !text.contains("texture uploads on queue family") {
+            return xl_vk::skip_test(name, "no transfer-only queue family");
+        }
+        assert!(text.contains("uploads on the transfer queue"), "{text}");
     }
 
     /// A texture written by the title after it was prepared (whole; a byte
@@ -5169,7 +5204,7 @@ void main(uint3 id : SV_DispatchThreadID, uint3 g : SV_GroupID) {
         let mut shift = 1usize;
         let mut results = Vec::new();
         for (mode, label) in [(3, "no new textures (the floor)"), (0, "made by the lane (XEL_VK_TEX_AHEAD=0)"), (1, "prepared ahead"), (2, "offered just before the sync")] {
-            let (mut lane, mut lead, mut mb) = (0.0f64, 0.0f64, 0.0f64);
+            let (mut lane, mut lead, mut mb, mut run) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
             for f in 0..=frames {
                 let (records, textures) = placed_textures(&kinds, 1000 + shift as u64);
                 let bytes: usize = textures.iter().map(|t| t.2).sum();
@@ -5192,8 +5227,10 @@ void main(uint3 id : SV_DispatchThreadID, uint3 g : SV_GroupID) {
                 sync_all(gpu, &m);
                 super::super::ahead::wait_fills();
                 let ms = t.elapsed().as_secs_f64() * 1e3;
+                let t = std::time::Instant::now();
                 super::super::record::flush_ahead(gpu).expect("submitted");
                 super::super::record::wait_for(gpu, super::super::record::submitted());
+                let gpu_ms = t.elapsed().as_secs_f64() * 1e3;
                 super::super::texahead::set_for_test(true);
                 if f == 0 {
                     let _ = super::super::timing::parts_for_test(1);
@@ -5202,10 +5239,11 @@ void main(uint3 id : SV_DispatchThreadID, uint3 g : SV_GroupID) {
                     lane += ms;
                     lead += prepared;
                     mb += bytes as f64 / 1e6;
+                    run += gpu_ms;
                 }
             }
             let f = frames as f64;
-            eprintln!("{name}: {label}: lane {:.1} ms a frame ({} textures, {:.0} MB; ahead of it {:.1} ms)", lane / f, kinds.len(), mb / f, lead / f);
+            eprintln!("{name}: {label}: lane {:.1} ms a frame ({} textures, {:.0} MB; ahead of it {:.1} ms; the uploads submitted and run {:.1} ms; transfer queue {})", lane / f, kinds.len(), mb / f, lead / f, run / f, if gpu.transfer.is_some() { "on" } else { "off" });
             eprintln!("{name}:   parts: {}", super::super::timing::parts_for_test(frames as u64));
             results.push(lane / f);
         }
