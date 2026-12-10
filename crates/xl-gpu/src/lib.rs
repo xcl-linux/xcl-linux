@@ -41,6 +41,8 @@ pub mod external;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod faultbook;
 pub(crate) mod fence;
+#[cfg(not(windows))]
+pub mod fencewait;
 pub mod frame;
 #[cfg(windows)]
 mod framegen;
