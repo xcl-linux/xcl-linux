@@ -248,3 +248,73 @@ fn heap_mapper_places_each_kind() {
     let srv = f.srv(&reg(7, 2)).unwrap();
     assert_eq!((srv.set, srv.binding), (sets::FALLBACK_BASE, 2));
 }
+
+/// Whether `words` has an instruction with opcode `op` whose word `at` is `value`.
+fn has_op(words: &[u32], op: u32, at: usize, value: u32) -> bool {
+    let mut i = 5;
+    while i < words.len() {
+        let (len, o) = ((words[i] >> 16) as usize, words[i] & 0xFFFF);
+        if len == 0 {
+            break;
+        }
+        if o == op && words.get(i + at) == Some(&value) {
+            return true;
+        }
+        i += len;
+    }
+    false
+}
+
+/// 16-bit float results rounded by the host's own conversion (`XEL_F16_ROUND`, `native` by
+/// default off Windows): an `OpFConvert` to a 16-bit float and a 16-bit `Fma`, not `PackHalf2x16` (which RADV
+/// makes a conversion toward zero), and a module `spirv-val` takes.
+#[test]
+fn native_16_bit_rounding_is_a_16_bit_conversion() {
+    if std::env::var("XEL_F16_ROUND").is_ok_and(|v| v.trim() == "exact") {
+        println!("SKIPPED: XEL_F16_ROUND=exact");
+        return;
+    }
+    let body = [
+        0x7E00_02FF,
+        0x3C03_3C03, // v_mov_b32 v0, 0x3c033c03
+        0x7E02_02FF,
+        0x4000_4000, // v_mov_b32 v1, 0x40004000
+        0x7E04_0280, // v_mov_b32 v2, 0
+        0x32 << 25 | 2 << 17 | 1 << 9 | 0x100, // v_add_f16 v2, v0, v1
+        0xCC0E_4003,
+        0x1800_0000 | 0x102 << 18 | 0x101 << 9 | 0x100, // v_pk_fma_f16 v3, v0, v1, v2
+        0x7E00_0303, // v_mov_b32 v0, v3
+        STORE_V0[0],
+        STORE_V0[1],
+    ];
+    let shader = lower(&native(&body, false, 32));
+    let (m, opts) = mapper(&shader);
+    let s = translate(&shader.dxil, &opts, &m).expect("translate");
+    // OpCapability Float16 (9), OpTypeFloat 16 (22), OpFConvert (115) to it.
+    assert!(has_op(&s.words, 17, 1, 9), "no Float16 capability");
+    assert!(has_op(&s.words, 22, 2, 16), "no 16-bit float type");
+    let mut half_ids = Vec::new();
+    let mut i = 5;
+    let mut converts = 0;
+    let mut packs = 0;
+    let mut fmas = 0;
+    while i < s.words.len() {
+        let w = &s.words[i..];
+        let (len, op) = ((w[0] >> 16) as usize, w[0] & 0xFFFF);
+        if len == 0 {
+            break;
+        }
+        match op {
+            22 if w[2] == 16 => half_ids.push(w[1]),
+            115 if half_ids.contains(&w[1]) => converts += 1,
+            12 if w[4] == 58 => packs += 1, // GLSL.std.450 PackHalf2x16
+            12 if w[4] == 50 && half_ids.contains(&w[1]) => fmas += 1, // Fma on halves
+            _ => {}
+        }
+        i += len;
+    }
+    assert!(converts >= 1, "no OpFConvert to a 16-bit float");
+    assert_eq!(packs, 0, "PackHalf2x16 rounds toward zero on RADV");
+    assert_eq!(fmas, 2, "v_pk_fma_f16: a 16-bit Fma per half");
+    check_valid("native_16_bit_rounding_is_a_16_bit_conversion", &s, &opts);
+}

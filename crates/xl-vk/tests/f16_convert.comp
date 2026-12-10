@@ -1,0 +1,30 @@
+// Each f32 of `src` converted to a 16-bit float (OpFConvert), its bits to `dst`: the
+// conversion `XEL_F16_ROUND=native` translations use (tests/f16_round.rs).
+// Compiled with: glslc --target-env=vulkan1.3 -O f16_convert.comp -o f16_convert.spv
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+
+layout(local_size_x = 64) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer Floats {
+    float v[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer Words {
+    uint v[];
+};
+
+layout(push_constant) uniform Push {
+    Floats src;
+    Words dst;
+    uint n;
+} p;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= p.n) {
+        return;
+    }
+    float16_t h = float16_t(p.src.v[i]);
+    p.dst.v[i] = uint(float16BitsToUint16(h));
+}

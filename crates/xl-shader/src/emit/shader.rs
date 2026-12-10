@@ -335,6 +335,8 @@ pub(crate) mod flags {
     pub(crate) const ROVS: u64 = 1 << 18;
     pub(crate) const WAVE_OPS: u64 = 1 << 19;
     pub(crate) const BARYCENTRICS: u64 = 1 << 22;
+    /// 16-bit types used natively (LowPrecisionPresent and UseNativeLowPrecision).
+    pub(crate) const NATIVE_16BIT: u64 = 1 << 5 | 1 << 23;
     pub(crate) const INT64: u64 = 1 << 20;
     pub(crate) const ATOMIC_TYPED64: u64 = 1 << 27;
     pub(crate) const ATOMIC_HEAP64: u64 = 1 << 32;
@@ -1285,6 +1287,9 @@ impl Shader {
         }
         if self.flags & flags::BARYCENTRICS != 0 {
             features |= 0x2_0000;
+        }
+        if self.flags & flags::NATIVE_16BIT != 0 {
+            features |= 0x4_0000;
         }
         if self.flags & flags::RESOURCE_HEAP != 0 {
             features |= 0x200_0000;
