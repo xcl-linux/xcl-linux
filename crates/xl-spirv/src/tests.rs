@@ -76,6 +76,11 @@ fn lower(native: &NativeProgram) -> xl_shader::emit::HostShader {
     xl_shader::emit::emit_with_retries(&c, native, &p, &st, &io, &res).expect("emit")
 }
 
+/// [`mapper`] for other test modules.
+pub(crate) fn mapper_of(shader: &xl_shader::emit::HostShader) -> (HeapMapper, Options) {
+    mapper(shader)
+}
+
 /// The mapping a translated shader's bindings ask for (`xl_shader::emit`'s
 /// module docs), as the corpus walk builds it.
 fn mapper(shader: &xl_shader::emit::HostShader) -> (HeapMapper, Options) {
