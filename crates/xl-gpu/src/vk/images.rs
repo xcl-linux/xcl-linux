@@ -5085,6 +5085,7 @@ pub(crate) mod tests {
             return xl_vk::skip_test(name, "textures ahead off");
         }
         let _serial = crate::streamed::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _ahead = super::super::texahead::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         crate::streamed::tests::reset();
         crate::streamed::tests::set_active(true);
         let one = crate::streamed::Windows { cpu: 0, size: 0, gpu: 0 };

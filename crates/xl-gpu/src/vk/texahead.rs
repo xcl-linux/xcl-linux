@@ -66,6 +66,13 @@ pub(crate) fn on() -> bool {
     }
 }
 
+/// Tests that count textures prepared ahead, or the images in the maps,
+/// one at a time (the mode and the counts are global): those of
+/// `heaps`, and those of other modules that prepare or make textures
+/// while those run.
+#[cfg(test)]
+pub(crate) static TEST_LOCK: Mutex<()> = Mutex::new(());
+
 #[cfg(test)]
 pub(crate) fn set_for_test(on: bool) {
     MODE.store(i8::from(on), Ordering::Relaxed);

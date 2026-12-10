@@ -114,6 +114,7 @@ mod tests {
         if !crate::vk::texahead::on() {
             return xl_vk::skip_test(name, "textures ahead off");
         }
+        let _ahead = crate::vk::texahead::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         ON.store(true, Relaxed);
         // SAFETY: a fresh private mapping of our own, never unmapped.
         let at = unsafe { libc::mmap(std::ptr::null_mut(), 64 << 10, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0) } as u64;

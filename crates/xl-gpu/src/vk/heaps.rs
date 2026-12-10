@@ -3637,7 +3637,7 @@ mod tests {
     /// The tests of textures prepared ahead, and every test on
     /// [`ahead_mirror`], one at a time (the mode is global, the mirror
     /// shared: hold it before taking the mirror).
-    static AHEAD: Mutex<()> = Mutex::new(());
+    use super::super::texahead::TEST_LOCK as AHEAD;
 
     /// Slots of [`ahead_mirror`]'s heap.
     const AHEAD_SLOTS: u32 = 64;

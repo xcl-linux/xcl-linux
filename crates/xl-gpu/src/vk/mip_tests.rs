@@ -33,15 +33,17 @@ fn fill(at: u64, bytes: &[u8]) {
 
 /// Mip events heard (or not) for the test's time; the final ranges
 /// cleared before and after.
-struct Events(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+struct Events(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>, #[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
 
 impl Events {
     fn on(on: bool) -> Events {
         let g = crate::mips::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        // Images are made: not while textures prepared ahead are counted.
+        let a = super::super::texahead::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         crate::mips::tests::reset();
         crate::streamed::tests::reset();
         crate::mips::tests::set_active(on);
-        Events(g)
+        Events(g, a)
     }
     fn set(&self, on: bool) {
         crate::mips::tests::set_active(on);
