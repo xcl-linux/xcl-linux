@@ -36,6 +36,8 @@ pub fn install_gpu() -> bool {
     xl_gpu::streamed::install();
     xl_gpu::mips::install();
     xl_gpu::fencewait::install();
+    #[cfg(not(windows))]
+    xl_gpu::heapfeed::install();
     xl_gpu::vk_memory::install()
 }
 

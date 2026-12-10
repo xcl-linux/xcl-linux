@@ -104,6 +104,8 @@ mod sampler;
 pub mod shader_cache;
 pub mod mips;
 pub mod streamed;
+#[cfg(not(windows))]
+pub mod heapfeed;
 mod texevents;
 #[cfg(windows)]
 mod shadow;

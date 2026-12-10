@@ -508,6 +508,9 @@ pub(crate) fn frame() {
         if let Some(card) = super::cache::line() {
             tracing::info!(target: "fps", "vulkan {card}");
         }
+        if let Some(feed) = crate::heapfeed::line() {
+            tracing::info!(target: "fps", "vulkan {feed}");
+        }
         if let Some(back) = super::images::texback_line(*frames) {
             tracing::info!(target: "fps", "{back}");
         }

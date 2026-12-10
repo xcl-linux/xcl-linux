@@ -50,8 +50,26 @@ const FILLS: usize = 4096;
 const REUSE_AFTER: u64 = 4;
 
 pub(crate) fn on() -> bool {
+    card_on() || crate::heapfeed::on()
+}
+
+/// `XEL_VK_CARD=1`: every title buffer that may be; else only the
+/// graphics heap's with `XEL_HEAP_FEED=1` (`crate::heapfeed`).
+fn card_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     FORCED.load(Relaxed) || *ON.get_or_init(|| std::env::var("XEL_VK_CARD").is_ok_and(|v| v == "1"))
+}
+
+/// Whether a buffer is followed here, and whether it may be copied: not
+/// written by shaders; upload heaps the CPU writes each frame and readback
+/// ones it reads are left in its memory, but for the graphics heap's with
+/// `XEL_HEAP_FEED=1` (CPU writes are tracked and copied up as anywhere).
+fn kind_of(va: u64, size: u64, flags: u32, heap_kind: u32) -> Option<bool> {
+    let heap = crate::heapfeed::on() && crate::heapfeed::in_heap(va, size);
+    if !heap && !card_on() {
+        return None;
+    }
+    Some(flags & UNORDERED == 0 && (heap || (heap_kind != 2 && heap_kind != 3)))
 }
 
 /// Tests turn copies on without the environment.
@@ -154,9 +172,7 @@ pub(crate) fn buffer_made(va: u64, size: u64, flags: u32, heap_kind: u32) {
     if !on() || size == 0 || !in_space(va) {
         return;
     }
-    // Upload heaps the CPU writes each frame, readback ones it reads: left
-    // in its memory.
-    let ok = flags & UNORDERED == 0 && heap_kind != 2 && heap_kind != 3;
+    let Some(ok) = kind_of(va, size, flags, heap_kind) else { return };
     with(|s| {
         s.buffers.insert(va, (va + size, ok));
         for p in pages_of(va, size) {
@@ -172,7 +188,7 @@ pub(crate) fn buffer_gone(va: u64, size: u64, flags: u32, heap_kind: u32) {
     if !on() || size == 0 || !in_space(va) {
         return;
     }
-    let ok = flags & UNORDERED == 0 && heap_kind != 2 && heap_kind != 3;
+    let Some(ok) = kind_of(va, size, flags, heap_kind) else { return };
     with(|s| {
         if s.buffers.get(&va).is_some_and(|&(end, k)| end == va + size && k == ok) {
             s.buffers.remove(&va);
