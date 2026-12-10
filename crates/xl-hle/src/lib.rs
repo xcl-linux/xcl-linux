@@ -32,6 +32,7 @@ pub fn install_gpu() -> bool {
         return false;
     }
     xl_vk::want_instance_extensions(xl_window::vulkan_extensions());
+    xl_gpu::streamed::install();
     xl_gpu::vk_memory::install()
 }
 

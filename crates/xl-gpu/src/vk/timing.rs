@@ -485,6 +485,7 @@ pub(crate) fn frame() {
         tracing::info!(target: "fps", "title thread per frame (ms): in our calls {calls:.2}, of that held for the lane {held:.2}, lane {}, fences asked for to set {fences:.2} x{fence_count:.1}, lane thread busy {:.2}, slots mirrored ahead {:.2} x{:.0}", if super::lane::deferring() { "on" } else { "off" }, per(&LANE_RUNS), per(&PRESYNC), PRESYNC_SLOTS.swap(0, Relaxed) as f64 / f);
         tracing::info!(target: "fps", "{}", title_calls_line(*frames, calls, held));
         tracing::info!(target: "fps", "vulkan parts per frame: {}", parts_line(*frames));
+        tracing::info!(target: "fps", "vulkan {}", crate::streamed::line(*frames));
         if let Some(card) = super::cache::line() {
             tracing::info!(target: "fps", "vulkan {card}");
         }
