@@ -2826,6 +2826,9 @@ mod tests {
             Ok(g) => g,
             Err(e) => return xl_vk::skip_test(name, e),
         };
+        // The mirror is shared: alone on it (a texture test's records
+        // there are made in its syncs too).
+        let _one = AHEAD.lock().unwrap_or_else(|e| e.into_inner());
         let records = test_records(3, 3, 3);
         let n = records.len() as u32;
         let (m, start) = ahead_mirror(gpu);
@@ -3631,8 +3634,9 @@ mod tests {
         }
     }
 
-    /// The tests of textures prepared ahead, one at a time (the mode is
-    /// global).
+    /// The tests of textures prepared ahead, and every test on
+    /// [`ahead_mirror`], one at a time (the mode is global, the mirror
+    /// shared: hold it before taking the mirror).
     static AHEAD: Mutex<()> = Mutex::new(());
 
     /// Slots of [`ahead_mirror`]'s heap.
