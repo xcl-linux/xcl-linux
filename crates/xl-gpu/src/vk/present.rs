@@ -198,7 +198,8 @@ pub(crate) fn show(gpu: &Gpu, resource: This) -> Result<()> {
     // SAFETY: our swapchain, command buffer and sync objects; one present at
     // a time under the lock, each waited for.
     unsafe {
-        let index = match c.swapchain_fn.acquire_next_image(c.swapchain, 1_000_000_000, c.acquired, vk::Fence::null()) {
+        let acquired = super::timing::spotted(super::timing::Spot::Acquire, || c.swapchain_fn.acquire_next_image(c.swapchain, 1_000_000_000, c.acquired, vk::Fence::null()));
+        let index = match acquired {
             Ok((i, _)) => i,
             Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
                 let old = guard.take();
@@ -240,7 +241,7 @@ pub(crate) fn show(gpu: &Gpu, resource: This) -> Result<()> {
         if wait_later() {
             COPYING.store(true, std::sync::atomic::Ordering::Release);
         } else {
-            d.wait_for_fences(&[c.fence], true, u64::MAX)?;
+            super::timing::spotted(super::timing::Spot::CopyWait, || d.wait_for_fences(&[c.fence], true, u64::MAX))?;
             super::timing::event("present: the GPU ran the copy", 0, 0);
             d.reset_fences(&[c.fence])?;
         }

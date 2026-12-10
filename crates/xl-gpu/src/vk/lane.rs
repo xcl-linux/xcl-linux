@@ -46,6 +46,18 @@ pub(crate) fn deferring() -> bool {
     *ON.get_or_init(|| std::env::var("XCL_VK_DEFER").is_ok_and(|v| v.trim() == "1"))
 }
 
+/// `XCL_VK_HAND_OFF=1` (an experiment, off by default): a submission made
+/// while the lane's thread runs a job goes into the lane, as with
+/// [`deferring`], instead of waiting on the title's thread for the
+/// recorder the lane holds (`record::RUNNER`; the lane's thread records
+/// some 30 ms a frame in the world scene). The present then waits until
+/// the lane has run all it can (what of a queue is behind a value not
+/// there yet aside), so a frame shows what it showed before.
+pub(crate) fn hand_off() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("XCL_VK_HAND_OFF").is_ok_and(|v| v.trim() == "1"))
+}
+
 /// Presents the title may be ahead of ours by (`XCL_VK_LATENCY`, 1-4; 2).
 fn latency() -> u64 {
     static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
@@ -132,10 +144,13 @@ pub(crate) fn submit(gpu: &'static Gpu, queue: usize, lists: &[&Recording]) {
         start(gpu);
     }
     {
+        let began = std::time::Instant::now();
         let mut l = lane();
-        if l.holds(queue) || deferring() {
+        if l.holds(queue) || deferring() || (hand_off() && l.busy.is_some()) {
             l.jobs.push_back(Job { queue, work: Work::Run { lists: lists.iter().map(|r| (*r).clone()).collect(), from: (0, 0), wait: None } });
             WAKE.notify_all();
+            drop(l);
+            super::timing::spot(super::timing::Spot::HandOff, began.elapsed());
             return;
         }
     }
@@ -181,6 +196,11 @@ pub(crate) fn call(gpu: &'static Gpu, queue: usize, f: Box<dyn FnOnce() + Send>)
 /// presents ahead.
 pub(crate) fn present(gpu: &'static Gpu, f: Box<dyn FnOnce() + Send>) {
     if !deferring() {
+        if hand_off() {
+            let held = std::time::Instant::now();
+            ran_all_it_can(std::time::Duration::from_millis(250));
+            super::timing::held(held.elapsed());
+        }
         return f();
     }
     use std::sync::atomic::Ordering::AcqRel;
@@ -197,6 +217,21 @@ pub(crate) fn present(gpu: &'static Gpu, f: Box<dyn FnOnce() + Send>) {
     }
     drop(l);
     super::timing::held(held.elapsed());
+}
+
+/// Whether the lane has nothing it could run now: its thread idle, and
+/// each queue's work in it behind a value not there yet.
+fn nothing_to_run(l: &Lane) -> bool {
+    l.busy.is_none() && l.jobs.iter().all(|j| l.stuck(j.queue))
+}
+
+/// Waits (up to `limit`) until the lane has run what it can.
+fn ran_all_it_can(limit: std::time::Duration) {
+    let began = std::time::Instant::now();
+    let mut l = lane();
+    while !nothing_to_run(&l) && began.elapsed() < limit {
+        l = PRESENTED.wait_timeout(l, std::time::Duration::from_millis(2)).unwrap_or_else(|e| e.into_inner()).0;
+    }
 }
 
 /// Whether nothing is in the lane.
@@ -300,6 +335,8 @@ fn serve(gpu: &'static Gpu) {
             }
         }
         lane().busy = None;
+        // (A present may wait for the lane to have run what it can.)
+        PRESENTED.notify_all();
     }
 }
 

@@ -193,10 +193,10 @@ extern "win64" fn execute(this: This, count: u32, lists: *const This) {
     }
     #[cfg(not(windows))]
     if let Some(gpu) = crate::vk::gpu() {
-        let began = std::time::Instant::now();
+        static NAME: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+        let _call = crate::vk::timing::TitleCall::begin("ID3D12CommandQueue::ExecuteCommandLists", &NAME);
         crate::vk::timing::event("title: ExecuteCommandLists begins, queue, lists", this as u64, u64::from(count));
         let _timed = Defer(move || {
-            crate::vk::timing::title_call(began.elapsed());
             crate::vk::timing::event("title: ExecuteCommandLists returns", this as u64, 0);
         });
         // SAFETY: the title passes `count` lists.
@@ -539,14 +539,22 @@ extern "win64" fn present(
     crate::timeline::title_thread();
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
     #[cfg(not(windows))]
-    let began = std::time::Instant::now();
+    static NAME: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    #[cfg(not(windows))]
+    let _call = crate::vk::timing::TitleCall::begin("ID3D12CommandQueue::PresentX", &NAME);
     #[cfg(not(windows))]
     crate::vk::timing::event("title: Present begins, frame", frame, 0);
     #[cfg(not(windows))]
     let _timed = Defer(move || {
-        crate::vk::timing::title_call(began.elapsed());
         crate::vk::timing::event("title: Present returns, frame", frame, 0);
     });
+    // `XCL_CALL_TIMES=1`: this thread's imports are the frame's; the table.
+    #[cfg(not(windows))]
+    if xl_nt::calltimes::on() {
+        for line in xl_nt::calltimes::presented() {
+            tracing::info!(target: "fps", "{line}");
+        }
+    }
     #[cfg(not(windows))]
     watch_for_stalls();
     // Title writes to texture memory, once a frame (descriptor heaps are
@@ -691,7 +699,7 @@ extern "win64" fn present(
                     crate::vk::timing::event("present: shown", 0, 0);
                     crate::vk::timing::frame();
                     xl_window::frame_presented();
-                    crate::vk::images::write_back(gpu);
+                    crate::vk::timing::spotted(crate::vk::timing::Spot::WriteBack, || crate::vk::images::write_back(gpu));
                     crate::vk::timing::event("present: textures written back", 0, 0);
                 }),
             );

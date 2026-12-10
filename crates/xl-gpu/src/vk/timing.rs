@@ -36,8 +36,138 @@ static VALUE_WAITS: AtomicU64 = AtomicU64::new(0);
 static TITLE_CALLS: AtomicU64 = AtomicU64::new(0);
 static HELD: AtomicU64 = AtomicU64::new(0);
 
-pub(crate) fn title_call(d: Duration) {
-    TITLE_CALLS.fetch_add(d.as_nanos() as u64, Relaxed);
+thread_local! {
+    /// Whether this thread is in one of the title's calls ([`TitleCall`]).
+    static IN_CALL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static TID: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Of [`TITLE_CALLS`]: the phases charged on the title's threads while in
+/// those calls (the rest of the phases' time was on the lane's thread).
+static TITLE_PHASES: [AtomicU64; PHASES] = [const { AtomicU64::new(0) }; PHASES];
+
+/// Spots timed that no phase holds (or that are parts of one), for the
+/// breakdown of the title's calls.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Spot {
+    /// Waiting for the recorder (`record::RUNNER`), which one submission
+    /// at a time holds: the lane's thread, another title thread.
+    RecorderLock,
+    /// Handing lists to the lane: its lock, and the lists copied.
+    HandOff,
+    /// Textures copied back into title memory at a present
+    /// (`images::write_back`; a GPU round trip each).
+    WriteBack,
+    /// Of the present: the swapchain image acquired.
+    Acquire,
+    /// Of the present: waiting for the GPU to run the copy to the
+    /// swapchain image (behind everything submitted before it).
+    CopyWait,
+}
+
+const SPOTS: usize = 5;
+static TITLE_SPOTS: [AtomicU64; SPOTS] = [const { AtomicU64::new(0) }; SPOTS];
+/// The same spots outside the title's calls (the lane's thread).
+static OTHER_SPOTS: [AtomicU64; SPOTS] = [const { AtomicU64::new(0) }; SPOTS];
+
+fn in_call() -> bool {
+    IN_CALL.with(std::cell::Cell::get)
+}
+
+/// Charges `d` to `spot`, in the title's calls or out of them.
+pub(crate) fn spot(spot: Spot, d: Duration) {
+    let to = if in_call() { &TITLE_SPOTS } else { &OTHER_SPOTS };
+    to[spot as usize].fetch_add(d.as_nanos() as u64, Relaxed);
+}
+
+/// Runs `f`, its time charged to `s`.
+pub(crate) fn spotted<T>(s: Spot, f: impl FnOnce() -> T) -> T {
+    let start = Instant::now();
+    let r = f();
+    spot(s, start.elapsed());
+    r
+}
+
+/// Each title thread's time in its calls (thread id, ns).
+static BY_THREAD: Mutex<Vec<(u64, u64, u64)>> = Mutex::new(Vec::new());
+
+/// One of the title's calls into us (`ExecuteCommandLists`, `PresentX`),
+/// timed until dropped: [`TITLE_CALLS`], the thread's share, and the
+/// entry `name` of `XCL_CALL_TIMES`' table.
+pub(crate) struct TitleCall {
+    began: Instant,
+    outer: bool,
+    name: &'static std::sync::OnceLock<Option<usize>>,
+    label: &'static str,
+}
+
+impl TitleCall {
+    pub(crate) fn begin(label: &'static str, name: &'static std::sync::OnceLock<Option<usize>>) -> Self {
+        let outer = !IN_CALL.with(|c| c.replace(true));
+        TitleCall { began: Instant::now(), outer, name, label }
+    }
+}
+
+impl Drop for TitleCall {
+    fn drop(&mut self) {
+        let d = self.began.elapsed();
+        if !self.outer {
+            return;
+        }
+        IN_CALL.with(|c| c.set(false));
+        let ns = d.as_nanos() as u64;
+        TITLE_CALLS.fetch_add(ns, Relaxed);
+        let tid = TID.with(|t| {
+            if t.get() == 0 {
+                // SAFETY: gettid has no preconditions.
+                t.set(unsafe { libc::syscall(libc::SYS_gettid) } as u64);
+            }
+            t.get()
+        });
+        {
+            let mut b = BY_THREAD.lock().unwrap_or_else(|e| e.into_inner());
+            match b.iter_mut().find(|e| e.0 == tid) {
+                Some(e) => {
+                    e.1 += ns;
+                    e.2 += 1;
+                }
+                None => b.push((tid, ns, 1)),
+            }
+        }
+        #[cfg(not(windows))]
+        if xl_nt::calltimes::on() {
+            xl_nt::calltimes::charge(xl_nt::calltimes::named(self.name, self.label), d);
+        }
+        #[cfg(windows)]
+        let _ = (self.name, self.label);
+    }
+}
+
+/// The title's calls per frame of `frames`, broken down so the parts sum
+/// to the whole: the phases on the title's threads, the spots no phase
+/// holds, and what is left (`other`); then each thread's share, and the
+/// spots outside the title's calls. The counters start again.
+fn title_calls_line(frames: u64, calls: f64, held: f64) -> String {
+    let f = frames.max(1) as f64;
+    let ms = |a: &AtomicU64| a.swap(0, Relaxed) as f64 / 1e6 / f;
+    let phases: Vec<f64> = TITLE_PHASES.iter().map(ms).collect();
+    let spots: Vec<f64> = TITLE_SPOTS.iter().map(ms).collect();
+    let others: Vec<f64> = OTHER_SPOTS.iter().map(ms).collect();
+    let [textures, descriptors, record, wait, present] = [phases[0], phases[1], phases[2], phases[3], phases[4]];
+    let [lock, hand_off, write_back, acquire, copy_wait] = [spots[0], spots[1], spots[2], spots[3], spots[4]];
+    let work = textures + descriptors + record + hand_off + write_back;
+    let waits = wait + lock + held;
+    let other = calls - work - waits - present;
+    let mut threads = std::mem::take(&mut *BY_THREAD.lock().unwrap_or_else(|e| e.into_inner()));
+    threads.sort_by(|a, b| b.1.cmp(&a.1));
+    let threads: Vec<String> = threads.iter().take(6).map(|(t, ns, n)| format!("t{t} {:.2} x{:.1}", *ns as f64 / 1e6 / f, *n as f64 / f)).collect();
+    format!(
+        "title calls per frame (ms): {calls:.2} = work {work:.2} (textures {textures:.2}, descriptors {descriptors:.2}, record {record:.2}, lane hand-off {hand_off:.2}, texture write-back {write_back:.2}) + waits {waits:.2} (gpu {wait:.2}, recorder lock {lock:.2}, held for the lane {held:.2}) + present {present:.2} (of that acquire {acquire:.2}, copy wait {copy_wait:.2}) + other {other:.2}; by thread: {}; outside the title's calls: recorder lock {:.2}, hand-off {:.2}, write-back {:.2}",
+        threads.join(", "),
+        others[0],
+        others[1],
+        others[2],
+    )
 }
 
 pub(crate) fn held(d: Duration) {
@@ -127,6 +257,9 @@ pub(crate) fn value_wait(d: Duration) {
 
 pub(crate) fn add(phase: Phase, d: Duration) {
     NANOS[phase as usize].fetch_add(d.as_nanos() as u64, Relaxed);
+    if in_call() {
+        TITLE_PHASES[phase as usize].fetch_add(d.as_nanos() as u64, Relaxed);
+    }
 }
 
 /// Runs `f`, its time charged to `phase`.
@@ -329,6 +462,7 @@ pub(crate) fn frame() {
         let (calls, held) = (per(&TITLE_CALLS), per(&HELD));
         let (fences, fence_count) = (per(&FENCE_WAITS), FENCE_WAIT_COUNT.swap(0, Relaxed) as f64 / f);
         tracing::info!(target: "fps", "title thread per frame (ms): in our calls {calls:.2}, of that held for the lane {held:.2}, lane {}, fences asked for to set {fences:.2} x{fence_count:.1}, lane thread busy {:.2}, slots mirrored ahead {:.2} x{:.0}", if super::lane::deferring() { "on" } else { "off" }, per(&LANE_RUNS), per(&PRESYNC), PRESYNC_SLOTS.swap(0, Relaxed) as f64 / f);
+        tracing::info!(target: "fps", "{}", title_calls_line(*frames, calls, held));
         tracing::info!(target: "fps", "vulkan parts per frame: {}", parts_line(*frames));
         if let Some(card) = super::cache::line() {
             tracing::info!(target: "fps", "vulkan {card}");
@@ -343,6 +477,53 @@ pub(crate) fn frame() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The title's calls broken down: phases and spots charged on a title
+    /// thread in a call go to it (and only those: a phase outside a call is
+    /// the lane's), what is not timed is `other`, and the parts sum to the
+    /// whole.
+    #[test]
+    fn title_calls_break_down_into_parts_that_sum_to_them() {
+        static NAME: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+        let ms = Duration::from_millis;
+        let tid = std::thread::spawn(move || {
+            // Outside a call: not the title's.
+            add(Phase::Descriptors, ms(50));
+            spot(Spot::RecorderLock, ms(7));
+            let call = TitleCall::begin("test call", &NAME);
+            {
+                // A call inside the call counts once.
+                let _inner = TitleCall::begin("test call", &NAME);
+                add(Phase::Record, ms(3));
+            }
+            spot(Spot::RecorderLock, ms(2));
+            spot(Spot::CopyWait, ms(1));
+            add(Phase::Present, ms(4));
+            std::thread::sleep(ms(20));
+            drop(call);
+            // SAFETY: gettid has no preconditions.
+            unsafe { libc::syscall(libc::SYS_gettid) as u64 }
+        })
+        .join()
+        .unwrap();
+        let calls = TITLE_CALLS.swap(0, Relaxed) as f64 / 1e6;
+        assert!(calls >= 20.0, "the call's time: {calls}");
+        let line = title_calls_line(1, calls, 0.0);
+        let num = |after: &str| -> f64 {
+            let at = line.find(after).unwrap_or_else(|| panic!("{after} in {line}")) + after.len();
+            line[at..].split(|c: char| c != '.' && !c.is_ascii_digit() && c != '-').next().unwrap().parse().unwrap()
+        };
+        assert_eq!(num("record "), 3.0);
+        assert_eq!(num("descriptors "), 0.0, "the phase outside the call is not the title's");
+        assert_eq!(num("(gpu 0.00, recorder lock "), 2.0);
+        assert_eq!(num("present "), 4.0);
+        assert_eq!(num("copy wait "), 1.0, "part of the present, not added again");
+        // (Other tests' submissions wait for the recorder outside calls too.)
+        assert!(num("outside the title's calls: recorder lock ") >= 7.0);
+        let (work, waits, present, other) = (num("= work "), num("+ waits "), num("+ present "), num("+ other "));
+        assert!((work + waits + present + other - calls).abs() < 0.02, "{line}");
+        assert!(line.contains(&format!("t{tid} ")), "the thread's share: {line}");
+    }
 
     /// Times charged to phases come out per frame, in milliseconds, and
     /// the counters start again after a take.
