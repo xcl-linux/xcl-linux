@@ -141,6 +141,9 @@ fn main() -> Result<()> {
     xl_net::register();
     match Cli::parse().command {
         Command::Run { exe, args } => {
+            // The console and the output size (XEL_CONSOLE, XEL_RESOLUTION),
+            // said in the log, before the GPU's memory is planned for them.
+            xl_hle::gpu::output::start();
             xl_hle::install_gpu();
             // A GPU but no way to share the title's memory with it: stop
             // here, not later in the title with no memory on the GPU.
