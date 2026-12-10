@@ -15,6 +15,7 @@
 
 pub(crate) mod bench;
 pub(crate) mod cache;
+pub(crate) mod clamps;
 pub(crate) mod formats;
 pub(crate) mod heaps;
 pub(crate) mod timing;
