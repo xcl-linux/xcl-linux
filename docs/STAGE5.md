@@ -126,6 +126,12 @@ dropped, with the reasons.
   - Every change of kind, and every copy, write or clear, gets one.
   - Barriers with nothing between them collapse into one.
   - `XEL_VK_BARRIERS=full` restores a barrier before everything.
+  - `XEL_VK_BARRIERS=narrow` (off by default until compared in game) narrows each barrier to
+    the kinds of work run since the last one (dispatches and indirect arguments, graphics,
+    copies; host ray-tracing structures and anything unknown: everything), and drops the
+    barrier between two lists when the first ended with one. Unset keeps full barriers at
+    every change of kind and between every two lists. On corruption or flicker with `narrow`,
+    compare with it unset.
 - **Also new:**
   - `ExecuteIndirect` (draw, indexed, dispatch, mesh): records are bounded by a GPU clamp
     (`vk/shaders/clamp.comp`).

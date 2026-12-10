@@ -266,17 +266,18 @@ impl Ran {
     }
 }
 
-/// A barrier after work of the kinds `ran` only (`XEL_VK_BARRIERS=full`: [`full_barrier`]):
-/// its stages and writes before everything after. Everything after, as a full barrier: a later
+/// The barrier after work of the kinds `ran`: with `XEL_VK_BARRIERS=narrow`, after those
+/// kinds only; otherwise (the default, and `full`) a [`full_barrier`]. Narrowed: its stages and writes before everything after. Everything after, as a full barrier: a later
 /// barrier's first scope then always meets this one's second, so the chain reaches back to
 /// all work before (Vulkan's execution dependency chains), and a GPU that waited for one kind
 /// of work does not also drain and flush what no work since used (the colour and depth
 /// caches after dispatches, the pixel stages after copies).
 pub(crate) fn barrier_after(gpu: &Gpu, cb: vk::CommandBuffer, ran: Ran) {
-    if full_barriers() {
+    if barriers() != Barriers::Narrow {
         full_barrier(gpu, cb);
         return;
     }
+    NARROWED.with(|n| n.set(n.get() + 1));
     let (stages, access) = ran.scope();
     let b = [vk::MemoryBarrier2::default()
         .src_stage_mask(stages)
@@ -505,23 +506,53 @@ pub(crate) fn needs_barrier(full: bool, last: Work, next: Work) -> bool {
     }
 }
 
-/// `XEL_VK_BARRIERS=full`: every barrier of a replay a full one, and one between every two
-/// lists, as before barriers were narrowed to the work before them.
-fn full_barriers() -> bool {
-    #[cfg(test)]
-    if let Some(full) = TEST_FULL_BARRIERS.with(std::cell::Cell::get) {
-        return full;
+/// Which barriers replays record (`XEL_VK_BARRIERS`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Barriers {
+    /// Unset (the default): a [`full_barrier`] where [`needs_barrier`] asks for one and one
+    /// between every two lists of a submission.
+    Kind,
+    /// `narrow`: each barrier waits for the kinds of work run since the last one only
+    /// ([`barrier_after`], [`Ran::scope`]), and lists that end with a barrier get none
+    /// between them. Off until compared in game: no test shows a scope that is too narrow.
+    Narrow,
+    /// `full`: a full barrier before everything.
+    Full,
+}
+
+impl Barriers {
+    fn parse(v: Option<&str>) -> Barriers {
+        match v {
+            Some("narrow") => Barriers::Narrow,
+            Some("full") => Barriers::Full,
+            _ => Barriers::Kind,
+        }
     }
-    static FULL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *FULL.get_or_init(|| std::env::var("XEL_VK_BARRIERS").is_ok_and(|v| v == "full"))
+}
+
+/// `XEL_VK_BARRIERS` ([`Barriers`]).
+fn barriers() -> Barriers {
+    #[cfg(test)]
+    if let Some(b) = TEST_BARRIERS.with(std::cell::Cell::get) {
+        return b;
+    }
+    static MODE: std::sync::OnceLock<Barriers> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| Barriers::parse(std::env::var("XEL_VK_BARRIERS").ok().as_deref()))
+}
+
+/// `XEL_VK_BARRIERS=full`: a full barrier before everything.
+fn full_barriers() -> bool {
+    barriers() == Barriers::Full
 }
 
 thread_local! {
     /// Barriers replays on this thread recorded (tests).
     static BARRIERS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-    /// A test's choice for [`full_barriers`], for its thread.
+    /// A test's choice for [`barriers`], for its thread.
     #[cfg(test)]
-    static TEST_FULL_BARRIERS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static TEST_BARRIERS: std::cell::Cell<Option<Barriers>> = const { std::cell::Cell::new(None) };
+    /// Barriers on this thread narrowed to the work before them (tests).
+    static NARROWED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// Barriers between the lists of a submission on this thread (tests).
     static LIST_BARRIERS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
@@ -3901,7 +3932,7 @@ fn run_some(gpu: &Gpu, lists: &[&Recording], from: (usize, usize), hold: bool) -
     let mut synced = Vec::new();
     // Values the lists recorded so far write on the GPU ([`met_by_order`]).
     let mut value_writes: Vec<(u64, u64, u32)> = Vec::new();
-    // What ran since the last barrier at the end of the list before.
+    // What ran since the last barrier at the end of the list before (`XEL_VK_BARRIERS=narrow`).
     let mut carried = (Work::None, Ran::default());
     for (li, list) in lists.iter().enumerate().skip(from.0) {
         if li > from.0 {
@@ -3909,10 +3940,10 @@ fn run_some(gpu: &Gpu, lists: &[&Recording], from: (usize, usize), hold: bool) -
                 full = Some(li);
                 break;
             }
-            // What the lists before did is done and seen: a barrier after what ran since
-            // the last one (none if the list ended with one, as most do with their
+            // What the lists before did is done and seen. Narrowed: a barrier after what ran
+            // since the last one (none if the list ended with one, as most do with their
             // transitions); every list's own work then begins ordered after it.
-            if full_barriers() {
+            if barriers() != Barriers::Narrow {
                 full_barrier(gpu, cb);
                 LIST_BARRIERS.with(|b| b.set(b.get() + 1));
             } else if carried.1 != Ran::default() {
@@ -4047,7 +4078,9 @@ fn run_some(gpu: &Gpu, lists: &[&Recording], from: (usize, usize), hold: bool) -
             }
         }
         replay.end_rendering();
-        carried = (replay.last, replay.ran);
+        if barriers() == Barriers::Narrow {
+            carried = (replay.last, replay.ran);
+        }
         wrote.append(&mut replay.title_writes);
         work += replay.work;
         dropped += replay.dropped;
@@ -5243,7 +5276,7 @@ mod tests {
         let (mut copies, mut dispatches) = (Ran::default(), Ran::default());
         copies.add(Work::Transfer);
         dispatches.add(Work::Compute);
-        TEST_FULL_BARRIERS.with(|f| f.set(Some(false)));
+        TEST_BARRIERS.with(|f| f.set(Some(Barriers::Narrow)));
         gpu.run_once(|cb| {
             full_barrier(gpu, cb);
             copy_words(cb, staged, src, 6); // write
@@ -5259,24 +5292,25 @@ mod tests {
             full_barrier(gpu, cb);
         })
         .unwrap();
-        TEST_FULL_BARRIERS.with(|f| f.set(None));
+        TEST_BARRIERS.with(|f| f.set(None));
         assert_eq!(get(copy, 6), [4, 2, 1, 0, 0, 0], "the first dispatch's output");
         assert_eq!(get(copy + 6 * 4, 6), [5, 6, 7, 0, 0, 0], "the second's, over it");
     }
 
-    /// A list that ends with a barrier needs none before the next one; a list whose work
-    /// runs to its end gets one (narrowed to that work), and the next list sees what it
-    /// wrote (write -> read, write -> write across lists).
+    /// `XEL_VK_BARRIERS=narrow`: a list that ends with a barrier needs none before the next
+    /// one; a list whose work runs to its end gets one (narrowed to that work), and the next
+    /// list sees what it wrote (write -> read, write -> write across lists). Unset and `full`:
+    /// a full one between every two, as before.
     #[test]
     fn lists_need_a_barrier_between_them_only_after_work() {
         let Some((gpu, va)) = title_memory("lists_need_a_barrier_between_them_only_after_work", 1 << 16) else { return };
         let list = |cmds: Vec<Cmd>| Recording { cmds, pipeline: 0 };
-        let run_counted = |lists: &[&Recording], full: bool| {
-            TEST_FULL_BARRIERS.with(|f| f.set(Some(full)));
+        let run_counted = |lists: &[&Recording], mode: Barriers| {
+            TEST_BARRIERS.with(|f| f.set(Some(mode)));
             let before = LIST_BARRIERS.with(std::cell::Cell::get);
             run(gpu, lists).unwrap();
             wait_for(gpu, submitted());
-            TEST_FULL_BARRIERS.with(|f| f.set(None));
+            TEST_BARRIERS.with(|f| f.set(None));
             LIST_BARRIERS.with(std::cell::Cell::get) - before
         };
         // Ended with the title's barrier: nothing more between the lists.
@@ -5287,17 +5321,22 @@ mod tests {
         put(va, &[0]);
         put(va + 0x100, &[0]);
         put(va + 0x200, &[0]);
-        assert_eq!(run_counted(&[&a, &b, &c, &d], false), 1, "only after the list ending in work");
+        assert_eq!(run_counted(&[&a, &b, &c, &d], Barriers::Narrow), 1, "narrow: only after the list ending in work");
         assert_eq!(get(va + 0x100, 1), [6], "c wrote over b's copy");
         assert_eq!(get(va + 0x200, 1), [6], "d copied what c wrote");
-        put(va + 0x200, &[0]);
-        assert_eq!(run_counted(&[&a, &b, &c, &d], true), 3, "XEL_VK_BARRIERS=full: one between every two");
-        assert_eq!(get(va + 0x200, 1), [6]);
+        for mode in [Barriers::Kind, Barriers::Full] {
+            put(va + 0x100, &[0]);
+            put(va + 0x200, &[0]);
+            assert_eq!(run_counted(&[&a, &b, &c, &d], mode), 3, "{mode:?}: one between every two");
+            assert_eq!(get(va + 0x200, 1), [6], "{mode:?}");
+        }
     }
 
     /// The barriers of a synthetic frame shaped as the title's (lists that end with their
-    /// transitions, a few that do not, copies, clears and writes between): fewer between the
-    /// lists, the same number inside them, and title memory as with full barriers.
+    /// transitions, a few that do not, copies, clears and writes between), in each mode of
+    /// `XEL_VK_BARRIERS`, and title memory the same in all three. Unset: main's barriers
+    /// before narrowing (as many, every one full). `narrow`: fewer between the lists, the same
+    /// number inside them. `full`: one before everything.
     #[test]
     fn a_frame_of_lists_records_fewer_barriers() {
         let Some((gpu, va)) = title_memory("a_frame_of_lists_records_fewer_barriers", 1 << 20) else { return };
@@ -5317,26 +5356,54 @@ mod tests {
             .collect();
         let refs: Vec<&Recording> = lists.iter().collect();
         let mut counts = Vec::new();
-        for full in [true, false] {
+        fn count(c: &'static std::thread::LocalKey<std::cell::Cell<u64>>) -> u64 {
+            c.with(std::cell::Cell::get)
+        }
+        for mode in [Barriers::Kind, Barriers::Narrow, Barriers::Full] {
             for i in 0..64 {
                 put(va + 0x1000 * i + 0x800, &[0xdead]);
             }
-            TEST_FULL_BARRIERS.with(|f| f.set(Some(full)));
-            let (b0, l0) = (BARRIERS.with(std::cell::Cell::get), LIST_BARRIERS.with(std::cell::Cell::get));
+            TEST_BARRIERS.with(|f| f.set(Some(mode)));
+            let (b0, l0, n0) = (count(&BARRIERS), count(&LIST_BARRIERS), count(&NARROWED));
             run(gpu, &refs).unwrap();
             wait_for(gpu, submitted());
-            TEST_FULL_BARRIERS.with(|f| f.set(None));
-            let (b, l) = (BARRIERS.with(std::cell::Cell::get) - b0, LIST_BARRIERS.with(std::cell::Cell::get) - l0);
+            TEST_BARRIERS.with(|f| f.set(None));
+            let (b, l, n) = (count(&BARRIERS) - b0, count(&LIST_BARRIERS) - l0, count(&NARROWED) - n0);
             for i in 0..64u64 {
                 let last = (0..200u64).filter(|k| k % 64 == i).max().unwrap();
-                assert_eq!(get(va + 0x1000 * i + 0x800, 1), [last as u32], "full {full}: slot {i}");
+                assert_eq!(get(va + 0x1000 * i + 0x800, 1), [last as u32], "{mode:?}: slot {i}");
             }
-            eprintln!("synthetic frame, full {full}: {b} barriers in lists, {l} between them");
-            counts.push((b, l));
+            eprintln!("synthetic frame, {mode:?}: {b} barriers in lists, {l} between them, {n} narrowed");
+            counts.push((b, l, n));
         }
-        assert_eq!(counts[0].0, counts[1].0, "the same inside the lists");
-        assert_eq!(counts[0].1, 199);
-        assert_eq!(counts[1].1, 10, "only after the 10 lists that end in work");
+        // Main before narrowing: 390 in the lists (a write, then a copy: one before each
+        // after the first), one between every two lists, all full.
+        assert_eq!(counts[0], (390, 199, 0), "unset: main's barriers, every one full");
+        assert_eq!(counts[1].0, counts[0].0, "narrow: the same inside the lists");
+        assert_eq!(counts[1].1, 10, "narrow: only after the 10 lists that end in work");
+        assert_eq!(counts[1].2, counts[1].0 + counts[1].1, "narrow: every one narrowed");
+        assert_eq!(counts[2].1, 199, "full: one between every two lists");
+        assert_eq!(counts[2].2, 0, "full: every one full");
+        assert!(counts[2].0 >= counts[0].0, "full: no fewer inside the lists");
+    }
+
+    /// `XEL_VK_BARRIERS`: unset (or anything else) main's barriers; `narrow`; `full`.
+    #[test]
+    fn barrier_modes_parse() {
+        assert_eq!(Barriers::parse(None), Barriers::Kind);
+        assert_eq!(Barriers::parse(Some("")), Barriers::Kind);
+        assert_eq!(Barriers::parse(Some("narrow")), Barriers::Narrow);
+        assert_eq!(Barriers::parse(Some("full")), Barriers::Full);
+        assert!(!needs_barrier(full_barriers_for(Barriers::Kind), Work::Compute, Work::Compute));
+        assert!(needs_barrier(full_barriers_for(Barriers::Full), Work::Compute, Work::Compute));
+        assert!(!needs_barrier(full_barriers_for(Barriers::Narrow), Work::Compute, Work::Compute));
+    }
+
+    fn full_barriers_for(mode: Barriers) -> bool {
+        TEST_BARRIERS.with(|f| f.set(Some(mode)));
+        let full = full_barriers();
+        TEST_BARRIERS.with(|f| f.set(None));
+        full
     }
 }
 
