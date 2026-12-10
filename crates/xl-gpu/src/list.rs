@@ -1991,6 +1991,8 @@ mod state {
     pub(super) extern "win64" fn depth_bounds(this: This, min: f32, max: f32) {
         with_state(this, |list, s| s.set_depth_bounds(list, min, max));
     }
+    /// The quad sample mask: not drawn on the host D3D12 path.
+    pub(super) extern "win64" fn quad_mask(_: This, _: u64) {}
     pub(super) extern "win64" fn heaps(this: This, count: u32, heaps: *const This) {
         with_state(this, |_, s| s.set_heaps(items(heaps, count)));
     }
@@ -2170,6 +2172,15 @@ mod state {
     }
     pub(super) extern "win64" fn depth_bounds(this: This, min: f32, max: f32) {
         rec(this, Cmd::DepthBounds(min, max));
+    }
+    /// The quad sample mask (`0x470`, `vk::quad`): sixteen sample enables
+    /// for each pixel of a 2 x 2 quad, until the next pipeline set.
+    pub(super) extern "win64" fn quad_mask(this: This, mask: u64) {
+        if !crate::vk::quad::on() {
+            return;
+        }
+        crate::vk::quad::seen(mask);
+        rec(this, Cmd::QuadMask(mask));
     }
     pub(super) extern "win64" fn heaps(this: This, count: u32, heaps: *const This) {
         rec(this, Cmd::Heaps(items(heaps, count).iter().map(|&h| h as usize).collect()));
@@ -2737,12 +2748,15 @@ const fn newer_slot(slot: usize) -> usize {
 
 /// Methods only newer titles' lists have. 0x490: the enhanced barrier
 /// `(group count, groups)`, with 16-byte groups `(type, count, barriers)`
-/// and 40-byte buffer barriers (title+0x95e0 builds them). 0x470 `(u64)`,
-/// called from the title's state flush with its result unused.
-/// shortcut: 0x470's purpose is unknown; ignored until a title shows it
-/// matters.
+/// and 40-byte buffer barriers (title+0x95e0 builds them). 0x470 (142)
+/// `(u64)`: the quad sample mask, sixteen bits of sample enables for each
+/// pixel of a 2 x 2 quad, in place of the pipeline's sample mask until the
+/// next pipeline set; the title sends it from its state flush before a
+/// draw, and fades entities and cross-fades levels of detail with it
+/// (`vk::quad`; after LarpCity `larp-gpu/src/list.rs`, larpcity/larp,
+/// GPL-3.0-or-later).
 const NEWER_METHODS: [(usize, *const ()); 3] = [
-    (142, ignored_state as *const ()),
+    (142, state::quad_mask as *const ()),
     (146, barrier_groups as *const ()),
     (148, allocate_upload as *const ()),
 ];
@@ -2827,6 +2841,31 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+        let release = |o: This| slot::<extern "win64" fn(This) -> u32>(o, 0x10)(o);
+        assert_eq!(release(list), 0);
+        assert_eq!(release(allocator), 0);
+    }
+
+    /// Newer titles' slot 142 (`0x470`) records the quad sample mask as
+    /// given, for the draws after it.
+    #[cfg(not(windows))]
+    #[test]
+    fn the_quad_sample_mask_is_recorded_at_0x470() {
+        use crate::vk::record::Cmd;
+        assert_eq!(NEWER_LIST_FUNCTIONS.0[0x470 / 8], state::quad_mask as *const ());
+        assert_ne!(LIST_FUNCTIONS.0[0x470 / 8], state::quad_mask as *const (), "older lists have no such method");
+        let null = std::ptr::null();
+        let mut allocator = null;
+        assert_eq!(create_allocator(null, 0, &ALLOCATOR_IIDS[0], &mut allocator), S_OK);
+        let mut list = null;
+        assert_eq!(create_list(null, 0, 0, allocator, null, &LIST_IIDS[1], &mut list), S_OK);
+        // SAFETY: the slot holds `state::quad_mask`.
+        let method: extern "win64" fn(This, u64) = unsafe { std::mem::transmute(NEWER_LIST_FUNCTIONS.0[0x470 / 8]) };
+        method(list, 0x0000_ffff_ffff_0000);
+        let cmds = recording(list).lock().unwrap().cmds.clone();
+        if crate::vk::quad::on() {
+            assert!(matches!(cmds.last(), Some(Cmd::QuadMask(0x0000_ffff_ffff_0000))), "{:?}", cmds.last().map(|c| c.brief()));
+        }
         let release = |o: This| slot::<extern "win64" fn(This) -> u32>(o, 0x10)(o);
         assert_eq!(release(list), 0);
         assert_eq!(release(allocator), 0);
