@@ -179,6 +179,8 @@ struct Slot {
     ring: Ring,
     /// The timeline value its last submission signals (0: none yet).
     value: u64,
+    /// Recorded ahead and not submitted yet ([`Held`]): not reused.
+    held: bool,
 }
 
 /// Submissions in flight at most: the title records the next while the GPU
@@ -307,7 +309,7 @@ fn runner(gpu: &Gpu) -> Result<Runner> {
                 std::env::var("XEL_VK_RING").is_ok_and(|v| v == "card"),
             )?;
             let address = d.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer.buffer));
-            slots.push(Slot { cb, query: 2 * i as u32, ring: Ring { buffer, address, used: 0 }, value: 0 });
+            slots.push(Slot { cb, query: 2 * i as u32, ring: Ring { buffer, address, used: 0 }, value: 0, held: false });
         }
         Ok(Runner { pool, slots, queries, next: 0, fence })
     }
@@ -709,6 +711,9 @@ struct Replay<'a> {
     /// (`Cmd::Write`), in order: (address, value, bytes). For waits of
     /// later lists that these meet ([`met_by_order`]).
     value_writes: Vec<(u64, u64, u32)>,
+    /// Recorded ahead, to be submitted later ([`Held`]): diagnostics that
+    /// submit what was recorded so far ([`Replay::flush`]) do not.
+    held: bool,
 }
 
 /// Render passes begun per color image (diagnostics).
@@ -1391,6 +1396,9 @@ impl Replay<'_> {
     }
 
     fn flush(&mut self, what: &str) {
+        if self.held {
+            return;
+        }
         self.end_rendering();
         let d = &self.gpu.device;
         // SAFETY: our command buffer and fence.
@@ -3390,22 +3398,188 @@ fn is_work(c: &Cmd) -> bool {
 /// lists and the rest goes in the next.
 pub(super) fn run_part(gpu: &Gpu, lists: &[&Recording], mut from: (usize, usize)) -> Result<Option<(usize, usize, crate::list::ValueWait)>> {
     loop {
-        match run_some(gpu, lists, from)? {
+        match run_some(gpu, lists, from, false)? {
             Part::Done => return Ok(None),
             Part::Wait(list, cmd, wait) => return Ok(Some((list, cmd, wait))),
             Part::Full(list) => from = (list, 0),
+            Part::Held(_) => unreachable!("recorded ahead only when asked"),
         }
     }
 }
 
+/// `XEL_VK_OVERLAP=1`: the lists a queue holds behind a wait for a value
+/// not there yet are recorded while it waits, and only their submission
+/// waits for the value ([`prepare`], `lane`). Off by default.
+///
+/// The title gates each frame's lists on a value its CPU writes once the
+/// GPU has run the frame before the last (runs fps-tl900/905: the lane went
+/// on 0.5-6 ms after that fence). Recorded only then, a frame's 50-60 ms of
+/// recording came after the GPU's 35-40 ms instead of beside them. On the
+/// console (and on Windows, `list::cut`) the lists are built before the
+/// wait too; what recording reads of title memory (descriptors, textures to
+/// load) is read when the lists are given, as for any list given with
+/// nothing to wait for.
+pub(crate) fn overlap() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    #[cfg(test)]
+    if tests::OVERLAP.with(std::cell::Cell::get) {
+        return true;
+    }
+    *ON.get_or_init(|| std::env::var("XEL_VK_OVERLAP").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Parts recorded ahead so far.
+static PREPARED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Parts recorded ahead so far (tests; `XEL_VK_TIMELINE` has each).
+#[cfg(test)]
+pub(crate) fn prepared() -> u64 {
+    PREPARED.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Parts recorded ahead and not submitted yet.
+static HELD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Parts recorded ahead and not submitted yet.
+pub(crate) fn held() -> usize {
+    HELD.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// The frames parts held were recorded in, one entry a part.
+static HELD_FRAMES: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+/// The frame the oldest part held was recorded in: images let go of in
+/// that frame or later are not destroyed until it is submitted (it may use
+/// them; `images::collect`).
+pub(crate) fn oldest_held_frame() -> Option<u64> {
+    HELD_FRAMES.lock().unwrap_or_else(|e| e.into_inner()).iter().copied().min()
+}
+
+/// Whether a part may be recorded ahead now: at most half the command
+/// buffers held (the others keep submissions going), and none of the
+/// diagnostics that wait for or submit a part as it is recorded.
+pub(crate) fn may_hold() -> bool {
+    static PLAIN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let plain = *PLAIN.get_or_init(|| {
+        !super::profile::on() && !std::env::var("XEL_VK_SYNC").is_ok_and(|v| v == "1") && sync_on().is_empty() && std::env::var_os("XEL_VK_EACH").is_none()
+    });
+    plain && in_flight() >= 4 && held() < in_flight() / 2
+}
+
+/// A part of a submission recorded ahead of its submission: its command
+/// buffer, held until [`submit_held`].
+pub(crate) struct Held {
+    slot: usize,
+    /// The frame it was recorded in ([`oldest_held_frame`]).
+    frame: u64,
+    cb: vk::CommandBuffer,
+    value_writes: Vec<(u64, u64, u32)>,
+    wrote: Vec<(u64, u64)>,
+    work: u64,
+    dropped: u64,
+    lists: u64,
+    /// Where it ends: every list recorded, a wait (the next part's gate),
+    /// or a full ring.
+    end: Part,
+    /// What it uses lives until it is submitted ([`recording`]).
+    _recording: Unsubmitted,
+}
+
+impl Held {
+    /// Where the next part starts and the wait it stands behind; `None`:
+    /// this part ends the lists.
+    pub(crate) fn next(&self) -> Option<((usize, usize), Option<crate::list::ValueWait>)> {
+        match &self.end {
+            Part::Done | Part::Held(_) => None,
+            Part::Wait(li, ci, w) => Some(((*li, ci + 1), Some(*w))),
+            Part::Full(li) => Some(((*li, 0), None)),
+        }
+    }
+}
+
+/// Records `lists` from `from` (list, command) on, up to a wait for a value
+/// not met (or a full ring), without submitting it ([`overlap`]); `None`:
+/// not now (too many held, or diagnostics on).
+pub(crate) fn prepare(gpu: &Gpu, lists: &[&Recording], from: (usize, usize)) -> Result<Option<Held>> {
+    if !may_hold() {
+        return Ok(None);
+    }
+    match run_some(gpu, lists, from, true)? {
+        Part::Held(h) => {
+            PREPARED.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            Ok(Some(*h))
+        }
+        _ => unreachable!("a part recorded ahead is held"),
+    }
+}
+
+/// Submits a part recorded ahead, behind everything submitted so far.
+pub(crate) fn submit_held(gpu: &Gpu, h: Held) -> Result<()> {
+    let mut guard = RUNNER.lock().unwrap_or_else(|e| e.into_inner());
+    let r = guard.as_mut().expect("a held part's runner");
+    let Held { slot, frame, cb, mut value_writes, wrote, work, dropped, lists, _recording, .. } = h;
+    {
+        let mut frames = HELD_FRAMES.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(i) = frames.iter().position(|f| *f == frame) {
+            frames.swap_remove(i);
+        }
+    }
+    let slot = &mut r.slots[slot];
+    super::timing::submitted();
+    // SAFETY: our command buffer, ended; under the runner's lock.
+    let value = unsafe { submit_recorded(gpu, cb, &mut value_writes, wrote, work) };
+    slot.held = false;
+    HELD.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    slot.value = value?;
+    use std::sync::atomic::Ordering::Relaxed;
+    RUN[0].fetch_add(lists, Relaxed);
+    RUN[1].fetch_add(work, Relaxed);
+    RUN[2].fetch_add(dropped, Relaxed);
+    Ok(())
+}
+
+/// Submits `cb` behind the work recorded ahead of it (uploads), signalling
+/// the next timeline value, which it returns. Under the runner's lock.
+unsafe fn submit_recorded(gpu: &Gpu, cb: vk::CommandBuffer, value_writes: &mut Vec<(u64, u64, u32)>, wrote: Vec<(u64, u64)>, work: u64) -> Result<u64> {
+    let d = &gpu.device;
+    // Texture clears and uploads asked for up to now go first.
+    let ahead = super::ahead::take(gpu);
+    let cbs: Vec<vk::CommandBuffer> = ahead.as_ref().map(super::ahead::Taken::cb).into_iter().chain([cb]).collect();
+    let sems = [timeline(gpu)];
+    let q = gpu.queue.lock().unwrap_or_else(|e| e.into_inner());
+    let value = SUBMITTED.load(std::sync::atomic::Ordering::Relaxed) + 1;
+    let values = [value];
+    let mut info = vk::TimelineSemaphoreSubmitInfo::default().signal_semaphore_values(&values);
+    // SAFETY: the caller's command buffer; the queue under its lock, the
+    // timeline's values given in order under it.
+    unsafe { d.queue_submit(*q, &[vk::SubmitInfo::default().command_buffers(&cbs).signal_semaphores(&sems).push_next(&mut info)], vk::Fence::null())? };
+    SUBMITTED.store(value, std::sync::atomic::Ordering::Release);
+    drop(q);
+    if !value_writes.is_empty() {
+        PENDING_WRITES.lock().unwrap_or_else(|e| e.into_inner()).extend(value_writes.drain(..).map(|(address, v, bytes)| PendingWrite { address, value: v, bytes, submission: value }));
+    }
+    super::timing::event("submitted to the GPU: timeline value, work", value, work);
+    #[cfg(test)]
+    tests::SUBMITS.with(|c| c.set(c.get() + 1));
+    if !wrote.is_empty() && super::images::gpu_wrote_on() {
+        super::images::gpu_wrote(value, wrote);
+    }
+    if let Some(a) = ahead {
+        a.submitted(value);
+    }
+    Ok(value)
+}
+
 /// How a submission of [`run_some`] ended.
-enum Part {
+pub(crate) enum Part {
     /// Every list recorded.
     Done,
     /// At a wait for a memory value not met: (list, command), the wait.
     Wait(usize, usize, crate::list::ValueWait),
     /// The ring half used: the rest starts at this list.
     Full(usize),
+    /// Recorded and not submitted ([`prepare`]).
+    Held(Box<Held>),
 }
 
 /// Whether a submission has room for another list: the ring is at most
@@ -3470,7 +3644,7 @@ fn presync_wait(wait: std::time::Duration, changed: u32) -> std::time::Duration 
     if changed > 0 { SHORT } else { (wait * 2).min(LONG) }
 }
 
-fn run_some(gpu: &Gpu, lists: &[&Recording], from: (usize, usize)) -> Result<Part> {
+fn run_some(gpu: &Gpu, lists: &[&Recording], from: (usize, usize), hold: bool) -> Result<Part> {
     super::timing::event("recording a submission begins: lists, from", lists.len() as u64, from.0 as u64);
     presync_start();
     let mut guard = super::timing::spotted(super::timing::Spot::RecorderLock, || RUNNER.lock().unwrap_or_else(|e| e.into_inner()));
@@ -3482,8 +3656,15 @@ fn run_some(gpu: &Gpu, lists: &[&Recording], from: (usize, usize)) -> Result<Par
     let fence = r.fence;
     let _ = r.pool;
     let queries = r.queries;
-    let slot = &mut r.slots[r.next];
-    r.next = (r.next + 1) % in_flight();
+    // (Past those recorded ahead and not submitted yet.)
+    let n = r.slots.len();
+    let mut index = r.next;
+    while r.slots[index].held {
+        index = (index + 1) % n;
+        anyhow::ensure!(index != r.next, "every command buffer is held");
+    }
+    r.next = (index + 1) % n;
+    let slot = &mut r.slots[index];
     // The slot's last submission has run before its buffers are reused.
     super::timing::time(super::timing::Phase::Wait, || wait_for(gpu, slot.value));
     if let Some(pool) = queries
@@ -3597,6 +3778,7 @@ fn run_some(gpu: &Gpu, lists: &[&Recording], from: (usize, usize)) -> Result<Par
             staged: [None; VERTEX_TABLE_ENTRIES as usize],
             title_writes: Vec::new(),
             value_writes: std::mem::take(&mut value_writes),
+            held: hold,
         };
         let _ = (&replay.bound, replay.heaps_bound);
         static LISTS: std::sync::OnceLock<Option<std::ffi::OsString>> = std::sync::OnceLock::new();
@@ -3695,10 +3877,8 @@ fn run_some(gpu: &Gpu, lists: &[&Recording], from: (usize, usize)) -> Result<Par
     // Recording, less the descriptor syncs inside it (charged on their own).
     let synced = DESCRIPTOR_NANOS.load(std::sync::atomic::Ordering::Relaxed) - descriptors_before;
     super::timing::add(super::timing::Phase::Record, recording.elapsed().saturating_sub(std::time::Duration::from_nanos(synced)));
-    super::timing::submitted();
     let waiting = std::time::Instant::now();
-    // SAFETY: as above; the queue under its lock, the timeline's values
-    // given in order under it.
+    // SAFETY: our command buffer, being recorded.
     unsafe {
         if let Some(pool) = queries {
             d.cmd_write_timestamp2(cb, vk::PipelineStageFlags2::BOTTOM_OF_PIPE, pool, slot.query + 1);
@@ -3707,32 +3887,27 @@ fn run_some(gpu: &Gpu, lists: &[&Recording], from: (usize, usize)) -> Result<Par
             m.end(gpu, cb, at, String::new(), "whole");
         }
         d.end_command_buffer(cb)?;
-        // Texture clears and uploads asked for up to now go first.
-        let ahead = super::ahead::take(gpu);
-        let cbs: Vec<vk::CommandBuffer> = ahead.as_ref().map(super::ahead::Taken::cb).into_iter().chain([cb]).collect();
-        let sems = [timeline(gpu)];
-        let q = gpu.queue.lock().unwrap_or_else(|e| e.into_inner());
-        let value = SUBMITTED.load(std::sync::atomic::Ordering::Relaxed) + 1;
-        let values = [value];
-        let mut info = vk::TimelineSemaphoreSubmitInfo::default().signal_semaphore_values(&values);
-        d.queue_submit(*q, &[vk::SubmitInfo::default().command_buffers(&cbs).signal_semaphores(&sems).push_next(&mut info)], vk::Fence::null())?;
-        SUBMITTED.store(value, std::sync::atomic::Ordering::Release);
-        slot.value = value;
-        if !value_writes.is_empty() {
-            PENDING_WRITES.lock().unwrap_or_else(|e| e.into_inner()).extend(value_writes.drain(..).map(|(address, v, bytes)| PendingWrite { address, value: v, bytes, submission: value }));
-        }
-        super::timing::event("submitted to the GPU: timeline value, work", value, work);
-        #[cfg(test)]
-        tests::SUBMITS.with(|c| c.set(c.get() + 1));
-        sync_hit |= !wrote.is_empty() && sync_on.iter().any(|p| p == "copies");
-        sync_hit |= cut.is_some() && sync_on.iter().any(|p| p == "waits");
-        if !wrote.is_empty() && super::images::gpu_wrote_on() {
-            super::images::gpu_wrote(value, wrote);
-        }
-        if let Some(a) = ahead {
-            a.submitted(value);
-        }
     }
+    let last = cut.as_ref().map_or(full.unwrap_or(lists.len()), |c| c.0 + 1);
+    let end = match cut {
+        Some((li, ci, w)) => Part::Wait(li, ci, w),
+        None => full.map_or(Part::Done, Part::Full),
+    };
+    if hold {
+        // Submitted later ([`submit_held`]); its slot is not reused until.
+        slot.held = true;
+        HELD.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        let frame = crate::queue::frames_now();
+        HELD_FRAMES.lock().unwrap_or_else(|e| e.into_inner()).push(frame);
+        super::timing::event("recorded ahead, held: work", work, 0);
+        let lists = last.saturating_sub(from.0) as u64;
+        return Ok(Part::Held(Box::new(Held { slot: index, frame, cb, value_writes, wrote, work, dropped, lists, end, _recording })));
+    }
+    super::timing::submitted();
+    sync_hit |= !wrote.is_empty() && sync_on.iter().any(|p| p == "copies");
+    sync_hit |= matches!(end, Part::Wait(..)) && sync_on.iter().any(|p| p == "waits");
+    // SAFETY: our command buffer, ended; under the runner's lock.
+    slot.value = unsafe { submit_recorded(gpu, cb, &mut value_writes, wrote, work)? };
     if let Some(m) = marks {
         wait_for(gpu, slot.value);
         m.read(gpu);
@@ -3750,15 +3925,10 @@ fn run_some(gpu: &Gpu, lists: &[&Recording], from: (usize, usize)) -> Result<Par
     }
     super::timing::add(super::timing::Phase::Wait, waiting.elapsed());
     use std::sync::atomic::Ordering::Relaxed;
-    let last = cut.as_ref().map_or(full.unwrap_or(lists.len()), |c| c.0 + 1);
     RUN[0].fetch_add(last.saturating_sub(from.0) as u64, Relaxed);
     RUN[1].fetch_add(work, Relaxed);
     RUN[2].fetch_add(dropped, Relaxed);
-    Ok(match (cut, full) {
-        (Some((li, ci, w)), _) => Part::Wait(li, ci, w),
-        (None, Some(li)) => Part::Full(li),
-        (None, None) => Part::Done,
-    })
+    Ok(end)
 }
 
 /// Submits our command buffer `cb` behind everything submitted so far,
@@ -3898,6 +4068,8 @@ mod tests {
         pub(super) static CUT_EACH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         /// Submissions of title lists made by this thread.
         pub(super) static SUBMITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+        /// [`overlap`] on for what this thread gives the lane.
+        pub(crate) static OVERLAP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 
     /// Title memory committed and on the GPU, or why the test is skipped.
@@ -4298,6 +4470,165 @@ mod tests {
         assert_eq!(get(va + 0x10c, 2), [2, 2], "the rest, then the submission behind it");
         super::super::lane::drain();
         assert!(super::super::lane::idle());
+    }
+
+    /// `XEL_VK_OVERLAP`: what a queue holds behind a wait for a value not
+    /// there yet is recorded while it waits, and still runs only once the
+    /// value is there, in order: nothing after a wait runs before it (the
+    /// copies after each wait read the value the CPU wrote, not what was
+    /// there before), the work given behind it on the queue runs after it,
+    /// and the queue's fence is set only once all of it has run.
+    #[test]
+    fn recorded_ahead_runs_only_after_its_waits_and_in_order() {
+        let Some((gpu, va)) = title_memory("recorded_ahead_runs_only_after_its_waits_and_in_order", 1 << 16) else { return };
+        tests::OVERLAP.with(|c| c.set(true));
+        put(va + 0x100, &[0; 16]);
+        let waiting = Recording {
+            cmds: vec![
+                Cmd::Write { address: va + 0x108, value: 1, bytes: 4 },
+                Cmd::WaitValue { address: va + 0x100, comparison: 7, reference: 5, wide: false },
+                Cmd::CopyMemory { dst: va + 0x10c, src: va + 0x100, len: 4 },
+                Cmd::Write { address: va + 0x104, value: 2, bytes: 4 },
+                Cmd::WaitValue { address: va + 0x120, comparison: 7, reference: 7, wide: false },
+                Cmd::CopyMemory { dst: va + 0x124, src: va + 0x120, len: 4 },
+            ],
+            pipeline: 0,
+        };
+        let behind = Recording { cmds: vec![Cmd::CopyMemory { dst: va + 0x114, src: va + 0x124, len: 4 }], pipeline: 0 };
+        let mut fence = std::ptr::null();
+        assert_eq!(crate::fence::create(std::ptr::null(), 0, 0, &crate::fence::FENCE_IIDS[0], &mut fence), crate::object::S_OK);
+        let before = prepared();
+        let queue = 0x61;
+        super::super::lane::submit(gpu, queue, &[&waiting]);
+        super::super::lane::submit(gpu, queue, &[&behind]);
+        super::super::lane::signal(queue, fence, 1);
+        tests::OVERLAP.with(|c| c.set(false));
+        // Recorded while it waits: the part after the first wait, the one
+        // after the second and the list behind.
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while prepared() < before + 3 && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(prepared() >= before + 3, "recorded while the queue waits");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        wait_for(gpu, submitted());
+        assert_eq!(get(va + 0x104, 1), [0], "nothing after the first wait ran");
+        assert_eq!(get(va + 0x108, 2), [1, 0], "what came before it ran");
+        assert_eq!(crate::fence::completed(fence), 0, "the signal stays behind");
+
+        put(va + 0x100, &[5]);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while get(va + 0x104, 1) != [2] && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        wait_for(gpu, submitted());
+        assert_eq!(get(va + 0x10c, 1), [5], "the copy after the wait read the value written");
+        assert_eq!(get(va + 0x104, 1), [2]);
+        assert_eq!(get(va + 0x124, 1), [0], "nothing after the second wait ran");
+        assert_eq!(get(va + 0x114, 1), [0], "nor the list behind it");
+        assert_eq!(crate::fence::completed(fence), 0, "the signal stays behind");
+
+        put(va + 0x120, &[7]);
+        assert_eq!(crate::fence::block_until(fence, 1), crate::object::S_OK);
+        // The fence seen set: all the work before it has run.
+        assert_eq!(get(va + 0x124, 1), [7], "after the second wait, its value");
+        assert_eq!(get(va + 0x114, 1), [7], "the list behind ran after it");
+        super::super::lane::drain();
+    }
+
+    /// `XEL_VK_OVERLAP`: frames as the title gives them. Frame k waits on
+    /// the GPU for a value the CPU writes once frame k-1's fence is set;
+    /// frame k's lists are recorded while the GPU still runs frame k-1, and
+    /// frame k runs only after it. `XEL_TEST_OVERLAP_BENCH=1` times frames
+    /// with and without it (recording and GPU work of some 20-40 ms each).
+    #[test]
+    fn frames_are_recorded_while_the_gpu_runs_the_one_before() {
+        const BIG: u64 = 128 << 20;
+        let bench = std::env::var("XEL_TEST_OVERLAP_BENCH").is_ok_and(|v| v == "1");
+        let Some((gpu, va)) = title_memory("frames_are_recorded_while_the_gpu_runs_the_one_before", (2 * BIG + (1 << 20)) as usize) else { return };
+        let small = va + 2 * BIG;
+        // The frame's GPU work: copies of 128 MB; its recording: small
+        // copies and barriers (only in the benchmark: a test's frames
+        // record in under a millisecond).
+        let frame = |k: u64, gate: u64, copies: usize, filler: usize| {
+            let mut cmds = vec![Cmd::WaitValue { address: gate, comparison: 7, reference: k, wide: true }];
+            cmds.push(Cmd::CopyMemory { dst: small + 0x100 + 8 * k, src: gate, len: 8 });
+            for _ in 0..copies {
+                cmds.push(Cmd::CopyMemory { dst: va + BIG, src: va, len: BIG });
+                cmds.push(Cmd::Barrier);
+            }
+            for i in 0..filler {
+                cmds.push(Cmd::CopyMemory { dst: small + 0x8000 + 64 * (i as u64 % 1024), src: small + 0x40000, len: 64 });
+                cmds.push(Cmd::Barrier);
+            }
+            cmds.push(Cmd::Write { address: small + 0x800 + 8 * k, value: k, bytes: 8 });
+            Recording { cmds, pipeline: 0 }
+        };
+        // Frames 1..=n on `queue`; the frame period (ms), and how many
+        // frames were recorded ahead while the GPU had not run the one
+        // before.
+        let run_frames = |queue: usize, base: u64, n: u64, on: bool, copies: usize, filler: usize| -> (f64, u64) {
+            let gate = small + base;
+            put(gate, &[0, 0]);
+            let mut fence = std::ptr::null();
+            assert_eq!(crate::fence::create(std::ptr::null(), 0, 0, &crate::fence::FENCE_IIDS[0], &mut fence), crate::object::S_OK);
+            let mut alongside = 0;
+            let start = std::time::Instant::now();
+            for k in 1..=n {
+                let list = frame(k, gate, copies, filler);
+                let before = prepared();
+                tests::OVERLAP.with(|c| c.set(on));
+                super::super::lane::submit(gpu, queue, &[&list]);
+                super::super::lane::signal(queue, fence, k);
+                tests::OVERLAP.with(|c| c.set(false));
+                if on && k > 1 {
+                    // Recorded while frame k-1 runs (its 2-8 copies of
+                    // 128 MB take far longer than this list's recording).
+                    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                    while prepared() == before && std::time::Instant::now() < until {
+                        std::thread::sleep(std::time::Duration::from_micros(200));
+                    }
+                    if prepared() > before && crate::fence::completed(fence) < k - 1 {
+                        alongside += 1;
+                    }
+                }
+                // The title paces by its fence: frame k goes once k-1 ran.
+                if k > 1 {
+                    assert_eq!(crate::fence::block_until(fence, k - 1), crate::object::S_OK);
+                }
+                put(gate, &[k as u32, 0]);
+            }
+            assert_eq!(crate::fence::block_until(fence, n), crate::object::S_OK);
+            let ms = start.elapsed().as_secs_f64() * 1e3 / n as f64;
+            for k in 1..=n {
+                assert_eq!(get(small + 0x100 + 8 * k, 1), [k as u32], "frame {k} ran after its value was written");
+                assert_eq!(get(small + 0x800 + 8 * k, 1), [k as u32], "frame {k} ran");
+            }
+            (ms, alongside)
+        };
+        let (_, alongside) = run_frames(0x71, 0x10, 4, true, 8, 0);
+        assert!(alongside >= 1, "a frame was recorded while the GPU ran the one before ({alongside} of 3)");
+        super::super::lane::drain();
+        if bench {
+            // Comparable sizes: the GPU work and the recording of a frame.
+            for (copies, filler) in [(2, 20_000), (4, 20_000), (2, 40_000), (6, 40_000)] {
+                // A frame alone: its recording, then the GPU's run of it.
+                put(small + 0x40, &[9, 0]);
+                let list = frame(1, small + 0x40, copies, filler);
+                wait_for(gpu, submitted());
+                let t = std::time::Instant::now();
+                let held = prepare(gpu, &[&list], (0, 0)).unwrap().expect("room to record ahead");
+                let record = t.elapsed().as_secs_f64() * 1e3;
+                let t = std::time::Instant::now();
+                submit_held(gpu, held).unwrap();
+                wait_for(gpu, submitted());
+                let run = t.elapsed().as_secs_f64() * 1e3;
+                let (off, _) = run_frames(0x72, 0x20, 6, false, copies, filler);
+                let (on, n) = run_frames(0x73, 0x30, 6, true, copies, filler);
+                eprintln!("overlap bench: {copies} copies of 128 MB, {filler} small copies a frame (recording {record:.1} ms, GPU {run:.1} ms): {off:.1} ms a frame without, {on:.1} ms with ({n} of 5 frames recorded alongside)");
+            }
+        }
     }
 
     /// A queue operation done on the CPU (the title's page moves) waits
