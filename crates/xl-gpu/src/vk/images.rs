@@ -608,9 +608,8 @@ fn collect_at(gpu: &Gpu, now: u64) {
 }
 
 /// What images may hold of device memory before old ones go
-/// (`XEL_VK_IMAGE_MB`; else 40 % of the largest device-local heap, 25 % in
-/// the low-memory mode, `crate::lowmem`: images over the card's memory
-/// spill into system RAM).
+/// (`XEL_VK_IMAGE_MB`; else [`budget_for`] of the largest device-local
+/// heap and what the driver says is free of it at the first present).
 fn budget(gpu: &Gpu) -> u64 {
     static B: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *B.get_or_init(|| {
@@ -619,15 +618,154 @@ fn budget(gpu: &Gpu) -> u64 {
         }
         // SAFETY: a query.
         let props = unsafe { gpu.instance.get_physical_device_memory_properties(gpu.physical) };
-        let heap = props.memory_heaps_as_slice().iter().filter(|h| h.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL)).map(|h| h.size).max().unwrap_or(8 << 30);
-        let b = heap / 100 * crate::lowmem::current().image_percent;
-        tracing::info!(heap_mb = heap >> 20, budget_mb = b >> 20, "vulkan: images may hold this much before old ones go");
+        let (index, heap) = props
+            .memory_heaps_as_slice()
+            .iter()
+            .enumerate()
+            .filter(|(_, h)| h.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
+            .map(|(i, h)| (i, h.size))
+            .max_by_key(|&(_, s)| s)
+            .unwrap_or((usize::MAX, 8 << 30));
+        let plan = crate::lowmem::current();
+        let by_heap = std::env::var("XEL_VK_IMAGE_BUDGET").is_ok_and(|v| v.trim() == "heap");
+        let free = if by_heap || plan.low { None } else { heap_free(gpu, index) };
+        let b = budget_for(heap, plan.image_percent, free);
+        tracing::info!(heap_mb = heap >> 20, free_mb = free.map(|f| f >> 20), budget_mb = b >> 20, "vulkan: images may hold this much before old ones go (XEL_VK_IMAGE_MB=<mb> sets it; XEL_VK_IMAGE_BUDGET=heap: a share of the heap alone, as before)");
         b
     })
 }
 
+/// The image budget for a device-local heap of `heap` bytes, `percent`
+/// of it the least (40 %, 25 % in the low-memory mode), and `free` of it
+/// the driver says this process may still take (`VK_EXT_memory_budget`).
+/// Images in the 2026-12-10 intro held 9.8-13.8 GB against a 9.8 GB budget
+/// (40 % of 24 GB): every present over it looked at ~30,000 images under
+/// the maps' locks and let go of a few, which came back as uploads. With
+/// what is free known, images may take 75 % of it, up to 70 % of the heap
+/// (the rest for the heaps, rings, buffers and other processes).
+fn budget_for(heap: u64, percent: u64, free: Option<u64>) -> u64 {
+    let share = heap / 100 * percent;
+    match free {
+        Some(f) => (f / 4 * 3).min(heap / 10 * 7).max(share),
+        None => share,
+    }
+}
+
+/// What the driver says this process may still take of memory heap
+/// `index` (budget less usage, `VK_EXT_memory_budget`), if it says.
+fn heap_free(gpu: &Gpu, index: usize) -> Option<u64> {
+    if index >= vk::MAX_MEMORY_HEAPS {
+        return None;
+    }
+    // SAFETY: a query.
+    let exts = unsafe { gpu.instance.enumerate_device_extension_properties(gpu.physical) }.ok()?;
+    if !exts.iter().any(|e| e.extension_name_as_c_str() == Ok(xl_vk::ash::ext::memory_budget::NAME)) {
+        return None;
+    }
+    let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+    let mut props = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
+    // SAFETY: a query into our own structures.
+    unsafe { gpu.instance.get_physical_device_memory_properties2(gpu.physical, &mut props) };
+    let (b, used) = (budget.heap_budget[index], budget.heap_usage[index]);
+    (b > 0).then(|| b.saturating_sub(used))
+}
+
 /// Frames an image goes unused before it may go.
 const IDLE: u64 = 120;
+
+/// Frames a superseded image (another placed over its memory) goes unused
+/// before it may go: `XEL_VK_EVICT_SUPERSEDED_IDLE` (default 30; 0: at
+/// once, as before). The title views some memory in two shapes in turn
+/// ("viewed with another texel size": two images); let go of at once, the
+/// other shape was made and loaded again a frame later.
+fn superseded_idle() -> u64 {
+    static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("XEL_VK_EVICT_SUPERSEDED_IDLE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(30))
+}
+
+/// Frames without a pass over the images after one over the budget found
+/// none that could go: `XEL_VK_EVICT_BACKOFF` (default 30; 0: a pass at
+/// every present, as before). At the edge of the budget each pass looked
+/// at ~30,000 images under the maps' locks (0.6-3.5 ms, the lane's
+/// texture look-ups waiting) to let go of a few megabytes, or none.
+fn evict_backoff() -> u64 {
+    static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("XEL_VK_EVICT_BACKOFF").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(30))
+}
+
+/// The frame before which [`evict_timed`] makes no pass ([`evict_backoff`]).
+static EVICT_NEXT: AtomicU64 = AtomicU64::new(0);
+
+/// Frames an image goes unused before it may go, now: [`IDLE`] at first
+/// (`XEL_VK_EVICT_IDLE`), doubled (up to [`IDLE_MOST`]) each time a placed
+/// texture let go of is made again within [`REGRET`] frames, halved back
+/// after [`REGRET_CALM`] frames without that. `XEL_VK_EVICT_ADAPT=0`: fixed.
+/// So at the edge of the budget, what the scene comes back to stays
+/// instead of going and being loaded again from title memory (play11,
+/// 16:08: 678 texture loads and 5,800 views a frame).
+static IDLE_NOW: AtomicU64 = AtomicU64::new(0);
+const IDLE_MOST: u64 = 3600;
+const REGRET: u64 = 600;
+const REGRET_CALM: u64 = 1800;
+/// The last frame a texture let go of came back, and how many did.
+static REGRET_AT: AtomicU64 = AtomicU64::new(0);
+static REGRETS: AtomicU64 = AtomicU64::new(0);
+/// Placed textures let go of (address and shape), with the frame.
+static EVICTED: Mutex<Option<HashMap<(u64, [u32; 6]), u64>>> = Mutex::new(None);
+
+fn idle_base() -> u64 {
+    static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("XEL_VK_EVICT_IDLE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(IDLE).max(1))
+}
+
+fn evict_adapt() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("XEL_VK_EVICT_ADAPT").map_or(true, |v| v.trim() != "0"))
+}
+
+/// [`IDLE_NOW`] at frame `now` (calmed down if nothing came back lately).
+fn idle_frames(now: u64) -> u64 {
+    let base = idle_base();
+    let cur = IDLE_NOW.load(Ordering::Relaxed).max(base);
+    if !evict_adapt() {
+        return base;
+    }
+    let at = REGRET_AT.load(Ordering::Relaxed);
+    if cur > base && now.saturating_sub(at) >= REGRET_CALM {
+        let less = (cur / 2).max(base);
+        IDLE_NOW.store(less, Ordering::Relaxed);
+        REGRET_AT.store(now, Ordering::Relaxed);
+        return less;
+    }
+    cur
+}
+
+/// A placed texture of `key` is made: if it was let go of lately, the
+/// images' idle time grows ([`IDLE_NOW`]).
+fn note_made_again(key: &(u64, [u32; 6])) {
+    if !evict_adapt() {
+        return;
+    }
+    let mut e = EVICTED.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(at) = e.as_mut().and_then(|m| m.remove(key)) else { return };
+    drop(e);
+    let now = crate::queue::frames_now();
+    if now.saturating_sub(at) >= REGRET {
+        return;
+    }
+    REGRETS.fetch_add(1, Ordering::Relaxed);
+    let last = REGRET_AT.swap(now, Ordering::Relaxed);
+    // Once a frame at most: a scene coming back brings many at once.
+    if last == now {
+        return;
+    }
+    let cur = IDLE_NOW.load(Ordering::Relaxed).max(idle_base());
+    let more = (cur * 2).min(IDLE_MOST);
+    if more != cur {
+        IDLE_NOW.store(more, Ordering::Relaxed);
+        tracing::info!(idle_frames = more, came_back = REGRETS.load(Ordering::Relaxed), frame = now, "vulkan: textures let go of came back soon: images now stay longer unused before they go (XEL_VK_EVICT_ADAPT=0: fixed)");
+    }
+}
 
 /// Once a frame: when images hold more than [`budget`], lets go of those
 /// only our maps hold (no descriptor slot, no work being recorded), that
@@ -712,6 +850,10 @@ fn evict_timed(gpu: &Gpu) {
         return;
     }
     let now = crate::queue::frames_now();
+    if now < EVICT_NEXT.load(Ordering::Relaxed) {
+        return;
+    }
+    let idle_for = idle_frames(now);
     // Over the budget: now and then, the slots showing stale images let go
     // of them (before the maps are locked: a slot write looks images up
     // with its heap's slots locked).
@@ -764,14 +906,14 @@ fn evict_timed(gpu: &Gpu) {
                 why[0] += size;
             } else if i.written.load(Ordering::Relaxed) {
                 why[2] += size;
-            } else if now.saturating_sub(used) < IDLE && !superseded(i) {
+            } else if now.saturating_sub(used) < if superseded(i) { superseded_idle() } else { idle_for } {
                 why[1] += size;
             }
             if superseded(i) {
                 why[3] += size;
             }
-            // A superseded image need not wait (`supersede_under`).
-            let idle = now.saturating_sub(used) >= IDLE || superseded(i);
+            // A superseded image need not wait as long (`supersede_under`).
+            let idle = now.saturating_sub(used) >= idle_for || (superseded(i) && now.saturating_sub(used) >= superseded_idle());
             // (Those first: oldest first after them.)
             let order = if superseded(i) { 0 } else { used };
             (only_ours && idle && !i.written.load(Ordering::Relaxed)).then_some((order, p, i.place.size))
@@ -791,6 +933,7 @@ fn evict_timed(gpu: &Gpu) {
         freed += size;
     }
     if going.is_empty() {
+        EVICT_NEXT.store(now + evict_backoff(), Ordering::Relaxed);
         static SAID: std::sync::atomic::AtomicU64 = AtomicU64::new(0);
         if now >= SAID.load(Ordering::Relaxed) {
             SAID.store(now + 600, Ordering::Relaxed);
@@ -799,16 +942,38 @@ fn evict_timed(gpu: &Gpu) {
         }
         return;
     }
+    // Still over the budget after these go: the rest is in use; look again
+    // only after a while (those going now were the only ones idle).
+    if live - freed > budget {
+        EVICT_NEXT.store(now + evict_backoff(), Ordering::Relaxed);
+    }
     if let Some(m) = by_resource.as_mut() {
         m.retain(|_, (_, i)| !going.contains(&Arc::as_ptr(i)));
     }
     if let Some(m) = by_address.as_mut() {
-        m.retain(|_, i| !going.contains(&Arc::as_ptr(i)));
+        let adapt = evict_adapt();
+        let mut gone_keys = Vec::new();
+        m.retain(|k, i| {
+            let go = going.contains(&Arc::as_ptr(i));
+            if go && adapt {
+                gone_keys.push(*k);
+            }
+            !go
+        });
+        if !gone_keys.is_empty() {
+            let mut e = EVICTED.lock().unwrap_or_else(|e| e.into_inner());
+            let e = e.get_or_insert_with(HashMap::new);
+            // Kept small: only the recent ones matter.
+            if e.len() > 1 << 17 {
+                e.retain(|_, &mut at| now.saturating_sub(at) < REGRET);
+            }
+            e.extend(gone_keys.into_iter().map(|k| (k, now)));
+        }
     }
     static TIMES: AtomicU64 = AtomicU64::new(0);
     let n = TIMES.fetch_add(1, Ordering::Relaxed);
     if n < 8 || n.is_power_of_two() {
-        tracing::info!(times = n + 1, images = going.len(), freed_mb = freed >> 20, live_mb = live >> 20, budget_mb = budget >> 20, allocated_mb = ALLOCATED.load(Ordering::Relaxed) >> 20, mapped_mb = why[4] >> 20, held_mb = why[0] >> 20, recent_mb = why[1] >> 20, written_mb = why[2] >> 20, superseded_mb = why[3] >> 20, gone_mb = GONE_BYTES.load(Ordering::Relaxed) >> 20, "vulkan: images not used for a while let go of");
+        tracing::info!(times = n + 1, idle_frames = idle_for, came_back = REGRETS.load(Ordering::Relaxed), images = going.len(), freed_mb = freed >> 20, live_mb = live >> 20, budget_mb = budget >> 20, allocated_mb = ALLOCATED.load(Ordering::Relaxed) >> 20, mapped_mb = why[4] >> 20, held_mb = why[0] >> 20, recent_mb = why[1] >> 20, written_mb = why[2] >> 20, superseded_mb = why[3] >> 20, gone_mb = GONE_BYTES.load(Ordering::Relaxed) >> 20, "vulkan: images not used for a while let go of");
     }
 }
 
@@ -1258,6 +1423,7 @@ pub(crate) fn of_placed(gpu: &Gpu, address: u64, desc: &ResourceDesc) -> Option<
         all.insert(key, i.clone());
         return Some(i);
     }
+    note_made_again(&key);
     match make(gpu, desc, address) {
         Ok(i) => {
             let i = Arc::new(i);
@@ -3501,6 +3667,38 @@ mod tests {
         let before = title_bytes(&texture, room4);
         assert!(tile_over(&texture, room4, &linear, 64 * 8, linear.len(), Some(&before)), "unchanged: landed");
         assert!(mem(4).iter().any(|&b| b != 0x5a), "landed");
+    }
+
+    /// A placed texture let go of and made again soon doubles the idle
+    /// time; one made again long after does not.
+    #[test]
+    fn textures_coming_back_soon_keep_images_longer() {
+        if !super::evict_adapt() {
+            return;
+        }
+        let now = crate::queue::frames_now();
+        let key = (0xdead_0000u64, [7u32, 7, 1, 1, 1, 3]);
+        // Never let go of: made for the first time.
+        let old = (0xdead_1000u64, [7u32, 7, 1, 1, 1, 3]);
+        super::EVICTED.lock().unwrap().get_or_insert_with(HashMap::new).insert(key, now);
+        let before = super::IDLE_NOW.load(Ordering::Relaxed).max(super::idle_base());
+        super::REGRET_AT.store(u64::MAX, Ordering::Relaxed);
+        super::note_made_again(&old);
+        assert_eq!(super::IDLE_NOW.load(Ordering::Relaxed).max(super::idle_base()), before, "never let go of: no change");
+        super::note_made_again(&key);
+        assert_eq!(super::IDLE_NOW.load(Ordering::Relaxed), (before * 2).min(super::IDLE_MOST), "came back soon: doubled");
+        assert!(super::EVICTED.lock().unwrap().as_ref().is_some_and(|e| !e.contains_key(&key)));
+    }
+
+    /// The image budget: 75 % of what is free, at most 70 % of the heap,
+    /// at least the heap share; the heap share alone when free is unknown.
+    #[test]
+    fn the_image_budget_follows_free_device_memory() {
+        const G: u64 = 1 << 30;
+        assert_eq!(super::budget_for(24 * G, 40, None), 24 * G / 100 * 40);
+        assert_eq!(super::budget_for(24 * G, 40, Some(23 * G)), 24 * G / 10 * 7, "capped at 70 % of the heap");
+        assert_eq!(super::budget_for(24 * G, 40, Some(20 * G)), 15 * G, "75 % of what is free");
+        assert_eq!(super::budget_for(8 * G, 40, Some(2 * G)), 8 * G / 100 * 40, "never under the heap share");
     }
 
     /// Only the bytes the texels change are written, and nothing when the

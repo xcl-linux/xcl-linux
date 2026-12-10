@@ -14,8 +14,14 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 
-/// [`threads`] when `XEL_VK_SLOT_THREADS` is not set (`slot_sync_cost`).
-const DEFAULT_THREADS: usize = 4;
+/// [`threads`] when `XEL_VK_SLOT_THREADS` is not set: the serial sync.
+/// Four threads halved the benchmark's sync (`slot_sync_cost`) but not the
+/// game's (play11 A/B, intro: slot writes 11.0 ms a frame with one, 17.1
+/// with four, texture views 5.3 against 9.0): the first slot of each
+/// texture record (views made, textures loaded) stays on the sync's thread
+/// anyway, and three helpers spinning after each of ~30 syncs a frame take
+/// cores from the title's threads and the upload workers.
+const DEFAULT_THREADS: usize = 1;
 
 /// Threads a heap sync runs on, the caller among them: 1 is the serial
 /// sync (`XEL_VK_SLOT_THREADS`; 0 is read as 1).

@@ -77,6 +77,8 @@ const OPTIONAL_EXTENSIONS: &[&CStr] = &[
     ash::ext::external_memory_host::NAME,
     ash::khr::swapchain::NAME,
     ash::ext::mesh_shader::NAME,
+    // What the driver says each heap may still take (the image budget).
+    ash::ext::memory_budget::NAME,
     // The console's wave operations inside divergent loops (the ray-tracing
     // structure builder's node allocator: a whole-wave sum, then a prefix,
     // under the same lanes) need the lanes that diverged to come back
