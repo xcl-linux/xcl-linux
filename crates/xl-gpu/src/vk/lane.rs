@@ -18,13 +18,13 @@ use std::sync::{Condvar, Mutex};
 
 use xl_vk::Gpu;
 
-use super::record::{Recording, run_part};
+use super::record::{Held, Recording, run_part};
 use crate::list::ValueWait;
 use crate::object::This;
 
 enum Work {
     /// Lists, from (list, command) on, behind `wait` when it is given.
-    Run { lists: Vec<Recording>, from: (usize, usize), wait: Option<(ValueWait, std::time::Instant)> },
+    Run { lists: Lists, from: (usize, usize), wait: Option<(ValueWait, std::time::Instant)>, ahead: Ahead },
     /// A queue's fence signal, after the work before it.
     Signal { fence: usize, value: u64 },
     /// A queue operation done on the CPU (`CopyPageMappings`' page moves),
@@ -68,6 +68,55 @@ fn latency() -> u64 {
 static PRESENTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Wakes a title thread held in [`present`].
 static PRESENTED: Condvar = Condvar::new();
+
+/// A job's lists, shared with our thread while it records a part of them
+/// ahead with the lane's lock let go of ([`Ahead`]).
+#[derive(Clone)]
+struct Lists(std::sync::Arc<Vec<Recording>>);
+
+// SAFETY: read only, and only by our thread (the title's threads only add
+// jobs); the lists' pointers are to title objects that live while the
+// lists are given.
+unsafe impl Send for Lists {}
+// SAFETY: as above.
+unsafe impl Sync for Lists {}
+
+impl Lists {
+    fn new(lists: Vec<Recording>) -> Lists {
+        Lists(std::sync::Arc::new(lists))
+    }
+}
+
+impl std::ops::Deref for Lists {
+    type Target = [Recording];
+    fn deref(&self) -> &[Recording] {
+        &self.0
+    }
+}
+
+/// What of a `Work::Run` was recorded while it waited (`XEL_VK_OVERLAP`,
+/// [`super::record::overlap`]): parts held, in order, each behind the wait
+/// the one before ended at (the first behind the job's own); `from` of the
+/// job is where what is not recorded yet starts.
+#[derive(Default)]
+struct Ahead {
+    /// Whether the job may be recorded ahead (the switch, as it was when
+    /// the lists were given).
+    on: bool,
+    /// An id to find the job again after recording a part without the lock.
+    id: u64,
+    parts: VecDeque<Held>,
+    /// Every list recorded.
+    all: bool,
+}
+
+impl Ahead {
+    fn new() -> Ahead {
+        static IDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let on = super::record::overlap();
+        Ahead { on, id: if on { IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) } else { 0 }, parts: VecDeque::new(), all: false }
+    }
+}
 
 /// Work of one queue (the queue object's address).
 struct Job {
@@ -120,6 +169,52 @@ impl Lane {
         }
         None
     }
+
+    /// A job to record a part of ahead ([`Ahead`]): the oldest run with
+    /// lists not recorded, its queue stuck behind a value. Not past a queue
+    /// operation done on the CPU (page moves): what is given after one
+    /// reads title memory as it leaves it.
+    fn to_prepare(&self) -> Option<(u64, Lists, (usize, usize))> {
+        if !super::record::may_hold() {
+            return None;
+        }
+        for j in &self.jobs {
+            match &j.work {
+                Work::Call(_) => return None,
+                Work::Run { lists, from, ahead, .. } if ahead.on && !ahead.all && self.busy != Some(j.queue) => {
+                    return Some((ahead.id, lists.clone(), *from));
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// Takes a part recorded ahead into its job (`None`: the job's lists
+    /// were all recorded with it).
+    fn add_part(&mut self, id: u64, part: Held) {
+        let Some(job) = self.jobs.iter_mut().find(|j| matches!(&j.work, Work::Run { ahead, .. } if ahead.id == id)) else {
+            // (Only our thread takes jobs out: it is there.)
+            unreachable!("a job recorded ahead left the lane");
+        };
+        let Work::Run { from, ahead, .. } = &mut job.work else { unreachable!() };
+        match part.next() {
+            Some((next, _)) => *from = next,
+            None => ahead.all = true,
+        }
+        ahead.parts.push_back(part);
+    }
+
+    /// Records no more of a job ahead (a part failed to record).
+    fn stop_ahead(&mut self, id: u64) {
+        for j in &mut self.jobs {
+            if let Work::Run { ahead, .. } = &mut j.work
+                && ahead.id == id
+            {
+                ahead.on = false;
+            }
+        }
+    }
 }
 
 /// Whether what `w` waits for is in memory, or will be when the GPU has
@@ -147,7 +242,7 @@ pub(crate) fn submit(gpu: &'static Gpu, queue: usize, lists: &[&Recording]) {
         let began = std::time::Instant::now();
         let mut l = lane();
         if l.holds(queue) || deferring() || (hand_off() && l.busy.is_some()) {
-            l.jobs.push_back(Job { queue, work: Work::Run { lists: lists.iter().map(|r| (*r).clone()).collect(), from: (0, 0), wait: None } });
+            l.jobs.push_back(Job { queue, work: Work::Run { lists: Lists::new(lists.iter().map(|r| (*r).clone()).collect()), from: (0, 0), wait: None, ahead: Ahead::new() } });
             WAKE.notify_all();
             drop(l);
             super::timing::spot(super::timing::Spot::HandOff, began.elapsed());
@@ -161,7 +256,7 @@ pub(crate) fn submit(gpu: &'static Gpu, queue: usize, lists: &[&Recording]) {
             start(gpu);
             let mut l = lane();
             // In front of anything of the queue put behind it meanwhile.
-            l.jobs.push_front(Job { queue, work: Work::Run { lists: rest, from: (0, cmd + 1), wait: Some((wait, std::time::Instant::now())) } });
+            l.jobs.push_front(Job { queue, work: Work::Run { lists: Lists::new(rest), from: (0, cmd + 1), wait: Some((wait, std::time::Instant::now())), ahead: Ahead::new() } });
             WAKE.notify_all();
         }
         Err(e) => super::once("run", format_args!("a submission failed: {e:#}")),
@@ -269,6 +364,26 @@ fn serve(gpu: &'static Gpu) {
                     IDLE.notify_all();
                     said = 0;
                     l = WAKE.wait(l).unwrap_or_else(|e| e.into_inner());
+                } else if let Some((id, lists, from)) = l.to_prepare() {
+                    // Behind values not there yet: meanwhile, record what
+                    // waits (`XEL_VK_OVERLAP`), a part at a time (a job
+                    // that can run goes first).
+                    drop(l);
+                    let refs: Vec<&Recording> = lists.iter().collect();
+                    let began = std::time::Instant::now();
+                    super::timing::event("lane: recording ahead begins, lists, from", refs.len() as u64, from.0 as u64);
+                    let part = super::record::prepare(gpu, &refs, from);
+                    super::timing::lane_run(began.elapsed());
+                    l = lane();
+                    match part {
+                        Ok(Some(part)) => l.add_part(id, part),
+                        // Not now (asked first: `to_prepare`).
+                        Ok(None) => {}
+                        Err(e) => {
+                            super::once("ahead", format_args!("recording ahead failed: {e:#}"));
+                            l.stop_ahead(id);
+                        }
+                    }
                 } else {
                     // Behind values not there yet: look again shortly (the
                     // CPU writes them without telling us).
@@ -312,25 +427,47 @@ fn serve(gpu: &'static Gpu) {
                 PRESENTS.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
                 PRESENTED.notify_all();
             }
-            Work::Run { lists, mut from, wait } => {
+            Work::Run { lists, mut from, wait, mut ahead } => {
                 if let Some((w, began)) = wait {
                     waited(&w, began, queue);
                 }
-                let refs: Vec<&Recording> = lists.iter().collect();
-                let began = std::time::Instant::now();
-                super::timing::event("lane: a run begins, queue, lists", queue as u64, refs.len() as u64);
-                let ran = run_part(gpu, &refs, from);
-                super::timing::lane_run(began.elapsed());
-                super::timing::event("lane: a run ends, queue, cut", queue as u64, u64::from(matches!(ran, Ok(Some(_)))));
-                match ran {
-                    Ok(Some((list, cmd, w))) => {
-                        // Cut again: back in front of the queue's work.
-                        from = (list, cmd + 1);
-                        let rest = Job { queue, work: Work::Run { lists, from, wait: Some((w, std::time::Instant::now())) } };
-                        lane().jobs.push_front(rest);
+                // What was recorded ahead goes first, each part once the
+                // wait before it is met.
+                let mut gate = None;
+                while let Some(part) = ahead.parts.pop_front() {
+                    let next = part.next();
+                    super::timing::event("lane: a part recorded ahead is submitted, queue", queue as u64, 0);
+                    if let Err(e) = super::record::submit_held(gpu, part) {
+                        super::once("run", format_args!("a submission failed: {e:#}"));
                     }
-                    Ok(None) => {}
-                    Err(e) => super::once("run", format_args!("a submission failed: {e:#}")),
+                    if let Some((_, Some(w))) = next
+                        && !met(&w)
+                    {
+                        gate = Some(w);
+                        break;
+                    }
+                }
+                if let Some(w) = gate {
+                    // Behind a wait again: back in front of the queue's work.
+                    lane().jobs.push_front(Job { queue, work: Work::Run { lists, from, wait: Some((w, std::time::Instant::now())), ahead } });
+                } else if !ahead.all {
+                    let refs: Vec<&Recording> = lists.iter().collect();
+                    let began = std::time::Instant::now();
+                    super::timing::event("lane: a run begins, queue, lists", queue as u64, refs.len() as u64);
+                    let ran = run_part(gpu, &refs, from);
+                    super::timing::lane_run(began.elapsed());
+                    super::timing::event("lane: a run ends, queue, cut", queue as u64, u64::from(matches!(ran, Ok(Some(_)))));
+                    drop(refs);
+                    match ran {
+                        Ok(Some((list, cmd, w))) => {
+                            // Cut again: back in front of the queue's work.
+                            from = (list, cmd + 1);
+                            let rest = Job { queue, work: Work::Run { lists, from, wait: Some((w, std::time::Instant::now())), ahead } };
+                            lane().jobs.push_front(rest);
+                        }
+                        Ok(None) => {}
+                        Err(e) => super::once("run", format_args!("a submission failed: {e:#}")),
+                    }
                 }
             }
         }

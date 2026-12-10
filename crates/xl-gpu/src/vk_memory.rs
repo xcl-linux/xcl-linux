@@ -174,11 +174,35 @@ fn install_once() -> bool {
         return false;
     }
     let _ = SHARED.set(Shared { space, chunks: Mutex::new(HashMap::new()) });
-    um::set_provider(Box::new(Provider));
+    if !um::set_provider(Box::new(Provider)) {
+        // Title memory was handed out before: it is on memfds the GPU
+        // never sees, and so would be all that follows.
+        tracing::error!("title memory existed before it was put on the GPU: it stays off the GPU");
+        return false;
+    }
     um::set_listener(Box::new(listen));
     tracing::info!(address = format_args!("{:#x}", SHARED.get().unwrap().space.address), "title memory on the GPU");
     true
 }
+
+/// The test binary puts title memory on the GPU before any test runs, as
+/// the title's run does before the title starts: a test that makes console
+/// objects without the GPU (a list's upload memory) would otherwise fix the
+/// pool on plain memfds first, and every GPU test after it would read
+/// memory the GPU never wrote.
+#[cfg(test)]
+#[used]
+#[unsafe(link_section = ".init_array")]
+static INSTALL_BEFORE_TESTS: extern "C" fn() = {
+    extern "C" fn install_before_tests() {
+        // `--list` and the like need no GPU.
+        if std::env::args().any(|a| a == "--list") {
+            return;
+        }
+        install();
+    }
+    install_before_tests
+};
 
 #[cfg(test)]
 mod tests {

@@ -154,7 +154,14 @@ fn image_barrier(gpu: &Gpu, cb: vk::CommandBuffer, image: vk::Image, from: vk::I
 /// of the same image is shown.
 fn wait_later() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("XEL_VK_PRESENT_WAIT").is_ok_and(|v| v.trim() == "later"))
+    // With `XEL_VK_OVERLAP=1` the GPU has the next frame's parts behind the
+    // copy: waited for in the present, the title's thread would wait for
+    // them (and only then write the value they wait for). Later there
+    // unless `XEL_VK_PRESENT_WAIT` says otherwise.
+    *ON.get_or_init(|| match std::env::var("XEL_VK_PRESENT_WAIT") {
+        Ok(v) => v.trim() == "later",
+        Err(_) => super::record::overlap(),
+    })
 }
 
 /// A present's copy was submitted and not waited for yet ([`wait_later`]).
