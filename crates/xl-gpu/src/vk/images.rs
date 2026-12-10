@@ -1425,6 +1425,12 @@ pub(crate) fn of_resource(gpu: &Gpu, resource: This) -> Option<Arc<Image>> {
     }
 }
 
+/// Whether an image of a texture placed with `key` is in our maps (tests).
+#[cfg(test)]
+pub(crate) fn in_maps_for_test(key: &(u64, [u32; 6])) -> bool {
+    BY_ADDRESS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|m| m.contains_key(key))
+}
+
 /// Lets go of the images of textures placed at `address`, as [`evict`]
 /// does of images not used for a while.
 #[cfg(test)]

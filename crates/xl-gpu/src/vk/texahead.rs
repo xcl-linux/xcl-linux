@@ -73,6 +73,12 @@ pub(crate) fn on() -> bool {
 #[cfg(test)]
 pub(crate) static TEST_LOCK: Mutex<()> = Mutex::new(());
 
+/// Whether `key` is queued, being prepared or prepared (tests).
+#[cfg(test)]
+pub(crate) fn holds(key: &Key) -> bool {
+    table().as_ref().is_some_and(|t| t.map.contains_key(key))
+}
+
 #[cfg(test)]
 pub(crate) fn set_for_test(on: bool) {
     MODE.store(i8::from(on), Ordering::Relaxed);
