@@ -4730,9 +4730,16 @@ pub(crate) mod tests {
             // (Another test's submission may have carried the upload.)
             assert!(waiting() || super::super::record::submitted() > before, "destroyed with its upload not yet submitted");
         }
-        super::super::record::flush_ahead(gpu).expect("submitted");
-        collect_at(gpu, now + 6);
-        collect_at(gpu, now + 7);
+        // Gone once what was submitted by then has run (other tests'
+        // submissions, recorded meanwhile, may count: they run too).
+        for frame in 6..30 {
+            super::super::record::flush_ahead(gpu).expect("submitted");
+            super::super::record::wait_for(gpu, super::super::record::submitted());
+            collect_at(gpu, now + frame);
+            if !waiting() {
+                break;
+            }
+        }
         assert!(!waiting(), "gone once the upload has run");
     }
 
