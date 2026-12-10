@@ -2904,12 +2904,16 @@ fn texback_kinds() -> &'static [(u32, u32, u32)] {
     })
 }
 
-/// Where `image` goes back to and its description, if it is of `kinds` and
-/// the GPU wrote it since the last time (taken: once per write).
+/// Where `image` goes back to and its description, if it is of `kinds`
+/// or one the title read-locks (`super::copyback`), and the GPU wrote it
+/// since the last time (taken: once per write).
 fn due(image: &Image, kinds: &[(u32, u32, u32)]) -> Option<(u64, ResourceDesc)> {
     let (va, desc) = image.source?;
     let (w, h, _, _) = desc.size();
-    if image.aspect() != vk::ImageAspectFlags::COLOR || !kinds.contains(&(w as u32, h, desc.format())) {
+    let kind = (w as u32, h, desc.format());
+    if image.aspect() != vk::ImageAspectFlags::COLOR
+        || !(kinds.contains(&kind) || image.unsent.load(Ordering::Relaxed) && super::copyback::wanted(va, kind))
+    {
         return None;
     }
     image.unsent.swap(false, Ordering::Relaxed).then_some((va, desc))
@@ -2920,7 +2924,7 @@ fn due(image: &Image, kinds: &[(u32, u32, u32)]) -> Option<(u64, ResourceDesc)> 
 /// sees what the last frame left, as before the console's GPU has run).
 pub(crate) fn write_back(gpu: &Gpu) {
     let kinds = texback_kinds();
-    if kinds.is_empty() {
+    if kinds.is_empty() && !super::copyback::any() {
         return;
     }
     static SCAN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -3276,6 +3280,7 @@ fn tile_into_title(texture: &xl_formats::texture::Texture, va: u64, linear: &[u8
     read_title(at, &mut tiled);
     if layout.tile(&mut tiled, 0, 0, linear, row, bytes).is_ok() {
         crate::host::write_from(at as *mut u8, &tiled);
+        super::copyback::landed(va, &linear[..bytes.min(linear.len())]);
     }
 }
 
@@ -3314,6 +3319,7 @@ fn tile_over(texture: &xl_formats::texture::Texture, va: u64, linear: &[u8], row
     for (s, e) in runs {
         crate::host::write_from((at as usize + s) as *mut u8, &tiled[s..e]);
     }
+    super::copyback::landed(va, &linear[..bytes.min(linear.len())]);
     true
 }
 
@@ -3466,6 +3472,7 @@ fn write_back_one(gpu: &Gpu, image: &Image, va: u64, desc: &ResourceDesc) -> Res
         let linear = unsafe { std::slice::from_raw_parts(host.ptr, bytes) };
         if layout.tile(&mut tiled, 0, 0, linear, row, bytes).is_ok() {
             crate::host::write_from(at as *mut u8, &tiled);
+            super::copyback::landed(va, linear);
         }
     }
     host.destroy(gpu);
@@ -3777,6 +3784,71 @@ pub(crate) mod tests {
         assert_eq!(mine(all_due(&kinds)), [placed.source.expect("its memory").0]);
         assert!(mine(all_due(&kinds)).is_empty(), "nothing written since");
         let_go_placed(at);
+    }
+
+    /// A texture the title read-locks (`super::super::copyback`), of no
+    /// kind of `XEL_VK_TEXBACK`, is copied back once per GPU write and
+    /// lands in its title memory; with copy-back off it is not.
+    #[test]
+    fn a_read_locked_texture_is_copied_back_after_each_gpu_write() {
+        let name = "a_read_locked_texture_is_copied_back_after_each_gpu_write";
+        let gpu = match xl_vk::gpu() {
+            Ok(g) => g,
+            Err(e) => return xl_vk::skip_test(name, e),
+        };
+        if !crate::vk_memory::install() {
+            return xl_vk::skip_test(name, "no space");
+        }
+        use super::super::copyback;
+        use xl_nt::um::{self, GRANULE, SPACE};
+        let mut w = [0u32; 14];
+        // 2D, 4x4, one mip, R16G16B16A16_FLOAT (an exposure target's form).
+        w[0] = 3;
+        w[4] = 4;
+        w[6] = 4;
+        w[7] = 1 | 1 << 16;
+        w[8] = 10;
+        w[9] = 1;
+        let desc = crate::resource::ResourceDesc::from_words(&w);
+        let size = crate::resource::texture_layout(&desc).expect("a layout").planes[0].layout.size as usize;
+        let room = size.next_multiple_of(4096);
+        let bytes = (2 * room).next_multiple_of(GRANULE);
+        let va = um::reserve(0, bytes, GRANULE, um::HIGH, SPACE.1, 0x04, um::Kind::Private).unwrap() as u64;
+        assert!(um::commit(va as usize, bytes, 0x04));
+        let image = Arc::new(make(gpu, &desc, va).expect("an image"));
+        let kind = (4, 4, 10);
+        copyback::set_on_here(Some(true));
+        image.mark_written();
+        assert!(due(&image, &[]).is_none(), "not read-locked yet");
+        assert!(copyback::register(va, kind, 0));
+        copyback::set_on_here(Some(false));
+        assert!(due(&image, &[]).is_none(), "XEL_VK_COPYBACK=0: as before");
+        copyback::set_on_here(Some(true));
+        let dv = &gpu.device;
+        let range = vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::COLOR).level_count(1).layer_count(1);
+        super::super::record::flush_ahead(gpu).expect("ahead");
+        gpu.run_once(|cb| unsafe {
+            dv.cmd_clear_color_image(cb, image.image, vk::ImageLayout::GENERAL, &vk::ClearColorValue { float32: [2.0, 0.5, 0.25, 1.0] }, &[range]);
+            super::super::record::full_barrier(gpu, cb);
+        })
+        .expect("a run");
+        let (at, d) = due(&image, &[]).expect("read-locked and written: due");
+        assert_eq!(at, va);
+        assert!(due(&image, &[]).is_none(), "nothing written since");
+        write_back_async(gpu, &[(image.clone(), at, d)]).expect("submitted");
+        texback_settle();
+        // As copied back waiting, into the second room.
+        write_back_one(gpu, &image, va + room as u64, &desc).expect("copied back");
+        // SAFETY: committed title memory.
+        let mem = |i: usize| unsafe { std::slice::from_raw_parts((va as usize + i * room) as *const u8, size).to_vec() };
+        let landed = mem(0);
+        assert_eq!(landed, mem(1), "landed as copied back waiting");
+        // The values are in title memory: 2.0 (f16 0x4000) and 0.5 (0x3800).
+        let halves: Vec<u16> = landed.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        assert!(halves.windows(4).any(|q| q == [0x4000, 0x3800, 0x3400, 0x3c00]), "the cleared texels landed");
+        image.mark_written();
+        assert!(due(&image, &[]).is_some(), "due again after the next write");
+        copyback::set_on_here(None);
     }
 
     /// Textures copied back in one round trip ([`write_back_all`]) leave

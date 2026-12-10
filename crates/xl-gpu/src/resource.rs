@@ -4009,8 +4009,14 @@ extern "win64" fn resource_release(this: This) -> u32 {
     object::release_boxed::<Resource>(this)
 }
 /// Memory is always mapped (subresources are not told apart yet); a null
-/// `out` only asks for residency.
+/// `out` only asks for residency. A read lock of a texture puts it among
+/// those whose GPU writes are copied back to title memory
+/// (`crate::vk::copyback`, after LarpCity's copyback.rs).
 extern "win64" fn map(this: This, _sub: u32, _read: *const c_void, out: *mut *mut u8) -> HRESULT {
+    #[cfg(not(windows))]
+    if !out.is_null() && resource(this).desc.dimension != BUFFER {
+        crate::vk::copyback::mapped(this, out);
+    }
     if !out.is_null() {
         // SAFETY: checked non-null; the title passes room for a pointer.
         unsafe { out.write(resource(this).data()) };
