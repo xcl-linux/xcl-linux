@@ -158,6 +158,11 @@ fn build() -> [u8; 32] {
         if xl_shader::emit::uniform_guest_loads() {
             bytes.extend_from_slice(b"uniform guest scalar load handles");
         }
+        // 16-bit float results by the host's conversion (`XEL_F16_ROUND`): only when
+        // so, so that the exact spelling's translations stay valid.
+        if let Some(key) = xl_shader::emit::f16_round_key() {
+            bytes.extend_from_slice(key.as_bytes());
+        }
         if xl_shader::emit::cluster_guest_loads() {
             bytes.extend_from_slice(b"bounded guest global load clusters v2");
         }

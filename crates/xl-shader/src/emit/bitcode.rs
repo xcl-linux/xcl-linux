@@ -29,6 +29,8 @@ pub(crate) enum Tag {
 enum TypeDef {
     Void,
     Int(u32),
+    /// IEEE half (`half`): only as the result of [`Cast::FpTrunc`] (native 16-bit rounding).
+    Half,
     Float,
     Double,
     /// Pointee and address space.
@@ -109,6 +111,7 @@ pub(crate) enum Cast {
     FpToSi = 4,
     UiToFp = 5,
     SiToFp = 6,
+    FpTrunc = 7,
     Bitcast = 11,
 }
 
@@ -263,6 +266,9 @@ impl Module {
     }
     pub fn float(&mut self) -> Ty {
         self.ty(TypeDef::Float)
+    }
+    pub(crate) fn half(&mut self) -> Ty {
+        self.ty(TypeDef::Half)
     }
     pub fn double(&mut self) -> Ty {
         self.ty(TypeDef::Double)
@@ -802,6 +808,7 @@ impl Module {
         for t in &self.types {
             match t {
                 TypeDef::Void => w.record(2, &[]),
+                TypeDef::Half => w.record(10, &[]),
                 TypeDef::Float => w.record(3, &[]),
                 TypeDef::Double => w.record(4, &[]),
                 TypeDef::Int(b) => w.record(7, &[u64::from(*b)]),
@@ -1309,6 +1316,7 @@ impl Module {
     pub(crate) fn eval_stores(&self) -> Result<Vec<(u32, u8, u32)>, String> {
         let width = |ty: Ty| match self.types[ty.0 as usize] {
             TypeDef::Int(n) => Ok(n),
+            TypeDef::Half => Ok(16),
             TypeDef::Float => Ok(32),
             ref t => Err(format!("a value of type {t:?}")),
         };
@@ -1408,6 +1416,10 @@ impl Module {
                             Cast::SExt => {
                                 mask(to, (((x << (64 - from)) as i64) >> (64 - from)) as u64)
                             }
+                            // To nearest, ties to even, as the hardware's conversion.
+                            Cast::FpTrunc if float(self.type_of(*v)) && to == 16 => {
+                                u64::from(f16_nearest_even(x as u32))
+                            }
                             op => return Err(format!("cast {op:?}")),
                         }
                     }
@@ -1478,6 +1490,11 @@ impl Module {
                         } else if name.starts_with("dx.op.storeOutput.") {
                             out.push((arg(1)? as u32, arg(3)? as u8, arg(4)? as u32));
                             0
+                        } else if name == "dx.op.tertiary.f16" {
+                            // Fused: the exact a * b + c, rounded once.
+                            let h = |x: u64| half_fixed(x as u16);
+                            let (a, b, c) = (h(arg(1)?), h(arg(2)?), h(arg(3)?));
+                            u64::from(round_fixed((a >> 24) * (b >> 24) + c))
                         } else if name == "dx.op.tertiary.f32" {
                             let (a, b, c) = (f(arg(1)?), f(arg(2)?), f(arg(3)?));
                             u64::from((a * b + c).to_bits())
@@ -1794,4 +1811,87 @@ mod tests {
             );
         }
     }
+}
+
+/// Test only: the f32 `bits` as an f16, rounded to nearest, ties to even (IEEE 754; overflow
+/// to infinity from 65520 on, NaN kept quiet with its top payload bits).
+#[cfg(test)]
+pub(crate) fn f16_nearest_even(bits: u32) -> u16 {
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = (bits >> 23 & 0xFF) as i32;
+    let man = bits & 0x7F_FFFF;
+    if exp == 0xFF {
+        return sign | 0x7C00 | if man != 0 { 0x200 | (man >> 13) as u16 } else { 0 };
+    }
+    // The value is m * 2^(e - 150) with m the 24-bit significand.
+    let (m, e) = if exp == 0 { (man, -149) } else { (man | 0x80_0000, exp - 150) };
+    if m == 0 {
+        return sign;
+    }
+    // Halves are k * 2^-24 (k < 2^11 at the bottom binade): find the step of the result.
+    let msb = 31 - m.leading_zeros() as i32 + e; // exponent of the leading bit
+    let step = (msb - 10).max(-24); // exponent of the half's last place
+    let shift = step - e;
+    let q: u64 = if shift <= 0 {
+        u64::from(m) << (-shift)
+    } else if shift >= 40 {
+        0
+    } else {
+        let s = shift as u32;
+        let q = u64::from(m) >> s;
+        let rest = u64::from(m) & ((1u64 << s) - 1);
+        let half = 1u64 << (s - 1);
+        if rest > half || (rest == half && q & 1 == 1) { q + 1 } else { q }
+    };
+    // q * 2^step: rebuild the half (q may have carried into the next binade).
+    let bits16 = if step == -24 {
+        q // denormal, or the smallest normal when q reached 2^10
+    } else {
+        // q in [2^10, 2^11]: biased exponent step + 25
+        let (q, step) = if q >= 1 << 11 { (q >> 1, step + 1) } else { (q, step) };
+        let be = step + 25;
+        if be >= 31 {
+            return sign | 0x7C00;
+        }
+        (be as u64) << 10 | (q & 0x3FF)
+    };
+    sign | bits16 as u16
+}
+
+/// Test only: the exact value of half `h` in units of 2^-48 (halves are multiples of 2^-24,
+/// below 2^16; NaN and infinity are not values here).
+#[cfg(test)]
+pub(crate) fn half_fixed(h: u16) -> i128 {
+    let (e, m) = (i32::from(h >> 10 & 0x1F), i128::from(h & 0x3FF));
+    let mag = if e == 0 { m << 24 } else { (m | 0x400) << (e + 23) };
+    if h & 0x8000 != 0 { -mag } else { mag }
+}
+
+/// Test only: the exact value `x` (units of 2^-48) as a half, to nearest, ties to even, 65520
+/// and up to infinity (an exact zero is +0).
+#[cfg(test)]
+pub(crate) fn round_fixed(x: i128) -> u16 {
+    let sign = if x < 0 { 0x8000 } else { 0 };
+    let mag = x.unsigned_abs();
+    if mag == 0 {
+        return 0;
+    }
+    let msb = 127 - mag.leading_zeros() as i32 - 48;
+    let step = (msb - 10).max(-24);
+    let s = (step + 48) as u32;
+    let mut q = mag >> s;
+    let rest = mag & ((1u128 << s) - 1);
+    let half = 1u128 << (s - 1);
+    if rest > half || (rest == half && q & 1 == 1) {
+        q += 1;
+    }
+    if step == -24 {
+        return sign | q as u16;
+    }
+    let (q, step) = if q >= 1 << 11 { (q >> 1, step + 1) } else { (q, step) };
+    let be = step + 25;
+    if be >= 31 {
+        return sign | 0x7C00;
+    }
+    sign | (be as u16) << 10 | (q as u16 & 0x3FF)
 }
