@@ -563,7 +563,7 @@ fn with_waitable<R>(h: usize, f: impl FnOnce(&mut Waitable) -> Option<R>) -> Opt
 }
 
 /// [`with_waitable`] for a change that can wake a waiter (an event set, a
-/// semaphore or mutex released): `XCL_WAIT_DUMP` remembers who did it.
+/// semaphore or mutex released): `XEL_WAIT_DUMP` remembers who did it.
 fn signal_waitable<R>(h: usize, f: impl FnOnce(&mut Waitable) -> Option<R>) -> Option<R> {
     let r = with_waitable(h, f);
     if r.is_some() && handles::dump::on() {
@@ -586,7 +586,7 @@ thread_local! {
 }
 
 /// Runs `f` with the signals it makes counted as `who`'s
-/// (`XCL_CALL_TIMES=1`'s breakdown of waits), unless an outer call named
+/// (`XEL_CALL_TIMES=1`'s breakdown of waits), unless an outer call named
 /// someone already (a GPU fence's completion setting the fence's events).
 pub fn signalling_as<R>(who: Source, f: impl FnOnce() -> R) -> R {
     if !crate::calltimes::on() {
@@ -604,7 +604,7 @@ pub fn signalling_as<R>(who: Source, f: impl FnOnce() -> R) -> R {
     r
 }
 
-/// `XCL_CALL_TIMES=1`: event `h` is one the title asked a GPU fence to set.
+/// `XEL_CALL_TIMES=1`: event `h` is one the title asked a GPU fence to set.
 pub fn note_fence_event(h: usize) {
     if crate::calltimes::on()
         && let Some(w) = handles::waitable(h)
@@ -735,7 +735,7 @@ pub extern "win64" fn WaitForSingleObjectEx(h: usize, ms: u32, _alertable: u32) 
     wait_one(h, ms)
 }
 
-/// A wait for one handle; with `XCL_CALL_TIMES=1` its time is charged to
+/// A wait for one handle; with `XEL_CALL_TIMES=1` its time is charged to
 /// what it waited for ([`crate::calltimes::waits`]).
 fn wait_one(h: usize, ms: u32) -> u32 {
     if !crate::calltimes::on() {

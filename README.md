@@ -1,14 +1,19 @@
-# xcl-linux
+# XEL-Linux
 
-**A proof of concept: running Xbox Series X|S (GDK) titles natively on Linux.**
+**XEL: Xbox Emulation Layer. A proof of concept: running Xbox Series X|S (GDK) titles natively on
+Linux.**
 
-xcl-linux loads a console title's executable and runs its x86-64 code directly on the host CPU. It
+The project was called xcl-linux until December 2026. Settings with the old `XCL_` prefix still work
+(each is read as the `XEL_` setting of the same name when that is not set), and saves and caches in
+`xcl-linux` folders are still found.
+
+xel-linux loads a console title's executable and runs its x86-64 code directly on the host CPU. It
 reimplements the console system libraries the title imports (kernel, CRT, GDK services, input,
 audio), and translates its Direct3D 12 (D3D12.X) rendering to Vulkan. It does not emulate a CPU:
 the Series X|S and a desktop PC share the x86-64 instruction set, so the work is in the operating
 system, the APIs and the GPU.
 
-**No Wine, Proton or vkd3d-proton is involved.** xcl-linux is a native Linux program: it loads the
+**No Wine, Proton or vkd3d-proton is involved.** xel-linux is a native Linux program: it loads the
 title's executable itself, implements the Windows and console functions the title calls in Rust on
 top of Linux, and translates Direct3D 12 straight to Vulkan with its own backend. The one piece it
 shares with that ecosystem is the shader translator
@@ -34,17 +39,17 @@ which turns the title's shaders into Vulkan shaders.
 
 - **Linux, x86-64**, with a recent kernel.
 - **Plenty of system RAM: 32 GB or more for now.** Besides the title's own memory (about 10 GB),
-  xcl-linux currently keeps about 16 GB of GPU data in system RAM within the first minute. With
+  xel-linux currently keeps about 16 GB of GPU data in system RAM within the first minute. With
   less RAM the machine may start swapping and become unresponsive (see Known issues).
   The title's memory is shared with the GPU through `/dev/udmabuf`, which pins it (it cannot be
-  swapped out). At startup xcl-linux compares `MemAvailable` with what it needs and, when short,
+  swapped out). At startup xel-linux compares `MemAvailable` with what it needs and, when short,
   turns on a low-memory mode (smaller budgets, and a hard limit on title memory so that the title
-  fails instead of the machine locking up); `XCL_LOW_MEMORY=1` forces it, `=0` keeps it off,
-  `XCL_POOL_LIMIT_MB=<n>` sets the limit (0: none). See `crates/xl-gpu/src/lowmem.rs`.
+  fails instead of the machine locking up); `XEL_LOW_MEMORY=1` forces it, `=0` keeps it off,
+  `XEL_POOL_LIMIT_MB=<n>` sets the limit (0: none). See `crates/xl-gpu/src/lowmem.rs`.
 - **A Vulkan 1.3 GPU and driver** with mesh shaders and ray tracing, which modern titles need:
   - **AMD** (RDNA2 or newer, Mesa RADV): the platform it is developed and tested on (RDNA3).
   - **NVIDIA** (RTX 20 series or newer, proprietary driver or NVK): meant to work, but **not tested
-    yet**. The host ray-tracing builder (`XCL_BVH_BUILDER=1`) uses a RADV-only shader instruction,
+    yet**. The host ray-tracing builder (`XEL_BVH_BUILDER=1`) uses a RADV-only shader instruction,
     so ray-traced lighting is expected to be missing there for now.
   - **Intel Arc**: untested.
 
@@ -60,12 +65,12 @@ which turns the title's shaders into Vulkan shaders.
 ## Building
 
 ```sh
-git clone https://github.com/xcl-linux/xcl-linux.git
-cd xcl-linux
+git clone https://github.com/xel-linux/xel-linux.git
+cd xel-linux
 cargo build --release
 ```
 
-The binary is `target/release/xcl-linux`.
+The binary is `target/release/xel-linux`.
 
 ### Tests
 
@@ -87,40 +92,40 @@ xwin --accept-license splat --output deps/msvc
 1. **Translate the shaders once** (optional, but it avoids long stutters on the first run):
 
    ```sh
-   ./target/release/xcl-linux warm /path/to/GameFolder
+   ./target/release/xel-linux warm /path/to/GameFolder
    ```
 
 2. **Run the title's executable:**
 
    ```sh
-   ./target/release/xcl-linux run /path/to/GameFolder/<title>.exe
+   ./target/release/xel-linux run /path/to/GameFolder/<title>.exe
    ```
 
 3. **Check what a title needs** (imports we implement, the title's own, and missing ones):
 
    ```sh
-   ./target/release/xcl-linux census /path/to/GameFolder
+   ./target/release/xel-linux census /path/to/GameFolder
    ```
 
-Saves and settings are kept in `~/.local/share/xcl-linux/<title>/` (or `$XCL_DATA`). The shader
-cache is in `~/.cache/xcl-linux/<title>/shaders` (or `$XCL_SHADER_CACHE`).
+Saves and settings are kept in `~/.local/share/xel-linux/<title>/` (or `$XEL_DATA`). The shader
+cache is in `~/.cache/xel-linux/<title>/shaders` (or `$XEL_SHADER_CACHE`).
 
 ### Useful settings
 
-These are set as environment variables, for example `XCL_LOG=info ./target/release/xcl-linux run ...`.
+These are set as environment variables, for example `XEL_LOG=info ./target/release/xel-linux run ...`.
 
 | Variable | What it does |
 |---|---|
-| `XCL_LOG=info` | Log level (`error`, `warn`, `info`, `debug`, `trace`, or a `tracing` filter). |
-| `XCL_OUTPUT=2560x1440` | Output resolution, one of the title's own modes (`native` keeps the title's). |
-| `XCL_DATA=<dir>` | Where saves and settings are kept. |
-| `XCL_SHADER_CACHE=<dir>` | Where translated shaders are cached. |
-| `XCL_SKIP_BINK=1`, `XCL_SKIP_INTRO=1` | Skip pre-rendered movies and intros. |
-| `XCL_BVH_BUILDER=1` | Build ray-tracing acceleration structures on the host GPU (enables ray-traced lighting). |
-| `XCL_BENCH=1`, `XCL_BENCH_MINUTES=5` | Benchmark mode: logs fps per second and writes a summary on exit. |
+| `XEL_LOG=info` | Log level (`error`, `warn`, `info`, `debug`, `trace`, or a `tracing` filter). |
+| `XEL_OUTPUT=2560x1440` | Output resolution, one of the title's own modes (`native` keeps the title's). |
+| `XEL_DATA=<dir>` | Where saves and settings are kept. |
+| `XEL_SHADER_CACHE=<dir>` | Where translated shaders are cached. |
+| `XEL_SKIP_BINK=1`, `XEL_SKIP_INTRO=1` | Skip pre-rendered movies and intros. |
+| `XEL_BVH_BUILDER=1` | Build ray-tracing acceleration structures on the host GPU (enables ray-traced lighting). |
+| `XEL_BENCH=1`, `XEL_BENCH_MINUTES=5` | Benchmark mode: logs fps per second and writes a summary on exit. |
 
 Most fixes and optimisations have a switch that turns them off (for example
-`XCL_VK_MESH_REFERENCE=0`). They are documented next to the code that reads them, so that a
+`XEL_VK_MESH_REFERENCE=0`). They are documented next to the code that reads them, so that a
 regression can be bisected without rebuilding.
 
 ## Known issues
@@ -129,22 +134,22 @@ regression can be bisected without rebuilding.
   (proprietary driver 610.57, 32 GB RAM): shader warm-up worked, but the machine froze about a
   second after the title started using the GPU, with nothing in the kernel log. It was not out of
   memory. The suspect is how the title's memory is shared with the GPU (`/dev/udmabuf` dma-bufs
-  imported into Vulkan), which has only been tested on AMD. `XCL_HOST_MEMORY` chooses how it is
+  imported into Vulkan), which has only been tested on AMD. `XEL_HOST_MEMORY` chooses how it is
   shared: `udmabuf`, `host_pointer` (`VK_EXT_external_memory_host`: our own mapping of the memory
   imported, no udmabuf) or `auto` (the default: udmabuf on RADV when it works, host pointers on
   every other driver). Each is used automatically only where the driver says it can import that
-  memory into sparse buffers; when neither way can be used, xcl-linux stops at startup and says why.
-  `xcl-linux gpu-check` prints the GPU, its driver and the way chosen without starting a title
+  memory into sparse buffers; when neither way can be used, xel-linux stops at startup and says why.
+  `xel-linux gpu-check` prints the GPU, its driver and the way chosen without starting a title
   (`--round-trip` also binds a few pages and copies through them). If it happens to you, please
   report that output and the kernel log of the frozen session (`journalctl -k -b -1 | tail -200`).
 - **`/dev/udmabuf` limits.** Some distributions (Ubuntu among them) limit udmabuf buffers to 64 MB
-  (`/sys/module/udmabuf/parameters/size_limit_mb`), and xcl-linux currently uses 1 GB buffers, so
+  (`/sys/module/udmabuf/parameters/size_limit_mb`), and xel-linux currently uses 1 GB buffers, so
   starting fails there. Until this is handled automatically, raise the limit (for example
   `sudo modprobe -r udmabuf && sudo modprobe udmabuf size_limit_mb=1024`) or check that
   `/dev/udmabuf` exists and is accessible to your user.
 - **Black screen after the intro movies.** A title can sit on a black screen once its intro movies
   end, still running at full frame rate but drawing almost nothing. It has been seen less
-  often with the movies skipped (`XCL_SKIP_BINK=1 XCL_SKIP_INTRO=1`), but not never.
+  often with the movies skipped (`XEL_SKIP_BINK=1 XEL_SKIP_INTRO=1`), but not never.
 - **Green flickers.** Short green flashes can appear on screen, seen during intros and after long
   play. They seem to coincide with GPU memory running over its budget, when textures are freed and
   uploaded again (and with warnings that the same memory is read as textures of different pixel
@@ -168,14 +173,14 @@ Please open an issue with:
 - **The exact command and environment variables** you used.
 - **How far it got:** crash at startup, black screen, menu, or in game, and whether it happens
   every time.
-- **The log from `XCL_LOG=info`.** The first warnings and errors are the most useful part,
+- **The log from `XEL_LOG=info`.** The first warnings and errors are the most useful part,
   especially missing-extension or missing-feature lines and "device lost".
 - **The kernel log** from around a crash (`sudo dmesg | tail -100`), which shows GPU resets and
   page faults.
 - **A screenshot** if the bug is visual.
-- **Frame rate**, if it is a performance problem: with `XCL_BENCH=1 XCL_BENCH_DIR=<folder>`, a
+- **Frame rate**, if it is a performance problem: with `XEL_BENCH=1 XEL_BENCH_DIR=<folder>`, a
   summary (`bench_stats.txt`) and an fps-per-second timeline (`timeline.tsv`) are written to that
-  folder. Benchmark mode closes the game after `XCL_BENCH_MINUTES` (5 by default, at most 240).
+  folder. Benchmark mode closes the game after `XEL_BENCH_MINUTES` (5 by default, at most 240).
 
 ### NVIDIA and Intel Arc
 
@@ -185,13 +190,13 @@ In addition to the list above:
 - **NVIDIA:** say whether you use the proprietary driver or NVK (Mesa), and its version
   (`nvidia-smi` shows the proprietary driver's version).
 - **Intel Arc:** say whether the kernel driver is `i915` or `xe`.
-- **Check `vulkaninfo` for the features xcl-linux depends on**, and say if any is missing:
+- **Check `vulkaninfo` for the features xel-linux depends on**, and say if any is missing:
   - descriptor buffers (`VK_EXT_descriptor_buffer`);
   - mesh shaders (`VK_EXT_mesh_shader`);
   - `VK_EXT_robustness2`;
   - `VK_KHR_shader_maximal_reconvergence`, `VK_KHR_shader_quad_control` and
     `VK_KHR_shader_subgroup_uniform_control_flow`.
-- **Say whether you set `XCL_BVH_BUILDER=1`.** That ray-tracing builder uses a shader instruction
+- **Say whether you set `XEL_BVH_BUILDER=1`.** That ray-tracing builder uses a shader instruction
   only AMD's Mesa driver has, so on NVIDIA or Intel it is expected to fail or to show no
   ray-traced lighting.
 
@@ -199,7 +204,7 @@ In addition to the list above:
 
 | Path | Contents |
 |---|---|
-| `apps/xcl-linux` | The command-line program. |
+| `apps/xel-linux` | The command-line program. |
 | `crates/xl-pe` | PE loader. |
 | `crates/xl-nt` | NT process model: threads, memory, sync, exceptions, file system. |
 | `crates/xl-crt`, `crates/xl-hle` | C runtime and console system libraries (GDK, input, audio, ...). |
@@ -212,7 +217,7 @@ In addition to the list above:
 
 ## Legal
 
-xcl-linux is an independent project. It is not affiliated with, endorsed by or sponsored by
+xel-linux is an independent project. It is not affiliated with, endorsed by or sponsored by
 Microsoft or any game publisher. "Xbox" and "Xbox Series X|S" are trademarks of their owners and
 are used here only to describe compatibility. The project contains no proprietary code, keys or
 game assets; run only software that you legally own.

@@ -1,6 +1,6 @@
 //! The title's memory on the Vulkan device: pool chunks are sealed memfds
 //! imported into the space ([`xl_vk::space::Space`]; by udmabuf or as host
-//! pointers, `XCL_HOST_MEMORY`), and every page the
+//! pointers, `XEL_HOST_MEMORY`), and every page the
 //! title maps is bound there at `va - SPACE.0`, so a GPU address of the
 //! console is the space's address plus that offset.
 
@@ -46,7 +46,7 @@ struct Provider;
 impl um::Provider for Provider {
     fn chunk(&self, index: usize, len: usize) -> Option<i32> {
         let s = SHARED.get()?;
-        let fd = sealed_memfd(&format!("xcl-pool-{index}"), len).ok()?;
+        let fd = sealed_memfd(&format!("xel-pool-{index}"), len).ok()?;
         let gpu = xl_vk::gpu().ok()?;
         match s.space.import(gpu, fd, len as u64) {
             Ok(i) => {
@@ -113,13 +113,13 @@ fn listen(events: &[Event]) {
 /// Tells the translator what the host card is, as VIctoria does from its
 /// device's wave widths: an AMD RDNA card (waves of 32 and 64) gets the
 /// console's float instructions as the one host operation the driver makes
-/// the same instruction of (`set_host_rdna`). `XCL_VK_HOST_RDNA=0`: the
+/// the same instruction of (`set_host_rdna`). `XEL_VK_HOST_RDNA=0`: the
 /// generic forms. Before any shader is translated (the cache keys on it).
 fn host_forms(gpu: &xl_vk::Gpu) {
     let (lo, hi) = gpu.subgroup;
     xl_shader::emit::set_host_max_wave(hi);
     let amd = gpu.properties.vendor_id == 0x1002;
-    let on = amd && lo == 32 && hi == 64 && std::env::var("XCL_VK_HOST_RDNA").as_deref() != Ok("0");
+    let on = amd && lo == 32 && hi == 64 && std::env::var("XEL_VK_HOST_RDNA").as_deref() != Ok("0");
     xl_shader::emit::set_host_rdna(on);
     tracing::info!(lo, hi, rdna = on, "host wave lanes");
 }

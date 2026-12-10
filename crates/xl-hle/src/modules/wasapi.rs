@@ -51,7 +51,7 @@ fn log(what: String) {
     static SEEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
     let mut s = SEEN.lock().unwrap_or_else(|e| e.into_inner());
     if !s.contains(&what) {
-        eprintln!("xcl-linux: wasapi: {what}");
+        eprintln!("xel-linux: wasapi: {what}");
         s.push(what);
     }
 }
@@ -267,7 +267,7 @@ extern "win64" fn props_value(_this: usize, key: *const u8, out: *mut u8) -> u32
             || fmtid == "{B3F8FA53-0004-438E-9003-51A46E139BFC}" && pid == 6
             || fmtid == "{026E516E-B814-414B-83CD-856D6FEF4822}" && pid == 2;
         if names {
-            let text: Vec<u16> = "Speakers (xcl-linux)".encode_utf16().chain([0]).collect();
+            let text: Vec<u16> = "Speakers (xel-linux)".encode_utf16().chain([0]).collect();
             let p = xl_nt::k32::com::CoTaskMemAlloc(text.len() * 2) as *mut u16;
             std::ptr::copy_nonoverlapping(text.as_ptr(), p, text.len());
             (out as *mut u16).write(31); // VT_LPWSTR
@@ -284,7 +284,7 @@ extern "win64" fn props_commit(_this: usize) -> u32 {
 }
 
 extern "win64" fn get_id(_this: usize, out: *mut usize) -> u32 {
-    let text: Vec<u16> = "{0.0.0.00000000}.{xcl-linux-render}".encode_utf16().chain([0]).collect();
+    let text: Vec<u16> = "{0.0.0.00000000}.{xel-linux-render}".encode_utf16().chain([0]).collect();
     let p = xl_nt::k32::com::CoTaskMemAlloc(text.len() * 2) as *mut u16;
     // SAFETY: a fresh block of that size.
     unsafe { std::ptr::copy_nonoverlapping(text.as_ptr(), p, text.len()) };
@@ -519,9 +519,9 @@ extern "win64" fn is_format_supported(_this: usize, mode: u32, format: *const u8
     }
 }
 
-/// `XCL_AUDIO_CHANNELS` (default 2) float channels at 48 kHz.
+/// `XEL_AUDIO_CHANNELS` (default 2) float channels at 48 kHz.
 fn new_mix_format() -> usize {
-    let channels: u16 = std::env::var("XCL_AUDIO_CHANNELS").ok().and_then(|v| v.parse().ok()).filter(|c| (1..=8).contains(c)).unwrap_or(2);
+    let channels: u16 = std::env::var("XEL_AUDIO_CHANNELS").ok().and_then(|v| v.parse().ok()).filter(|c| (1..=8).contains(c)).unwrap_or(2);
     let mask: u32 = match channels {
         1 => 0x4,
         2 => 0x3,
@@ -586,7 +586,7 @@ extern "win64" fn start(this: usize) -> u32 {
     if !st.clock {
         st.clock = true;
         let w = Arc::downgrade(s);
-        std::thread::Builder::new().name("xcl-wasapi".into()).spawn(move || run_clock(w)).ok();
+        std::thread::Builder::new().name("xel-wasapi".into()).spawn(move || run_clock(w)).ok();
     }
     S_OK
 }
@@ -887,7 +887,7 @@ mod tests {
     #[test]
     fn a_title_plays_through_the_default_device() {
         // SAFETY: test-only; no audio device needed.
-        unsafe { std::env::set_var("XCL_NO_AUDIO", "1") };
+        unsafe { std::env::set_var("XEL_NO_AUDIO", "1") };
         let mut e = 0usize;
         assert_eq!(create_enumerator(iid(ENUMERATOR).as_ptr(), &mut e), S_OK);
         let mut dev = 0usize;

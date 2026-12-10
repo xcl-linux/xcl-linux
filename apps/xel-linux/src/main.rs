@@ -1,4 +1,4 @@
-//! `xcl-linux`: runs a title's PE natively; lists what its imports bind to.
+//! `xel-linux`: runs a title's PE natively; lists what its imports bind to.
 
 mod shaders;
 mod warm;
@@ -38,7 +38,7 @@ enum Command {
     /// Translates every shader of a title into the cache runs read.
     Warm(warm::Args),
     /// Says the GPU, its driver and how the title's memory would be shared
-    /// with it (`XCL_HOST_MEMORY`), without running a title.
+    /// with it (`XEL_HOST_MEMORY`), without running a title.
     GpuCheck {
         /// Also a small round trip through the GPU that way (binds pages
         /// as a run does).
@@ -104,19 +104,38 @@ fn census(paths: &[PathBuf], show_missing: bool) -> Result<()> {
 }
 
 /// Where a title's translated shaders are kept across runs:
-/// `XCL_SHADER_CACHE`, or `$XDG_CACHE_HOME/xcl-linux/<title>/shaders`.
+/// `XEL_SHADER_CACHE`, or `$XDG_CACHE_HOME/xel-linux/<title>/shaders`.
 pub(crate) fn shader_cache_dir(title: &str) -> PathBuf {
-    if let Some(d) = std::env::var_os("XCL_SHADER_CACHE") {
+    if let Some(d) = std::env::var_os("XEL_SHADER_CACHE") {
         return PathBuf::from(d);
     }
     let base = std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from).unwrap_or_else(|| {
         PathBuf::from(std::env::var_os("HOME").unwrap_or_else(|| "/tmp".into())).join(".cache")
     });
-    base.join("xcl-linux").join(title).join("shaders")
+    xl_nt::vfs::renamed(base.join("xel-linux"), base.join("xcl-linux")).join(title).join("shaders")
+}
+
+/// The project was called xcl-linux: every `XCL_*` setting still works,
+/// as the `XEL_*` of the same name when that is not set.
+fn take_old_settings() -> usize {
+    let old: Vec<(String, std::ffi::OsString)> = std::env::vars_os()
+        .filter_map(|(k, v)| Some((k.into_string().ok()?, v)))
+        .filter_map(|(k, v)| Some((format!("XEL_{}", k.strip_prefix("XCL_")?), v)))
+        .filter(|(k, _)| std::env::var_os(k).is_none())
+        .collect();
+    for (k, v) in &old {
+        // SAFETY: first thing in main, before any other thread exists.
+        unsafe { std::env::set_var(k, v) };
+    }
+    old.len()
 }
 
 fn main() -> Result<()> {
+    let old_settings = take_old_settings();
     xl_core::logging::init("warn");
+    if old_settings > 0 {
+        tracing::info!(old_settings, "XCL_* settings taken as XEL_* (the project's old name)");
+    }
     xl_crt::register();
     xl_hle::register();
     xl_net::register();
@@ -126,8 +145,8 @@ fn main() -> Result<()> {
             // A GPU but no way to share the title's memory with it: stop
             // here, not later in the title with no memory on the GPU.
             if let Some(e) = xl_hle::gpu_fatal() {
-                eprintln!("xcl-linux: error: {e}");
-                eprintln!("xcl-linux: XCL_HOST_MEMORY=udmabuf|host_pointer|auto chooses the way (see README)");
+                eprintln!("xel-linux: error: {e}");
+                eprintln!("xel-linux: XEL_HOST_MEMORY=udmabuf|host_pointer|auto chooses the way (see README)");
                 std::process::exit(2);
             }
             // The title's saves and storage live in its data folder (the

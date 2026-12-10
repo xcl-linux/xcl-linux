@@ -28,7 +28,7 @@ struct Batch {
     /// The staging fills handed to the worker threads ([`upload_later`]):
     /// all done before the batch is submitted ([`take`]).
     fills: std::sync::Arc<super::workers::Group>,
-    /// With `XCL_VK_PROFILE`, in its frame: the batch's GPU time.
+    /// With `XEL_VK_PROFILE`, in its frame: the batch's GPU time.
     marks: Option<(super::profile::Marks, u32)>,
     /// Bytes of staging its uploads took (the profile's label).
     bytes: u64,
@@ -41,7 +41,7 @@ const CHUNK: u64 = 32 << 20;
 /// Where in a chunk an upload starts (any texel block, any copy).
 const ALIGN: u64 = 256;
 
-/// Free staging chunks kept for reuse, at most: `XCL_VK_STAGING_KEEP_MB`
+/// Free staging chunks kept for reuse, at most: `XEL_VK_STAGING_KEEP_MB`
 /// (256 MiB; 64 in the low-memory mode, `crate::lowmem`) over [`CHUNK`].
 fn keep_chunks() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();

@@ -1,11 +1,11 @@
 //! A benchmark run, figured as VIctoria's (`victory-core/src/bench.rs`,
 //! `victory-gpu/src/bench.rs`), so the two can be set side by side:
-//! `XCL_BENCH=1` times the frames presented from the first one; after
-//! `XCL_BENCH_MINUTES` (5) the frame about to be presented is saved as
+//! `XEL_BENCH=1` times the frames presented from the first one; after
+//! `XEL_BENCH_MINUTES` (5) the frame about to be presented is saved as
 //! `screenshot.ppm` with the figures (`bench_stats.txt`, VIctoria's keys)
-//! and a frame rate a second (`timeline.tsv`) in `XCL_BENCH_DIR`, and the
-//! game ends. Getting into the world is the run script's (`XCL_AUTO_ENTER`,
-//! `XCL_SKIP_BINK`), as VIctoria's benchmark presses Enter and skips movies.
+//! and a frame rate a second (`timeline.tsv`) in `XEL_BENCH_DIR`, and the
+//! game ends. Getting into the world is the run script's (`XEL_AUTO_ENTER`,
+//! `XEL_SKIP_BINK`), as VIctoria's benchmark presses Enter and skips movies.
 
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -21,11 +21,11 @@ const SKIPPED_SECONDS: f64 = 60.0;
 
 pub(crate) fn running() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("XCL_BENCH").is_ok_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var("XEL_BENCH").is_ok_and(|v| v == "1"))
 }
 
 fn minutes() -> u64 {
-    std::env::var("XCL_BENCH_MINUTES").ok().and_then(|v| v.trim().parse().ok()).filter(|m| (1..=240).contains(m)).unwrap_or(5)
+    std::env::var("XEL_BENCH_MINUTES").ok().and_then(|v| v.trim().parse().ok()).filter(|m| (1..=240).contains(m)).unwrap_or(5)
 }
 
 #[derive(Default)]
@@ -147,7 +147,7 @@ pub(crate) fn presented(gpu: &Gpu, resource: This) {
 }
 
 fn finish(gpu: &Gpu, resource: This) -> ! {
-    let folder = PathBuf::from(std::env::var_os("XCL_BENCH_DIR").unwrap_or_else(|| ".".into()));
+    let folder = PathBuf::from(std::env::var_os("XEL_BENCH_DIR").unwrap_or_else(|| ".".into()));
     let _ = std::fs::create_dir_all(&folder);
     let mut text = String::new();
     match super::present::shot_whole(gpu, resource, &folder.join("screenshot.ppm")) {

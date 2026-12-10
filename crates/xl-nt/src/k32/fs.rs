@@ -37,10 +37,10 @@ pub struct Opened {
 pub fn open_fd(path: &str, read: bool, write: bool, disposition: u32) -> Result<Opened, u32> {
     let r = open_fd_inner(path, read, write, disposition);
     static LOG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *LOG.get_or_init(|| std::env::var_os("XCL_LOG_FILES").is_some()) {
+    if *LOG.get_or_init(|| std::env::var_os("XEL_LOG_FILES").is_some()) {
         match &r {
-            Ok(o) => eprintln!("xcl-linux: open {path} (r{} w{} d{disposition}) -> {}", read as u8, write as u8, o.path),
-            Err(e) => eprintln!("xcl-linux: open {path} (r{} w{} d{disposition}) failed: {e}", read as u8, write as u8),
+            Ok(o) => eprintln!("xel-linux: open {path} (r{} w{} d{disposition}) -> {}", read as u8, write as u8, o.path),
+            Err(e) => eprintln!("xel-linux: open {path} (r{} w{} d{disposition}) failed: {e}", read as u8, write as u8),
         }
     }
     r

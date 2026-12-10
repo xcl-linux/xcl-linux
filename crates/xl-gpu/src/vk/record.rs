@@ -179,13 +179,13 @@ struct Slot {
 }
 
 /// Submissions in flight at most: the title records the next while the GPU
-/// runs the last ones (`XCL_VK_SYNC=1`: each is waited for, as before;
-/// `XCL_VK_IN_FLIGHT=<n>` sets how many). With ~210 submissions a frame,
+/// runs the last ones (`XEL_VK_SYNC=1`: each is waited for, as before;
+/// `XEL_VK_IN_FLIGHT=<n>` sets how many). With ~210 submissions a frame,
 /// 3 made the CPU wait for the GPU most of the time; 16 took the world
 /// scene from 134 to 125 ms a frame (runs 55, 56).
 fn in_flight() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *N.get_or_init(|| std::env::var("XCL_VK_IN_FLIGHT").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(16).clamp(1, 64))
+    *N.get_or_init(|| std::env::var("XEL_VK_IN_FLIGHT").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(16).clamp(1, 64))
 }
 
 struct Runner {
@@ -238,10 +238,10 @@ impl Drop for Unsubmitted {
 
 /// Whether a submission is being recorded and not yet submitted: what its
 /// commands use must live until it has run, and [`submitted`] does not
-/// count it yet (`XCL_VK_GONE_OLD=1`: never, as before).
+/// count it yet (`XEL_VK_GONE_OLD=1`: never, as before).
 pub(crate) fn recording() -> bool {
     static OLD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    !*OLD.get_or_init(|| std::env::var_os("XCL_VK_GONE_OLD").is_some_and(|v| v == "1")) && RECORDING.load(std::sync::atomic::Ordering::Acquire) != 0
+    !*OLD.get_or_init(|| std::env::var_os("XEL_VK_GONE_OLD").is_some_and(|v| v == "1")) && RECORDING.load(std::sync::atomic::Ordering::Acquire) != 0
 }
 
 /// The timeline value of the last submission of title work: once
@@ -268,7 +268,7 @@ pub(crate) fn wait_for(gpu: &Gpu, value: u64) {
     // SAFETY: our semaphore.
     let waited = unsafe { gpu.device.wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&sems).values(&values), 10_000_000_000) };
     if let Err(e) = waited {
-        eprintln!("xcl-linux: vulkan: {e} in a submission of frame {} (XCL_VK_EACH=<frame> names the draw)", crate::queue::frames_now());
+        eprintln!("xel-linux: vulkan: {e} in a submission of frame {} (XEL_VK_EACH=<frame> names the draw)", crate::queue::frames_now());
         std::process::exit(3);
     }
 }
@@ -291,7 +291,7 @@ fn runner(gpu: &Gpu) -> Result<Runner> {
         };
         let mut slots = Vec::with_capacity(n);
         for (i, cb) in cbs.into_iter().enumerate() {
-            // `XCL_VK_RING=card` (an experiment): in the card's memory.
+            // `XEL_VK_RING=card` (an experiment): in the card's memory.
             let buffer = gpu.host_buffer_in(
                 16 << 20,
                 vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS
@@ -301,7 +301,7 @@ fn runner(gpu: &Gpu) -> Result<Runner> {
                     | vk::BufferUsageFlags::INDEX_BUFFER
                     | vk::BufferUsageFlags::VERTEX_BUFFER
                     | vk::BufferUsageFlags::TRANSFER_DST,
-                std::env::var("XCL_VK_RING").is_ok_and(|v| v == "card"),
+                std::env::var("XEL_VK_RING").is_ok_and(|v| v == "card"),
             )?;
             let address = d.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer.buffer));
             slots.push(Slot { cb, query: 2 * i as u32, ring: Ring { buffer, address, used: 0 }, value: 0 });
@@ -366,7 +366,7 @@ pub(crate) enum Work {
 /// barriers (D3D12 asks a title for one between dependent dispatches, and
 /// those are replayed); a change of kind, and every copy, write or clear,
 /// gets one, as titles leave those to the driver. `full`
-/// (`XCL_VK_BARRIERS=full`): before everything, as before.
+/// (`XEL_VK_BARRIERS=full`): before everything, as before.
 pub(crate) fn needs_barrier(full: bool, last: Work, next: Work) -> bool {
     match (last, next) {
         (Work::None, _) => false,
@@ -378,7 +378,7 @@ pub(crate) fn needs_barrier(full: bool, last: Work, next: Work) -> bool {
 
 fn full_barriers() -> bool {
     static FULL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *FULL.get_or_init(|| std::env::var("XCL_VK_BARRIERS").is_ok_and(|v| v == "full"))
+    *FULL.get_or_init(|| std::env::var("XEL_VK_BARRIERS").is_ok_and(|v| v == "full"))
 }
 
 thread_local! {
@@ -391,7 +391,7 @@ thread_local! {
 /// ([`super::pipes::same_push`]), so heap sets 0-8 stay bound across
 /// pipelines and only the static samplers' set 9 follows the pipeline.
 /// Rebinding everything at each draw (9,200 heap binds a frame) was most of
-/// the recording time. `XCL_VK_REBIND=1`: all of it at each draw again.
+/// the recording time. `XEL_VK_REBIND=1`: all of it at each draw again.
 #[derive(Default)]
 struct Sent {
     /// The descriptor buffers bound (resources, samplers).
@@ -406,16 +406,16 @@ struct Sent {
 
 fn rebind_all() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("XCL_VK_REBIND").is_ok_and(|v| v == "1") || !super::pipes::same_push())
+    *ON.get_or_init(|| std::env::var("XEL_VK_REBIND").is_ok_and(|v| v == "1") || !super::pipes::same_push())
 }
 
 /// Whether draws and dispatches of the pipeline named `name` are left out
-/// (`XCL_VK_SKIP_PIPE=<name prefix>,...`: diagnostics).
+/// (`XEL_VK_SKIP_PIPE=<name prefix>,...`: diagnostics).
 /// Names are matched as the profile gives them (`compute:<hash>`,
 /// `vertex:<hash>+pixel:<hash>`): any listed piece found in it.
 fn skipped(pipeline: usize) -> bool {
     static SKIP: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
-    let skip = SKIP.get_or_init(|| std::env::var("XCL_VK_SKIP_PIPE").map(|v| v.split(',').filter(|p| !p.is_empty()).map(str::to_owned).collect()).unwrap_or_default());
+    let skip = SKIP.get_or_init(|| std::env::var("XEL_VK_SKIP_PIPE").map(|v| v.split(',').filter(|p| !p.is_empty()).map(str::to_owned).collect()).unwrap_or_default());
     let live = live_skip();
     if (skip.is_empty() && live.is_empty()) || pipeline == 0 {
         return false;
@@ -426,18 +426,18 @@ fn skipped(pipeline: usize) -> bool {
 
 /// Submissions the CPU waits for the GPU to run, each as it is made
 /// (diagnostics: which work the title's or our CPU side reads too early).
-/// `XCL_VK_SYNC_ON=<part>,...` and, with `XCL_CONTROL=<dir>`, the file
+/// `XEL_VK_SYNC_ON=<part>,...` and, with `XEL_CONTROL=<dir>`, the file
 /// `<dir>/sync` (read again when it changes): parts of pipeline names as
 /// the profile gives them (`compute:<hash>`, `pixel:<hash>`, a bare hash
 /// prefix; `compute:` is every dispatch), and the words `all` (every
-/// submission, as `XCL_VK_SYNC=1`), `copies` (submissions whose copies
+/// submission, as `XEL_VK_SYNC=1`), `copies` (submissions whose copies
 /// and readbacks write title memory), `waits` (the part of a queue's
 /// lists before a value wait not met) and `frame` (everything submitted,
 /// once at each present: [`sync_frame`]).
 fn sync_on() -> Arc<Vec<String>> {
     static ENV: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
     static AT: Mutex<Option<(std::time::Instant, Option<std::time::SystemTime>, Arc<Vec<String>>)>> = Mutex::new(None);
-    let env = ENV.get_or_init(|| sync_parts(&std::env::var("XCL_VK_SYNC_ON").unwrap_or_default()));
+    let env = ENV.get_or_init(|| sync_parts(&std::env::var("XEL_VK_SYNC_ON").unwrap_or_default()));
     let dir = control_dir();
     let mut g = AT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let now = std::time::Instant::now();
@@ -500,32 +500,32 @@ fn readback_range(address: u64, shape: (u32, u32, u32, u32, u32)) -> (u64, u64) 
 }
 
 /// The environment as the replay reads it for each draw and dispatch
-/// (`XCL_CONTROL`, `XCL_VK_DRAWS`): read once. Four lookups a command
+/// (`XEL_CONTROL`, `XEL_VK_DRAWS`): read once. Four lookups a command
 /// (some 3,000 commands a frame) took the environment's lock and walked
-/// it each time. `XCL_VK_ENV_ONCE=0`: looked up each time, as before.
+/// it each time. `XEL_VK_ENV_ONCE=0`: looked up each time, as before.
 fn env_once(name: &'static str, cell: &'static std::sync::OnceLock<Option<std::ffi::OsString>>) -> Option<&'static std::ffi::OsStr> {
     static ONCE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*ONCE.get_or_init(|| std::env::var("XCL_VK_ENV_ONCE").map_or(true, |v| v.trim() != "0")) {
+    if !*ONCE.get_or_init(|| std::env::var("XEL_VK_ENV_ONCE").map_or(true, |v| v.trim() != "0")) {
         // (Leaked: only with the switch, for comparing.)
         return std::env::var_os(name).map(|v| &*Box::leak(v.into_boxed_os_str()));
     }
     cell.get_or_init(|| std::env::var_os(name)).as_deref()
 }
 
-/// `XCL_CONTROL`'s folder ([`env_once`]).
+/// `XEL_CONTROL`'s folder ([`env_once`]).
 fn control_dir() -> Option<&'static std::ffi::OsStr> {
     static DIR: std::sync::OnceLock<Option<std::ffi::OsString>> = std::sync::OnceLock::new();
-    env_once("XCL_CONTROL", &DIR)
+    env_once("XEL_CONTROL", &DIR)
 }
 
-/// Whether `XCL_VK_DRAWS` is set ([`env_once`]).
+/// Whether `XEL_VK_DRAWS` is set ([`env_once`]).
 fn draws_logged() -> bool {
     static SET: std::sync::OnceLock<Option<std::ffi::OsString>> = std::sync::OnceLock::new();
-    env_once("XCL_VK_DRAWS", &SET).is_some()
+    env_once("XEL_VK_DRAWS", &SET).is_some()
 }
 
-/// `XCL_CONTROL=<dir>`, the file `<dir>/skip`: pipeline name parts, one
-/// per line or comma-separated, skipped like `XCL_VK_SKIP_PIPE` while the
+/// `XEL_CONTROL=<dir>`, the file `<dir>/skip`: pipeline name parts, one
+/// per line or comma-separated, skipped like `XEL_VK_SKIP_PIPE` while the
 /// file says so (read again when it changes; diagnostics).
 fn live_skip() -> Arc<Vec<String>> {
     static AT: Mutex<Option<(std::time::Instant, Option<std::time::SystemTime>, Arc<Vec<String>>)>> = Mutex::new(None);
@@ -562,7 +562,7 @@ fn live_skip() -> Arc<Vec<String>> {
     list
 }
 
-/// `XCL_CONTROL=<dir>`: a file `<dir>/<name>` asks for something in a coming
+/// `XEL_CONTROL=<dir>`: a file `<dir>/<name>` asks for something in a coming
 /// frame. Its first sight picks the frame (two on from now) and takes the
 /// file away; the call gives its text while that frame is recorded.
 /// A `snap` request has taken its picture (for `wait`).
@@ -615,7 +615,7 @@ fn live_ask(name: &'static str) -> Option<(u64, String)> {
     None
 }
 
-/// `XCL_CONTROL=<dir>`, the file `<dir>/list`: every draw and dispatch of a
+/// `XEL_CONTROL=<dir>`, the file `<dir>/list`: every draw and dispatch of a
 /// coming frame, in order, with what it writes, into `<dir>/list-<frame>.txt`.
 fn live_list(line: impl FnOnce() -> String) {
     let Some((frame, _)) = live_ask("list") else { return };
@@ -629,10 +629,10 @@ fn live_list(line: impl FnOnce() -> String) {
 }
 
 /// Logs a pipeline left out because it is not made yet, once per pipeline,
-/// with the frame (`XCL_VK_LEFT_OUT=1`: diagnostics).
+/// with the frame (`XEL_VK_LEFT_OUT=1`: diagnostics).
 fn left_out(pipeline: usize) {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var("XCL_VK_LEFT_OUT").is_ok_and(|v| v == "1")) {
+    if !*ON.get_or_init(|| std::env::var("XEL_VK_LEFT_OUT").is_ok_and(|v| v == "1")) {
         return;
     }
     static SEEN: Mutex<BTreeSet<usize>> = Mutex::new(BTreeSet::new());
@@ -856,7 +856,7 @@ fn texture_regions(
         .collect()
 }
 
-/// `XCL_VK_EACH`: each draw and dispatch submitted and waited for alone.
+/// `XEL_VK_EACH`: each draw and dispatch submitted and waited for alone.
 /// The buffer the patched culling shaders (`xl_shader::emit::write_pages`)
 /// mark the 64 KiB pages they write in: one bit a page. Nothing reads it
 /// here (textures are reloaded by fingerprint), but the shaders need it.
@@ -877,12 +877,12 @@ fn faults_mapped(gpu: &Gpu) -> (u64, usize) {
     *SINK.get_or_init(|| heaps::scratch_mapped(gpu, u64::from(xl_shader::emit::MEMORY_FAULTS) * 4))
 }
 
-/// `XCL_VK_FAULTS=1`: the title pages shaders reached by address and found
+/// `XEL_VK_FAULTS=1`: the title pages shaders reached by address and found
 /// no copy of (their loads read zeros, their stores were dropped), each
 /// logged once with the frame, after the work that hit them has run.
 fn faults_log(gpu: &Gpu, what: &str) {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var("XCL_VK_FAULTS").is_ok_and(|v| v == "1")) {
+    if !*ON.get_or_init(|| std::env::var("XEL_VK_FAULTS").is_ok_and(|v| v == "1")) {
         return;
     }
     static SEEN: std::sync::Mutex<BTreeSet<u32>> = std::sync::Mutex::new(BTreeSet::new());
@@ -964,11 +964,11 @@ pub(crate) struct ClampJob {
 /// clamped on their own ([`record_clamp`]).
 const BATCH_RECORDS: u32 = 64;
 
-/// `XCL_VK_CLAMP_BATCH=0`: each command of a run clamped by a pass of its
+/// `XEL_VK_CLAMP_BATCH=0`: each command of a run clamped by a pass of its
 /// own, as before.
 fn clamp_batch() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("XCL_VK_CLAMP_BATCH").map_or(true, |v| v != "0"))
+    *ON.get_or_init(|| std::env::var("XEL_VK_CLAMP_BATCH").map_or(true, |v| v != "0"))
 }
 
 /// Records one pass of the batch program over the `n` jobs at GPU address
@@ -1010,16 +1010,16 @@ fn clamp_program(gpu: &Gpu, bytes: &[u8]) -> Option<(vk::Pipeline, vk::PipelineL
     }
 }
 
-/// `XCL_VK_EACH=<frame>`: from that presented frame on (`1`: from the
+/// `XEL_VK_EACH=<frame>`: from that presented frame on (`1`: from the
 /// start), each draw and dispatch is submitted and waited for alone.
-/// `XCL_VK_INDIRECT_LOG=<frame>:<hash>,<hash>...`: from that frame, the
+/// `XEL_VK_INDIRECT_LOG=<frame>:<hash>,<hash>...`: from that frame, the
 /// group counts of the first 30 indirect dispatches of those pipelines are
 /// logged (each run alone to read them).
 fn indirect_logged(name: &str) -> bool {
     static WANT: std::sync::OnceLock<Option<(u64, Vec<String>)>> = std::sync::OnceLock::new();
     static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let Some((frame, names)) = WANT.get_or_init(|| {
-        let v = std::env::var("XCL_VK_INDIRECT_LOG").ok()?;
+        let v = std::env::var("XEL_VK_INDIRECT_LOG").ok()?;
         let (f, n) = v.split_once(':')?;
         Some((f.trim().parse().ok()?, n.split(',').map(|x| x.trim().to_string()).collect()))
     }) else {
@@ -1032,7 +1032,7 @@ fn indirect_logged(name: &str) -> bool {
 
 fn each() -> bool {
     static FROM: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    let from = *FROM.get_or_init(|| std::env::var("XCL_VK_EACH").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(u64::MAX));
+    let from = *FROM.get_or_init(|| std::env::var("XEL_VK_EACH").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(u64::MAX));
     from != u64::MAX && crate::queue::frames_now() >= from
 }
 
@@ -1263,13 +1263,13 @@ impl Replay<'_> {
     }
 
     /// Submits what is recorded, waits for it and begins anew; logs and
-    /// panics if the device was lost (`XCL_VK_EACH`).
-    /// `XCL_VK_WRITER=<frame>:<W>x<H>:<format>` (format as Vulkan's Debug
+    /// panics if the device was lost (`XEL_VK_EACH`).
+    /// `XEL_VK_WRITER=<frame>:<W>x<H>:<format>` (format as Vulkan's Debug
     /// name, e.g. `R16_SFLOAT`): in that frame, after each draw and dispatch,
     /// the work so far is run and every image of that size and format read
     /// back; one that changed is logged with the command and pipeline that
     /// changed it, and a picture of it after that command saved in
-    /// `XCL_VK_SHOT`'s folder (`w<frame>-<n>-<image>.ppm`).
+    /// `XEL_VK_SHOT`'s folder (`w<frame>-<n>-<image>.ppm`).
     fn watch(&mut self, what: impl FnOnce() -> String) -> bool {
         struct Want {
             frame: u64,
@@ -1283,7 +1283,7 @@ impl Replay<'_> {
         static SEEN: Mutex<Option<HashMap<u64, u64>>> = Mutex::new(None);
         static STEP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let want = WANT.get_or_init(|| {
-            let v = std::env::var("XCL_VK_WRITER").ok()?;
+            let v = std::env::var("XEL_VK_WRITER").ok()?;
             let mut it = v.split(':');
             let frame = it.next()?.trim().parse().ok()?;
             let (w, h) = it.next()?.split_once('x')?;
@@ -1343,10 +1343,10 @@ impl Replay<'_> {
             self.flush("a watched command");
         }
         let what = what();
-        if std::env::var_os("XCL_VK_WRITER_LOG").is_some() {
+        if std::env::var_os("XEL_VK_WRITER_LOG").is_some() {
             tracing::warn!(frame, index, "vulkan: watched command {what}");
         }
-        let dir = std::env::var("XCL_VK_SHOT").unwrap_or_else(|_| ".".into());
+        let dir = std::env::var("XEL_VK_SHOT").unwrap_or_else(|_| ".".into());
         use xl_vk::ash::vk::Handle;
         for i in super::images::all_of_resources() {
             if (i.extent.width, i.extent.height) != want.extent || format!("{:?}", i.format) != want.format || i.kind != vk::ImageType::TYPE_2D {
@@ -1359,7 +1359,7 @@ impl Replay<'_> {
                 let n = STEP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let path = std::path::Path::new(&dir).join(format!("w{frame}-{n:05}-{key:x}.ppm"));
                 let _ = std::fs::write(&path, pixels);
-                if std::env::var_os("XCL_VK_RAW").is_some()
+                if std::env::var_os("XEL_VK_RAW").is_some()
                     && let Ok(raw) = super::present::raw_bytes(self.gpu, &i)
                 {
                     let _ = std::fs::write(path.with_extension("bin"), raw);
@@ -1404,7 +1404,7 @@ impl Replay<'_> {
             let _ = d.reset_fences(&[self.fence]);
             faults_log(self.gpu, what);
             if let Err(e) = waited {
-                eprintln!("xcl-linux: vulkan: {e} after {what}");
+                eprintln!("xel-linux: vulkan: {e} after {what}");
                 std::process::exit(3);
             }
             let _ = d.reset_command_buffer(self.cb, vk::CommandBufferResetFlags::empty());
@@ -1708,7 +1708,7 @@ impl Replay<'_> {
                 }
             }
         }
-        if each() && std::env::var_os("XCL_VK_PIPES").is_some() {
+        if each() && std::env::var_os("XEL_VK_PIPES").is_some() {
             let words: Vec<String> = bytes.chunks(4).map(|c| format!("{:x}", u32::from_le_bytes([c[0], c[1], c[2], c[3]]))).collect();
             let mut views = Vec::new();
             for (slot, &t) in &roots.tables {
@@ -1744,9 +1744,9 @@ impl Replay<'_> {
                 // (`dword` counts dwords of the table: `32 * dword` named the
                 // view eight times as far in, so a tracer walked whatever
                 // buffer lay there, or address 0, and every ray missed.)
-                // (`XCL_VK_STRUCTURE_FIX=0`: as before, for comparing.)
+                // (`XEL_VK_STRUCTURE_FIX=0`: as before, for comparing.)
                 static OLD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-                let a = if *OLD.get_or_init(|| std::env::var_os("XCL_VK_STRUCTURE_FIX").is_some_and(|v| v == "0")) {
+                let a = if *OLD.get_or_init(|| std::env::var_os("XEL_VK_STRUCTURE_FIX").is_some_and(|v| v == "0")) {
                     crate::descriptor::view(table + 32 * u64::from(dword)).as_ref().and_then(heaps::buffer_view).map_or(0, |b| b.address)
                 } else {
                     if table == 0 { None } else { crate::descriptor::view(heaps::table_view_handle(table, dword)) }
@@ -1915,9 +1915,9 @@ impl Replay<'_> {
         let targets = (!compute).then(|| super::pipes::Targets { rects: self.topology == 17, ..self.formats.clone() });
         // Left out until it is made (a wait for each new compute pipeline
         // held the frames for seconds, and the title's watchdog ended it);
-        // `XCL_VK_PIPE_WAIT_MS` lets dispatches wait that long once.
+        // `XEL_VK_PIPE_WAIT_MS` lets dispatches wait that long once.
         static WAIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-        let ms = *WAIT.get_or_init(|| std::env::var("XCL_VK_PIPE_WAIT_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(0));
+        let ms = *WAIT.get_or_init(|| std::env::var("XEL_VK_PIPE_WAIT_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(0));
         let wait = if compute { std::time::Duration::from_millis(ms) } else { std::time::Duration::ZERO };
         let made = crate::pipeline::vk_pipe(self.pipeline as This, targets.as_ref(), wait);
         if made.is_none() {
@@ -1926,14 +1926,14 @@ impl Replay<'_> {
         made
     }
 
-    /// `XCL_VK_DESC_LOG=<frame>:<name prefix>`: the first slots of each
-    /// root table (`XCL_VK_DESC_LOG_SLOTS`) of that pipeline's first dispatches from that
+    /// `XEL_VK_DESC_LOG=<frame>:<name prefix>`: the first slots of each
+    /// root table (`XEL_VK_DESC_LOG_SLOTS`) of that pipeline's first dispatches from that
     /// frame (diagnostics): the title's view and our image of it.
     fn desc_log(&self, name: &str, compute: bool) {
         static WANT: std::sync::OnceLock<Option<(u64, String)>> = std::sync::OnceLock::new();
         static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let Some((frame, want)) = WANT.get_or_init(|| {
-            let v = std::env::var("XCL_VK_DESC_LOG").ok()?;
+            let v = std::env::var("XEL_VK_DESC_LOG").ok()?;
             let (f, n) = v.split_once(':')?;
             Some((f.trim().parse().ok()?, n.trim().to_string()))
         }) else {
@@ -1943,8 +1943,8 @@ impl Replay<'_> {
             return;
         }
         let roots = if compute { &self.compute } else { &self.graphics };
-        // `XCL_VK_DESC_LOG_SLOTS=<n>`: slots of each table (40).
-        let reach: u64 = std::env::var("XCL_VK_DESC_LOG_SLOTS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(40);
+        // `XEL_VK_DESC_LOG_SLOTS=<n>`: slots of each table (40).
+        let reach: u64 = std::env::var("XEL_VK_DESC_LOG_SLOTS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(40);
         for (slot, table) in &roots.tables {
             for k in 0..reach {
                 let at = table + 32 * k;
@@ -2011,14 +2011,14 @@ impl Replay<'_> {
         out.join(" ")
     }
 
-    /// `XCL_VK_WRITERS=<frame>:<W>x<H>:<FORMAT>`: in that frame, each draw
+    /// `XEL_VK_WRITERS=<frame>:<W>x<H>:<FORMAT>`: in that frame, each draw
     /// or dispatch that writes an image of that size and format (a render
     /// target, or unordered access in a compute table's first 16 slots),
     /// in order, with the image (diagnostics).
     fn writers_log(&self, name: &str, compute: bool) {
         static WANT: std::sync::OnceLock<Option<(u64, (u32, u32), String)>> = std::sync::OnceLock::new();
         let Some((frame, extent, format)) = WANT.get_or_init(|| {
-            let v = std::env::var("XCL_VK_WRITERS").ok()?;
+            let v = std::env::var("XEL_VK_WRITERS").ok()?;
             let mut it = v.split(':');
             let f = it.next()?.trim().parse().ok()?;
             let (w, h) = it.next()?.split_once('x')?;
@@ -2058,18 +2058,18 @@ impl Replay<'_> {
         }
     }
 
-    /// `XCL_VK_SNAP=<frame>:<pipeline name prefix>[,<prefix>...]`: in that
+    /// `XEL_VK_SNAP=<frame>:<pipeline name prefix>[,<prefix>...]`: in that
     /// frame, after each draw or dispatch of a named pipeline, every 2D image
     /// its tables (the first 32 slots) or its render targets show, saved full
     /// size as `s<frame>-<n>-<pipeline>-<image>-<W>x<H>-<format>.ppm` beside
     /// the shots, with the raw texels as `.bin` (diagnostics).
-    /// `XCL_VK_SNAP_ROOT=<frame>:<name prefix>:<bytes>`: the title memory
+    /// `XEL_VK_SNAP_ROOT=<frame>:<name prefix>:<bytes>`: the title memory
     /// at each compute root view of matching dispatches, before and after.
     fn snap_roots(&mut self, name: &str, when: &str) {
         static WANT: std::sync::OnceLock<Option<(u64, String, usize)>> = std::sync::OnceLock::new();
         static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let Some((frame, prefix, bytes)) = WANT.get_or_init(|| {
-            let v = std::env::var("XCL_VK_SNAP_ROOT").ok()?;
+            let v = std::env::var("XEL_VK_SNAP_ROOT").ok()?;
             let mut it = v.splitn(3, ':');
             Some((it.next()?.parse().ok()?, it.next()?.to_string(), it.next()?.parse().ok()?))
         }) else {
@@ -2080,7 +2080,7 @@ impl Replay<'_> {
         }
         self.flush("a root snap");
         let n = if when == "pre" { N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) } else { N.load(std::sync::atomic::Ordering::Relaxed).saturating_sub(1) };
-        let dir = std::env::var("XCL_VK_SHOT").unwrap_or_else(|_| ".".into());
+        let dir = std::env::var("XEL_VK_SHOT").unwrap_or_else(|_| ".".into());
         let Ok(f) = std::fs::File::open("/proc/self/mem") else { return };
         let mut views: Vec<(u32, u64)> = self.compute.views.iter().map(|(k, v)| (*k, *v)).collect();
         views.sort();
@@ -2096,12 +2096,12 @@ impl Replay<'_> {
     }
 
     fn snap(&mut self, name: &str, compute: bool) {
-        // `XCL_VK_WATCH_MEM=<hex>:<frame>:<bytes>`: that memory checked after
+        // `XEL_VK_WATCH_MEM=<hex>:<frame>:<bytes>`: that memory checked after
         // every compute command of that frame, the commands changing it logged.
         static WMEM: std::sync::OnceLock<Option<(u64, u64, usize)>> = std::sync::OnceLock::new();
         static WLAST: std::sync::Mutex<Vec<u8>> = std::sync::Mutex::new(Vec::new());
         if let Some((at, fr, len)) = *WMEM.get_or_init(|| {
-            let v = std::env::var("XCL_VK_WATCH_MEM").ok()?;
+            let v = std::env::var("XEL_VK_WATCH_MEM").ok()?;
             let mut it = v.split(':');
             Some((u64::from_str_radix(it.next()?.trim_start_matches("0x"), 16).ok()?, it.next()?.parse().ok()?, it.next()?.parse().ok()?))
         }) && compute && crate::queue::frames_now() == fr
@@ -2120,13 +2120,13 @@ impl Replay<'_> {
                 }
             }
         }
-        // `XCL_VK_WATCH_AT=<hex>[:<from frame>]`: the header and root node of
+        // `XEL_VK_WATCH_AT=<hex>[:<from frame>]`: the header and root node of
         // the ray-tracing structure there, checked after every command from
         // that frame on (a flush each), logged where they change.
         static WATCH: std::sync::OnceLock<Option<(u64, u64)>> = std::sync::OnceLock::new();
         static LAST: std::sync::Mutex<Vec<u8>> = std::sync::Mutex::new(Vec::new());
         if let Some((at, from)) = *WATCH.get_or_init(|| {
-            let v = std::env::var("XCL_VK_WATCH_AT").ok()?;
+            let v = std::env::var("XEL_VK_WATCH_AT").ok()?;
             let (a, f) = v.split_once(':').unwrap_or((v.as_str(), "0"));
             Some((u64::from_str_radix(a.trim_start_matches("0x"), 16).ok()?, f.parse().ok()?))
         }) && compute && crate::queue::frames_now() >= from
@@ -2149,17 +2149,17 @@ impl Replay<'_> {
         self.snap_images(name, compute);
     }
 
-    /// Snapshots a command's images when `XCL_VK_SNAP` or the control file
+    /// Snapshots a command's images when `XEL_VK_SNAP` or the control file
     /// `snap` (`<prefix>,... [WxH]`) asks for this frame.
     fn snap_images(&mut self, name: &str, compute: bool) {
         static WANT: std::sync::OnceLock<Option<(u64, Vec<String>)>> = std::sync::OnceLock::new();
         static STEP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let fixed = WANT.get_or_init(|| {
-            let v = std::env::var("XCL_VK_SNAP").ok()?;
+            let v = std::env::var("XEL_VK_SNAP").ok()?;
             let (f, n) = v.split_once(':')?;
             Some((f.trim().parse().ok()?, n.split(',').map(|s| s.trim().to_string()).collect()))
         });
-        let mut size = std::env::var("XCL_VK_SNAP_SIZE").ok().map(|v| v.trim().to_string());
+        let mut size = std::env::var("XEL_VK_SNAP_SIZE").ok().map(|v| v.trim().to_string());
         let mut slots: Option<u64> = None;
         // `fmt=<F>[,<F>...]`: only images of those formats (`R16G16B16A16_SFLOAT`)
         let mut formats: Vec<String> = Vec::new();
@@ -2212,17 +2212,17 @@ impl Replay<'_> {
         let mut seen = BTreeSet::new();
         let mut images = Vec::new();
         let roots = if compute { &self.compute } else { &self.graphics };
-        let reach: u64 = slots.or_else(|| std::env::var("XCL_VK_SNAP_SLOTS").ok().and_then(|v| v.trim().parse().ok())).unwrap_or(32);
-        // `XCL_VK_SNAP_BUF=<bytes>[,<bytes>...]`: buffer views of those sizes
+        let reach: u64 = slots.or_else(|| std::env::var("XEL_VK_SNAP_SLOTS").ok().and_then(|v| v.trim().parse().ok())).unwrap_or(32);
+        // `XEL_VK_SNAP_BUF=<bytes>[,<bytes>...]`: buffer views of those sizes
         // too, their bytes as they stand after the command.
-        let buf_sizes: Vec<u64> = std::env::var("XCL_VK_SNAP_BUF").unwrap_or_default().split(',').filter_map(|v| v.trim().parse().ok()).collect();
+        let buf_sizes: Vec<u64> = std::env::var("XEL_VK_SNAP_BUF").unwrap_or_default().split(',').filter_map(|v| v.trim().parse().ok()).collect();
         let mut buffers: Vec<(u64, u64, u64, bool)> = Vec::new();
         let all_tables: Vec<(u32, u64)> = roots.tables.iter().map(|(s, t)| (*s, *t)).collect();
         for (slot, table) in &roots.tables {
             for k in 0..reach {
                 if let Some(v) = crate::descriptor::view(table + 32 * k)
                     && let Some(b) = super::heaps::buffer_view(&v)
-                    && (buf_sizes.contains(&b.bytes) || (std::env::var("XCL_VK_SNAP_BUF").is_ok_and(|v| v == "all") && b.bytes <= 64 << 20))
+                    && (buf_sizes.contains(&b.bytes) || (std::env::var("XEL_VK_SNAP_BUF").is_ok_and(|v| v == "all") && b.bytes <= 64 << 20))
                     && !buffers.iter().any(|x| x.0 == b.address)
                 {
                     buffers.push((b.address, b.bytes, u64::from(*slot) * 1000 + k, b.unordered));
@@ -2242,7 +2242,7 @@ impl Replay<'_> {
                     _ => None,
                 };
                 if let Some((how, i)) = found
-                    && (i.kind == vk::ImageType::TYPE_2D || i.kind == vk::ImageType::TYPE_3D && std::env::var("XCL_VK_SNAP_3D").is_ok_and(|v| v == "1"))
+                    && (i.kind == vk::ImageType::TYPE_2D || i.kind == vk::ImageType::TYPE_3D && std::env::var("XEL_VK_SNAP_3D").is_ok_and(|v| v == "1"))
                     && seen.insert(i.image.as_raw())
                 {
                     images.push((format!("{how}{slot}.{k}"), i));
@@ -2258,7 +2258,7 @@ impl Replay<'_> {
                 }
             }
         }
-        // `XCL_VK_SNAP_SIZE=<W>x<H>`: only images of that size.
+        // `XEL_VK_SNAP_SIZE=<W>x<H>`: only images of that size.
         if let Some(v) = &size {
             images.retain(|(_, i)| format!("{}x{}", i.extent.width, i.extent.height) == *v);
         }
@@ -2267,7 +2267,7 @@ impl Replay<'_> {
         }
         self.flush("a snapped command");
         let n = STEP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let dir = std::env::var("XCL_VK_SHOT").unwrap_or_else(|_| ".".into());
+        let dir = std::env::var("XEL_VK_SHOT").unwrap_or_else(|_| ".".into());
         let short = &name[..name.len().min(8)];
         // A depth image's twins too (what shaders read and wrote).
         let mut images = images;
@@ -2283,8 +2283,8 @@ impl Replay<'_> {
             let path = std::path::Path::new(&dir).join(format!("s{frame}-{n:03}-{short}-{how}-{:x}-{w}x{h}{dd}-{:?}.ppm", i.image.as_raw(), i.format));
             let (va, written, fed) = i.where_from();
             tracing::warn!(frame, step = n, pipe = %short, how = %how, image = format_args!("{:x}", i.image.as_raw()), address = ?va.map(|a| format!("{a:#x}")), written, fed, "vulkan: snapped image");
-            // `XCL_VK_SNAP_PPM=0`: the raw bytes only (a long trace stays under the title's watchdog)
-            if !std::env::var("XCL_VK_SNAP_PPM").is_ok_and(|v| v == "0")
+            // `XEL_VK_SNAP_PPM=0`: the raw bytes only (a long trace stays under the title's watchdog)
+            if !std::env::var("XEL_VK_SNAP_PPM").is_ok_and(|v| v == "0")
                 && i.kind == vk::ImageType::TYPE_2D
                 && let Ok(b) = super::present::shot_bytes(self.gpu, &i, w, h, 0, 0)
             {
@@ -2294,8 +2294,8 @@ impl Replay<'_> {
                 let _ = std::fs::write(path.with_extension("bin"), raw);
             }
         }
-        // `XCL_VK_SNAP_CBV=1`: every constant buffer view's bytes too.
-        if std::env::var("XCL_VK_SNAP_CBV").is_ok_and(|v| v == "1") {
+        // `XEL_VK_SNAP_CBV=1`: every constant buffer view's bytes too.
+        if std::env::var("XEL_VK_SNAP_CBV").is_ok_and(|v| v == "1") {
             for &(slot, table) in &all_tables {
                 for k in 0..reach {
                     let Some(crate::descriptor::View::Constant(address, size)) = crate::descriptor::view(table + 32 * k) else { continue };
@@ -2311,9 +2311,9 @@ impl Replay<'_> {
                 }
             }
         }
-        // `XCL_VK_SNAP_WALK=1`: walks each ray-tracing structure view the way
+        // `XEL_VK_SNAP_WALK=1`: walks each ray-tracing structure view the way
         // the title's tracer does, and logs what it finds.
-        if std::env::var("XCL_VK_SNAP_WALK").is_ok_and(|v| v == "1") {
+        if std::env::var("XEL_VK_SNAP_WALK").is_ok_and(|v| v == "1") {
             for &(slot, table) in &all_tables {
                 for k in 0..reach {
                     let Some(crate::descriptor::View::Shader(_, Some(d))) = crate::descriptor::view(table + 32 * k) else { continue };
@@ -2325,17 +2325,17 @@ impl Replay<'_> {
                 }
             }
         }
-        // `XCL_VK_SNAP_WALK_AT=<hex address>`: that structure is walked at
+        // `XEL_VK_SNAP_WALK_AT=<hex address>`: that structure is walked at
         // every snapped command, to follow a build stage by stage.
-        if let Some(at) = std::env::var("XCL_VK_SNAP_WALK_AT").ok().and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok()) {
+        if let Some(at) = std::env::var("XEL_VK_SNAP_WALK_AT").ok().and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok()) {
             let w = walk_structure(at);
             let w_short: String = w.chars().take(400).collect();
             tracing::warn!(frame, n, shader = %name, "vulkan: walk at: {w_short}");
         }
-        // `XCL_VK_SNAP_BVH=<bytes>`: that much title memory from the address of
+        // `XEL_VK_SNAP_BVH=<bytes>`: that much title memory from the address of
         // each ray-tracing structure view (dimension 11), read through
         // /proc/self/mem (an unmapped page fails the read, not the process).
-        if let Some(len) = std::env::var("XCL_VK_SNAP_BVH").ok().and_then(|v| v.trim().parse::<usize>().ok()) {
+        if let Some(len) = std::env::var("XEL_VK_SNAP_BVH").ok().and_then(|v| v.trim().parse::<usize>().ok()) {
             for &(slot, table) in &all_tables {
                 for k in 0..reach {
                     let Some(crate::descriptor::View::Shader(_, Some(d))) = crate::descriptor::view(table + 32 * k) else { continue };
@@ -2522,7 +2522,7 @@ impl Replay<'_> {
                 if each() {
                     self.flush(&format!("indirect dispatch of {}", pipe.name));
                 }
-                if self.watch(|| format!("indirect dispatch of {}", pipe.name)) && std::env::var_os("XCL_VK_WRITER_LOG").is_some() || indirect_logged(&pipe.name) && {
+                if self.watch(|| format!("indirect dispatch of {}", pipe.name)) && std::env::var_os("XEL_VK_WRITER_LOG").is_some() || indirect_logged(&pipe.name) && {
                     self.flush("a logged indirect dispatch");
                     true
                 } {
@@ -2796,8 +2796,8 @@ impl Replay<'_> {
                     let Some((start, extent)) = readback_place(offset, shape, at, extent) else { return };
                     // Title memory the GPU writes: a texture over it is
                     // loaded again once this has run, as after a copy.
-                    // (`XCL_VK_READBACK_WRITES=0`: not told, as before.)
-                    if !std::env::var("XCL_VK_READBACK_WRITES").is_ok_and(|v| v == "0") {
+                    // (`XEL_VK_READBACK_WRITES=0`: not told, as before.)
+                    if !std::env::var("XEL_VK_READBACK_WRITES").is_ok_and(|v| v == "0") {
                         self.title_writes.push(readback_range(address, shape));
                     }
                     self.from_twins(&image);
@@ -3189,11 +3189,11 @@ struct PendingWrite {
 /// order.
 static PENDING_WRITES: Mutex<Vec<PendingWrite>> = Mutex::new(Vec::new());
 
-/// `XCL_VK_WAIT_ORDER=0`: a list's wait for a memory value is waited for
+/// `XEL_VK_WAIT_ORDER=0`: a list's wait for a memory value is waited for
 /// until the memory holds it, as before.
 fn wait_order() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("XCL_VK_WAIT_ORDER").map_or(true, |v| v.trim() != "0"))
+    *ON.get_or_init(|| std::env::var("XEL_VK_WAIT_ORDER").map_or(true, |v| v.trim() != "0"))
 }
 
 /// Whether `wait`, not met in memory yet, is met by the order of
@@ -3257,16 +3257,16 @@ fn writes_meet(wait: &crate::list::ValueWait, mut raw: [u8; 8], writes: impl Ite
 /// hang).
 const VALUE_WAIT_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// `XCL_VK_CLAMP_RUNS=0`: each indirect command clamped on its own.
+/// `XEL_VK_CLAMP_RUNS=0`: each indirect command clamped on its own.
 fn clamp_runs() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("XCL_VK_CLAMP_RUNS").map_or(true, |v| v != "0"))
+    *ON.get_or_init(|| std::env::var("XEL_VK_CLAMP_RUNS").map_or(true, |v| v != "0"))
 }
 
-/// `XCL_VK_CLAMP_DISPATCH_RUNS=0`: each indirect dispatch clamped on its own.
+/// `XEL_VK_CLAMP_DISPATCH_RUNS=0`: each indirect dispatch clamped on its own.
 fn clamp_dispatch_runs() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("XCL_VK_CLAMP_DISPATCH_RUNS").map_or(true, |v| v != "0"))
+    *ON.get_or_init(|| std::env::var("XEL_VK_CLAMP_DISPATCH_RUNS").map_or(true, |v| v != "0"))
 }
 
 /// Where the run of dispatches starting at `from` ends: at the title's
@@ -3366,7 +3366,7 @@ fn room_for_a_list(used: u64, size: u64) -> bool {
 }
 
 /// Starts the thread that mirrors the marked heap's slots ahead of the
-/// submission that syncs it (`heaps::presync`, only with `XCL_VK_PRESYNC=1`),
+/// submission that syncs it (`heaps::presync`, only with `XEL_VK_PRESYNC=1`),
 /// once: every millisecond or so while no submission is being recorded
 /// (it holds the recorder meanwhile, as a submission does; one that comes
 /// waits for work it would have done itself), less often while it finds
@@ -3399,7 +3399,7 @@ fn presync_start() {
                     wait = presync_wait(wait, changed);
                 }
             };
-            if let Err(e) = std::thread::Builder::new().name("xcl-presync".into()).spawn(serve) {
+            if let Err(e) = std::thread::Builder::new().name("xel-presync".into()).spawn(serve) {
                 tracing::warn!("vulkan: no thread to mirror descriptor slots ahead: {e}");
             }
         });
@@ -3478,10 +3478,10 @@ fn run_some(gpu: &Gpu, lists: &[&Recording], from: (usize, usize)) -> Result<Par
     // Title memory the GPU's copies write: textures over it are loaded
     // again once this has run (`images::gpu_wrote`).
     let mut wrote: Vec<(u64, u64)> = Vec::new();
-    // `XCL_VK_SYNC_ON`: whether this submission is one to wait for.
+    // `XEL_VK_SYNC_ON`: whether this submission is one to wait for.
     let sync_on = sync_on();
     let mut sync_hit = sync_on.iter().any(|p| p == "all");
-    // `XCL_VK_PROFILE=<frame>`: that frame's work between timestamps.
+    // `XEL_VK_PROFILE=<frame>`: that frame's work between timestamps.
     let mut marks = if super::profile::on() { super::profile::Marks::new(gpu, cb) } else { None };
     // The submission whole, for what lies between its commands (barriers,
     // passes begun and ended, copies of twins).
@@ -3545,7 +3545,7 @@ fn run_some(gpu: &Gpu, lists: &[&Recording], from: (usize, usize)) -> Result<Par
         };
         let _ = (&replay.bound, replay.heaps_bound);
         static LISTS: std::sync::OnceLock<Option<std::ffi::OsString>> = std::sync::OnceLock::new();
-        if env_once("XCL_VK_LISTS", &LISTS).is_some() && list.cmds.iter().any(|c| matches!(c, Cmd::Draw { .. } | Cmd::DrawIndexed { .. })) {
+        if env_once("XEL_VK_LISTS", &LISTS).is_some() && list.cmds.iter().any(|c| matches!(c, Cmd::Draw { .. } | Cmd::DrawIndexed { .. })) {
             static SHOWN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             if SHOWN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 5 {
                 let lines: Vec<String> = list.cmds.iter().map(Cmd::brief).collect();
@@ -3687,7 +3687,7 @@ fn run_some(gpu: &Gpu, lists: &[&Recording], from: (usize, usize)) -> Result<Par
         super::profile::gaps_read(gpu);
     }
     static SYNC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *SYNC.get_or_init(|| std::env::var("XCL_VK_SYNC").is_ok_and(|v| v == "1")) || each() || sync_hit {
+    if *SYNC.get_or_init(|| std::env::var("XEL_VK_SYNC").is_ok_and(|v| v == "1")) || each() || sync_hit {
         if sync_hit {
             super::timing::counted("sync on", 0);
         }
@@ -3755,7 +3755,7 @@ pub(crate) fn flush_ahead(gpu: &Gpu) -> Result<()> {
 mod tests {
     use super::*;
 
-    /// `XCL_VK_SYNC_ON`: parts of pipeline names pick submissions; its
+    /// `XEL_VK_SYNC_ON`: parts of pipeline names pick submissions; its
     /// words (`all`, `copies`, `waits`, `frame`) name no pipeline.
     #[test]
     fn sync_parts_match_pipeline_names_and_words_do_not() {
@@ -3916,7 +3916,7 @@ mod tests {
     }
 
     /// A list's wait for a value an earlier command of the submission
-    /// writes does not cut the submission (`XCL_VK_WAIT_ORDER`): one
+    /// writes does not cut the submission (`XEL_VK_WAIT_ORDER`): one
     /// submission, the writes in order, nothing waited for.
     #[test]
     fn a_wait_met_by_the_submissions_own_write_does_not_cut_it() {
@@ -4653,7 +4653,7 @@ fn walk_structure(tlas: u64) -> String {
                     continue;
                 }
                 bump(&mut st, match broot & 7 { 4 | 5 => "good blas root box", 0..=3 => "good blas root triangle", _ => "good blas root other" });
-                if seen_blas.len() < 4 && !seen_blas.contains(&(bbase, broot)) && let Ok(dir) = std::env::var("XCL_VK_SHOT") {
+                if seen_blas.len() < 4 && !seen_blas.contains(&(bbase, broot)) && let Ok(dir) = std::env::var("XEL_VK_SHOT") {
                     if let Some(bytes) = title_bytes(&f, bbase, 1 << 20).or_else(|| title_bytes(&f, bbase, 1 << 16)) {
                         let _ = std::fs::write(std::path::Path::new(&dir).join(format!("blas-{bbase:x}-root{broot:x}-inst{r:x}.bin")), bytes);
                     }

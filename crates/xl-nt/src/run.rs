@@ -20,9 +20,9 @@ pub fn run(exe: &Path, args: &[String]) -> Result<u32, String> {
     let main = crate::image::load(&exe)?;
     crate::title_patch::apply(main.base, main.size);
     let unresolved = crate::image::UNRESOLVED.lock().unwrap().clone();
-    if !unresolved.is_empty() && std::env::var_os("XCL_LOG_UNRESOLVED").is_some() {
+    if !unresolved.is_empty() && std::env::var_os("XEL_LOG_UNRESOLVED").is_some() {
         for u in &unresolved {
-            eprintln!("xcl-linux: unresolved import {u}");
+            eprintln!("xel-linux: unresolved import {u}");
         }
     }
     // DLLs first (in load order), then the exe's TLS callbacks.

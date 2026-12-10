@@ -435,11 +435,11 @@ fn static_set(gpu: &Gpu, samplers: &[xl_shader::emit::StaticSampler]) -> Result<
 }
 
 /// Whether every pipeline layout has the device's whole push constant range
-/// (`XCL_VK_SAME_PUSH=0`: each its own): layouts are then compatible for
+/// (`XEL_VK_SAME_PUSH=0`: each its own): layouts are then compatible for
 /// the heap sets, which stay bound across pipelines (`record::Sent`).
 pub(crate) fn same_push() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("XCL_VK_SAME_PUSH").map_or(true, |v| v != "0"))
+    *ON.get_or_init(|| std::env::var("XEL_VK_SAME_PUSH").map_or(true, |v| v != "0"))
 }
 
 fn layout(gpu: &Gpu, statics: vk::DescriptorSetLayout, push_bytes: u32) -> Result<vk::PipelineLayout> {
@@ -469,11 +469,11 @@ fn push_bytes(gpu: &Gpu, roots: usize, words: u32) -> Result<u32> {
 
 /// The required-subgroup-size info of a module (wave size it declares).
 fn subgroup(spirv: &xl_spirv::Spirv) -> (Option<u32>, vk::PipelineShaderStageCreateFlags) {
-    // Diagnostic: `XCL_VK_WAVE=32|64` gives compute programs that declare
+    // Diagnostic: `XEL_VK_WAVE=32|64` gives compute programs that declare
     // no wave size that one.
     static FORCED: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
     if spirv.wave_size.is_none()
-        && let Some(n) = *FORCED.get_or_init(|| std::env::var("XCL_VK_WAVE").ok().and_then(|v| v.trim().parse().ok()).filter(|n| *n == 32 || *n == 64))
+        && let Some(n) = *FORCED.get_or_init(|| std::env::var("XEL_VK_WAVE").ok().and_then(|v| v.trim().parse().ok()).filter(|n| *n == 32 || *n == 64))
     {
         return (Some(n), vk::PipelineShaderStageCreateFlags::empty());
     }
@@ -506,9 +506,9 @@ pub(crate) fn compute(gpu: &Gpu, shader: &Arc<HostShader>, name: &str) -> Result
     // SAFETY: the module is no longer needed.
     unsafe { gpu.device.destroy_shader_module(m, None) };
     let pipeline = made.map_err(|(_, e)| anyhow!("vkCreateComputePipelines: {e}"))?[0];
-    if std::env::var_os("XCL_VK_PIPES").is_some() {
+    if std::env::var_os("XEL_VK_PIPES").is_some() {
         tracing::info!(name, ?roots, user = ?shader.user_data, wave = ?stage.spirv.wave_size, workgroup = ?stage.spirv.workgroup, "vulkan: compute pipeline");
-        if let Some(dir) = std::env::var_os("XCL_VK_SPIRV") {
+        if let Some(dir) = std::env::var_os("XEL_VK_SPIRV") {
             let bytes: Vec<u8> = stage.spirv.words.iter().flat_map(|w| w.to_le_bytes()).collect();
             let _ = std::fs::write(std::path::Path::new(&dir).join(format!("{name}.spv")), bytes);
         }
@@ -681,12 +681,12 @@ fn once_info(key: &str, what: std::fmt::Arguments) {
     }
 }
 
-/// `XCL_VK_STENCIL_OPS=0`: console stencil operations as before (2 and
+/// `XEL_VK_STENCIL_OPS=0`: console stencil operations as before (2 and
 /// 10-15 keep, 4 a replace with the title's reference, both faces with the
 /// front's masks), to compare.
 fn stencil_ops() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| !std::env::var("XCL_VK_STENCIL_OPS").is_ok_and(|v| v.trim() == "0"))
+    *ON.get_or_init(|| !std::env::var("XEL_VK_STENCIL_OPS").is_ok_and(|v| v.trim() == "0"))
 }
 
 /// One target's blending: enable, color (src, dst, op), alpha (src, dst,
@@ -718,11 +718,11 @@ pub(crate) fn console_bias((offset, clamp, scale): (f32, f32, f32), format: vk::
     (offset / units, clamp, scale / 16.0)
 }
 
-/// `XCL_VK_BIAS_RAW=1`: the console's bias registers to Vulkan as they
+/// `XEL_VK_BIAS_RAW=1`: the console's bias registers to Vulkan as they
 /// are (as before).
 fn raw_bias() -> bool {
     static RAW: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *RAW.get_or_init(|| std::env::var("XCL_VK_BIAS_RAW").is_ok_and(|v| v.trim() == "1"))
+    *RAW.get_or_init(|| std::env::var("XEL_VK_BIAS_RAW").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// The state a graphics pipeline leaves to the command buffer
@@ -746,11 +746,11 @@ fn dynamic_states(mesh: bool, reference: bool) -> &'static [vk::DynamicState] {
     }
 }
 
-/// `XCL_VK_MESH_REFERENCE=0`: mesh pipelines with a fixed stencil reference,
+/// `XEL_VK_MESH_REFERENCE=0`: mesh pipelines with a fixed stencil reference,
 /// blend constants and depth bounds, as before (to compare).
 fn mesh_reference() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| !std::env::var("XCL_VK_MESH_REFERENCE").is_ok_and(|v| v.trim() == "0"))
+    *ON.get_or_init(|| !std::env::var("XEL_VK_MESH_REFERENCE").is_ok_and(|v| v.trim() == "0"))
 }
 
 /// A stencil face: fail, pass, depth fail, compare.
@@ -1114,9 +1114,9 @@ pub(crate) fn graphics(
     let (statics_layout, statics_offset) = static_set(gpu, &samplers)?;
     let layout = layout(gpu, statics_layout, push)?;
 
-    if std::env::var_os("XCL_VK_PIPES").is_some() {
+    if std::env::var_os("XEL_VK_PIPES").is_some() {
         tracing::info!(name, ?roots, vertex_user = ?vertex.user_data, pixel_user = ?pixel.map(|p| &p.user_data), "vulkan: graphics pipeline");
-        if let Some(dir) = std::env::var_os("XCL_VK_SPIRV") {
+        if let Some(dir) = std::env::var_os("XEL_VK_SPIRV") {
             let write = |what: &str, words: &[u32]| {
                 let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
                 let _ = std::fs::write(std::path::Path::new(&dir).join(format!("{name}.{what}.spv")), bytes);
@@ -1128,11 +1128,11 @@ pub(crate) fn graphics(
         }
     }
     let spv = |bytes: &[u8]| -> Vec<u32> { bytes.chunks(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect() };
-    let fullscreen = std::env::var("XCL_VK_MAGENTA").is_ok_and(|v| v == "2");
+    let fullscreen = std::env::var("XEL_VK_MAGENTA").is_ok_and(|v| v == "2");
     let vm = if fullscreen { module(gpu, &spv(include_bytes!("debug/fullscreen.spv")))? } else { module(gpu, &vs.spirv.words)? };
-    // `XCL_VK_MAGENTA`: every pixel shader replaced by one writing magenta
+    // `XEL_VK_MAGENTA`: every pixel shader replaced by one writing magenta
     // (diagnostics: geometry and targets without the title's shading).
-    let magenta = std::env::var_os("XCL_VK_MAGENTA").is_some();
+    let magenta = std::env::var_os("XEL_VK_MAGENTA").is_some();
     let pm = if magenta {
         let bytes = include_bytes!("debug/magenta.spv");
         let words: Vec<u32> = bytes.chunks(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
@@ -1160,7 +1160,7 @@ pub(crate) fn graphics(
     }
 
     let bias = state.vulkan_bias(targets.depth);
-    if std::env::var_os("XCL_VK_PIPES").is_some() && state.bias.is_some() {
+    if std::env::var_os("XEL_VK_PIPES").is_some() && state.bias.is_some() {
         tracing::info!(name, registers = state.bias_registers, given = ?state.bias, vulkan = ?bias, depth = ?targets.depth, "vulkan: depth bias");
     }
     let raster = vk::PipelineRasterizationStateCreateInfo::default()
@@ -1236,7 +1236,7 @@ pub(crate) fn graphics(
             input_rate: if instanced & 1 << s != 0 { vk::VertexInputRate::INSTANCE } else { vk::VertexInputRate::VERTEX },
         })
         .collect();
-    if std::env::var_os("XCL_VK_PIPES").is_some() {
+    if std::env::var_os("XEL_VK_PIPES").is_some() {
         tracing::info!(name, ?inputs, ?signature, slots, attributes = attributes.len(), "vulkan: vertex inputs");
     }
     let vertex_input = vk::PipelineVertexInputStateCreateInfo::default().vertex_binding_descriptions(&bindings).vertex_attribute_descriptions(&attributes);

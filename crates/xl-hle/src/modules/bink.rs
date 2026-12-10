@@ -1,5 +1,5 @@
-//! Skipping the title's Bink movies (`XCL_SKIP_BINK`, or VIctoria's
-//! `VICTORY_SKIP_BINK`; `XCL_SKIP_INTRO` / `VICTORY_SKIP_INTRO` alike).
+//! Skipping the title's Bink movies (`XEL_SKIP_BINK`, or VIctoria's
+//! `VICTORY_SKIP_BINK`; `XEL_SKIP_INTRO` / `VICTORY_SKIP_INTRO` alike).
 //! Ported from VIctoria's `victory-hle/src/modules/bink.rs` (GPL-3.0); here
 //! the loader calls [`wrap`] for every import bound to a title DLL.
 //! The title's own
@@ -131,8 +131,8 @@ pub fn wrap(dll: &str, name: &str, address: usize) -> usize {
     static FROM_ENV: OnceLock<Mode> = OnceLock::new();
     let mode = *FROM_ENV.get_or_init(|| {
         let var = |a: &str, b: &str| std::env::var_os(a).or_else(|| std::env::var_os(b));
-        let mut mode = parse_mode(var("XCL_SKIP_BINK", "VICTORY_SKIP_BINK").as_deref());
-        if mode == Mode::Off && var("XCL_SKIP_INTRO", "VICTORY_SKIP_INTRO").is_some_and(|v| v.to_str().is_some_and(|v| v.trim() == "1")) {
+        let mut mode = parse_mode(var("XEL_SKIP_BINK", "VICTORY_SKIP_BINK").as_deref());
+        if mode == Mode::Off && var("XEL_SKIP_INTRO", "VICTORY_SKIP_INTRO").is_some_and(|v| v.to_str().is_some_and(|v| v.trim() == "1")) {
             mode = Mode::Intro;
         }
         if mode != Mode::Off {

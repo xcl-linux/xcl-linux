@@ -23,8 +23,8 @@ fn log_once(what: String) {
     static SEEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
     let mut s = SEEN.lock().unwrap();
     if !s.contains(&what) {
-        if std::env::var_os("XCL_LOG_COM").is_some() || s.len() < 64 {
-            eprintln!("xcl-linux: {what}");
+        if std::env::var_os("XEL_LOG_COM").is_some() || s.len() < 64 {
+            eprintln!("xel-linux: {what}");
         }
         s.push(what);
     }
@@ -500,16 +500,16 @@ pub unsafe extern "win64" fn RoGetApartmentIdentifier(out: *mut u64) -> u32 {
 }
 
 pub extern "win64" fn RoOriginateError(hr: u32, msg: usize) -> u32 {
-    if std::env::var_os("XCL_LOG_COM").is_some() {
-        eprintln!("xcl-linux: RoOriginateError {hr:08x} {}", hstring_text(msg));
+    if std::env::var_os("XEL_LOG_COM").is_some() {
+        eprintln!("xel-linux: RoOriginateError {hr:08x} {}", hstring_text(msg));
     }
     1
 }
 
 pub extern "win64" fn RoOriginateErrorW(hr: u32, _len: u32, msg: *const u16) -> u32 {
-    if std::env::var_os("XCL_LOG_COM").is_some() {
+    if std::env::var_os("XEL_LOG_COM").is_some() {
         // SAFETY: the title's string.
-        eprintln!("xcl-linux: RoOriginateError {hr:08x} {}", unsafe { wstr(msg) });
+        eprintln!("xel-linux: RoOriginateError {hr:08x} {}", unsafe { wstr(msg) });
     }
     1
 }

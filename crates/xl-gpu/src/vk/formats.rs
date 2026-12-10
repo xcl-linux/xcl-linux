@@ -116,7 +116,7 @@ pub(crate) fn vk(dxgi: u32) -> F {
     }
 }
 
-/// `XCL_VK_PACK16=0`: the 16-bit packed DXGI formats B5G6R5 (85),
+/// `XEL_VK_PACK16=0`: the 16-bit packed DXGI formats B5G6R5 (85),
 /// B5G5R5A1 (86) and B4G4R4A4 (115) are made as Vulkan's B5G6R5,
 /// B5G5R5A1 and B4G4R4A4, as before.
 ///
@@ -131,7 +131,7 @@ pub(crate) fn vk(dxgi: u32) -> F {
 /// (uploads, copies to buffers, R16 views of it) was scrambled.
 pub(crate) fn pack16() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("XCL_VK_PACK16").map_or(true, |v| v.trim() != "0"))
+    *ON.get_or_init(|| std::env::var("XEL_VK_PACK16").map_or(true, |v| v.trim() != "0"))
 }
 
 /// Bytes of one element of an uncompressed format (texel buffers).
@@ -184,7 +184,7 @@ mod tests {
     fn packed_16_bit_formats_keep_the_titles_bits() {
         use xl_vk::ash::vk::Format as F;
         if !super::pack16() {
-            return; // XCL_VK_PACK16=0 in the test's environment.
+            return; // XEL_VK_PACK16=0 in the test's environment.
         }
         assert_eq!(super::vk(85), F::R5G6B5_UNORM_PACK16, "B5G6R5: red in bits 11-15");
         assert_eq!(super::vk(86), F::A1R5G5B5_UNORM_PACK16, "B5G5R5A1: alpha in bit 15");

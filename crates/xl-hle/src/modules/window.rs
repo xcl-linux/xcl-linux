@@ -164,9 +164,9 @@ pub extern "win64" fn CreateWindowExA(
     let size = |v: i32, d: u32| if v <= 0 || v == i32::MIN { d } else { v as u32 };
     if parent == 0 {
         // Keyboard and pads reach GameInput as they come (on the window's
-        // thread with `XCL_INPUT_THREAD`), not when the title pumps.
+        // thread with `XEL_INPUT_THREAD`), not when the title pumps.
         xl_window::on_event(super::gameinput::host_event);
-        xl_window::create(if title.is_empty() { "xcl-linux" } else { &title }, size(width, 1920), size(height, 1080));
+        xl_window::create(if title.is_empty() { "xel-linux" } else { &title }, size(width, 1920), size(height, 1080));
     }
     let cs = CreateStruct { params, instance, menu, parent, cy: height, cx: width, y, x, style, name, class, ex_style };
     let l = &cs as *const CreateStruct as isize;
@@ -381,7 +381,7 @@ mod tests {
     #[test]
     fn a_class_a_window_and_its_messages() {
         // SAFETY: test setup before any window.
-        unsafe { std::env::set_var("XCL_HEADLESS", "1") };
+        unsafe { std::env::set_var("XEL_HEADLESS", "1") };
         let mut class = [0u8; 80];
         class[..4].copy_from_slice(&80u32.to_le_bytes());
         class[8..16].copy_from_slice(&(wndproc as usize).to_le_bytes());

@@ -373,13 +373,13 @@ extern "win64" fn unknown_pipeline<const SLOT: usize>(
     #[cfg(not(windows))]
     {
         if SLOT == 0x1c8
-            && std::env::var_os("XCL_NATIVE_GRAPHICS").is_some()
+            && std::env::var_os("XEL_NATIVE_GRAPHICS").is_some()
             && let Some(key) = native_graphics_key(desc as usize)
         {
             return native_graphics(desc as usize, key, _iid, out);
         }
         if SLOT == 0x218
-            && std::env::var_os("XCL_NATIVE_COMPUTE").is_some()
+            && std::env::var_os("XEL_NATIVE_COMPUTE").is_some()
             && !native_compute_skipped(desc as usize)
             && let Some(container) = native_compute(desc as usize)
             && native_compute_chosen(&container)
@@ -514,13 +514,13 @@ fn native_compute_max() -> u32 {
     })
 }
 
-/// `XCL_NATIVE_COMPUTE_BITS=<0s and 1s>[,...]`: the native compute path only for
+/// `XEL_NATIVE_COMPUTE_BITS=<0s and 1s>[,...]`: the native compute path only for
 /// shaders whose hash (as logs name them) starts with one of those bit strings; the rest are
 /// declined, so the title makes them through D3D12. For halving a fault down
 /// to one shader.
 #[cfg(not(windows))]
 fn native_compute_chosen(container: &[u8]) -> bool {
-    static BITS: std::sync::LazyLock<Option<String>> = std::sync::LazyLock::new(|| std::env::var("XCL_NATIVE_COMPUTE_BITS").ok());
+    static BITS: std::sync::LazyLock<Option<String>> = std::sync::LazyLock::new(|| std::env::var("XEL_NATIVE_COMPUTE_BITS").ok());
     let Some(bits) = BITS.as_deref() else { return true };
     let hash = blake3::hash(container);
     let chosen = bits.split(',').any(|b| prefix_matches(hash.as_bytes(), b.trim()));
@@ -600,14 +600,14 @@ pub(crate) fn native_graphics_on() -> bool {
 pub(crate) static NATIVE_GRAPHICS: [std::sync::atomic::AtomicU32; 3] =
     [const { std::sync::atomic::AtomicU32::new(0) }; 3];
 
-/// `XCL_VK_HEADER_DUMP=<file>`: each console graphics pipeline's header
+/// `XEL_VK_HEADER_DUMP=<file>`: each console graphics pipeline's header
 /// appended as a line (key, primitive, then its words in hex), to find the
 /// registers not located yet (diagnostics).
 fn header_dump(key: u64, primitive: bool, header: &[u8]) {
     use std::io::Write;
     static FILE: std::sync::OnceLock<Option<std::sync::Mutex<std::fs::File>>> = std::sync::OnceLock::new();
     let Some(file) = FILE.get_or_init(|| {
-        let path = std::env::var_os("XCL_VK_HEADER_DUMP")?;
+        let path = std::env::var_os("XEL_VK_HEADER_DUMP")?;
         std::fs::OpenOptions::new().create(true).append(true).open(path).ok().map(std::sync::Mutex::new)
     }) else {
         return;

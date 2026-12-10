@@ -65,7 +65,7 @@ pub(crate) fn once(what: &'static str, detail: String) {
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
     if !seen.iter().any(|(w, d)| *w == what && *d == detail) {
         if seen.len() < 64 {
-            eprintln!("xcl-linux: {what}: {detail}");
+            eprintln!("xel-linux: {what}: {detail}");
         }
         seen.push((what, detail));
     }

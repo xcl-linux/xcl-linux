@@ -233,16 +233,16 @@ pub fn take(start: u64) -> Option<Vec<(u32, u32)>> {
 }
 
 /// Pages of the marked heap made read-only to catch a writer no mark
-/// tells of (`XCL_DESC_CATCH=1`, diagnostics): 0 is a free entry.
+/// tells of (`XEL_DESC_CATCH=1`, diagnostics): 0 is a free entry.
 static CAUGHT: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
 /// Pages caught so far (at most [`CATCH_MOST`]).
 static CATCHES: AtomicUsize = AtomicUsize::new(0);
 const CATCH_MOST: usize = 256;
 
-/// `XCL_DESC_CATCH=1`: the next write to the page of `at` (a slot that
+/// `XEL_DESC_CATCH=1`: the next write to the page of `at` (a slot that
 /// changed with no mark) is caught, and who wrote it is said.
 pub fn catch_writer(at: u64) {
-    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("XCL_DESC_CATCH").is_ok_and(|v| v == "1"));
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("XEL_DESC_CATCH").is_ok_and(|v| v == "1"));
     if !*ON || CATCHES.load(Relaxed) >= CATCH_MOST {
         return;
     }
@@ -287,7 +287,7 @@ extern "win64" fn caught(p: *mut crate::abi::ExceptionPointers) -> i32 {
         let back = unsafe { ((*(*p).ContextRecord).Rsp as *const u64).read() };
         let start = MARKS.start.load(Relaxed) as usize;
         eprintln!(
-            "xcl-linux: descriptor marks: slot {slot} written with no mark by {} (back to {}); there: {:?}; the heap: {:?}",
+            "xel-linux: descriptor marks: slot {slot} written with no mark by {} (back to {}); there: {:?}; the heap: {:?}",
             crate::except::where_is(rip),
             crate::except::where_is(back),
             crate::um::describe(at as usize),

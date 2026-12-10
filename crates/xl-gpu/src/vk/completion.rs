@@ -40,7 +40,7 @@ pub(crate) fn waiting() -> usize {
     LINE.lock().unwrap_or_else(|e| e.into_inner()).len()
 }
 
-/// Sets `fence` as the GPU's completion (for `XCL_CALL_TIMES=1`'s
+/// Sets `fence` as the GPU's completion (for `XEL_CALL_TIMES=1`'s
 /// breakdown of the title's waits: its events are a GPU fence's).
 fn gpu_set(fence: This, value: u64) {
     xl_nt::k32::sync::signalling_as(xl_nt::handles::Source::GpuFence, || crate::fence::signal(fence, value));
@@ -49,7 +49,7 @@ fn gpu_set(fence: This, value: u64) {
 fn start() {
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
-        std::thread::Builder::new().name("xcl-signals".into()).spawn(follow).expect("the signal thread");
+        std::thread::Builder::new().name("xel-signals".into()).spawn(follow).expect("the signal thread");
     });
 }
 

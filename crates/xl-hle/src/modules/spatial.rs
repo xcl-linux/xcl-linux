@@ -46,7 +46,7 @@ fn log(what: String) {
     static SEEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
     let mut s = SEEN.lock().unwrap_or_else(|e| e.into_inner());
     if !s.contains(&what) {
-        eprintln!("xcl-linux: spatial audio: {what}");
+        eprintln!("xel-linux: spatial audio: {what}");
         s.push(what);
     }
 }
@@ -460,7 +460,7 @@ extern "win64" fn start(this: usize) -> u32 {
     if !st.clock {
         st.clock = true;
         let w = Arc::downgrade(s);
-        std::thread::Builder::new().name("xcl-spatial".into()).spawn(move || run_clock(w)).ok();
+        std::thread::Builder::new().name("xel-spatial".into()).spawn(move || run_clock(w)).ok();
     }
     S_OK
 }
@@ -668,7 +668,7 @@ mod tests {
     #[test]
     fn a_title_renders_objects_each_pass() {
         // SAFETY: test-only.
-        unsafe { std::env::set_var("XCL_NO_AUDIO", "1") };
+        unsafe { std::env::set_var("XEL_NO_AUDIO", "1") };
         let client = new_client();
         let mut e = 0usize;
         assert_eq!(format_enumerator(client, &mut e), S_OK);

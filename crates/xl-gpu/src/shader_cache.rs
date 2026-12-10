@@ -10,7 +10,7 @@
 //!
 //! Each entry also names the build of the translator that made it (the BLAKE3
 //! of its sources, `build.rs`). One of an earlier build is served as it is, and
-//! counted; `xcl-linux shaders --warm` ([`precompile`]) translates it again, keeps the
+//! counted; `xel-linux shaders --warm` ([`precompile`]) translates it again, keeps the
 //! new one and says how many came out different (then the version should have
 //! been bumped).
 //!
@@ -208,7 +208,7 @@ fn translate(container: &[u8]) -> Result<HostShader, String> {
 }
 
 /// Puts the translation of `container` into the cache before any title asks
-/// for it (`xcl-linux shaders --warm`): whether it was there already, or why it does
+/// for it (`xel-linux shaders --warm`): whether it was there already, or why it does
 /// not translate. The host is opened first, as a run does: what the card
 /// can do decides the form of some programs.
 pub fn precompile(container: &[u8]) -> Result<bool, String> {

@@ -298,7 +298,7 @@ pub fn emulate(ctx: &mut Context) -> bool {
         && !seen.contains(&std::mem::discriminant(&what))
     {
         seen.push(std::mem::discriminant(&what));
-        eprintln!("xcl-linux: {what:?} at {rip:#x}: a console CPU instruction this CPU lacks, emulated (logged once)");
+        eprintln!("xel-linux: {what:?} at {rip:#x}: a console CPU instruction this CPU lacks, emulated (logged once)");
     }
     match what {
         ConsoleOnly::Ud2 => return false,

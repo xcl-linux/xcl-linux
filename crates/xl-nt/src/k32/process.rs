@@ -278,7 +278,7 @@ fn load_library(name: &str) -> usize {
             m.base
         }
         Err(e) => {
-            eprintln!("xcl-linux: LoadLibrary({name}): {e}");
+            eprintln!("xel-linux: LoadLibrary({name}): {e}");
             crate::teb::set_last_error(193);
             0
         }

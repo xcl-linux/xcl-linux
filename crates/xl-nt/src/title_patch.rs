@@ -2,7 +2,7 @@
 //! loader does (`victory-loader/src/resolution.rs`): each compared byte for
 //! byte first and left alone, said so, if it differs (another build).
 //!
-//! **Output size** (`XCL_OUTPUT=<w>x<h>`, one of the title's own modes;
+//! **Output size** (`XEL_OUTPUT=<w>x<h>`, one of the title's own modes;
 //! 2560x1440 without it, as VIctoria; `native` for none). The title takes
 //! its output size from its settings (3840x2160 as a Series X wrote them),
 //! not from the display mode it is told, and renders at 2/3 of it: at 4K
@@ -14,7 +14,7 @@
 //! jumped over. The interface is still laid out for 3840x2160 (larger on
 //! screen at a smaller output).
 //!
-//! **Descriptor writers** (`XCL_DESC_MARKS=0` leaves them alone): the
+//! **Descriptor writers** (`XEL_DESC_MARKS=0` leaves them alone): the
 //! title's code that writes records into its shader-visible view heap is
 //! made to mark the slots it wrote ([`crate::marks`]), as VIctoria's
 //! renderer port #2 does (`victory-loader/src/descriptor_sites.rs`): six
@@ -70,15 +70,15 @@ const POOL_CHECK: Site = Site {
     bytes: &[0x48, 0x3d, 0xff, 0xff, 0x1f, 0x00, 0x76, 0x01, 0xcc], // cmp rax, 1FFFFFh ; jbe +1 ; int3
 };
 
-/// `XCL_OUTPUT`: the size asked for, `None` for the title's own.
+/// `XEL_OUTPUT`: the size asked for, `None` for the title's own.
 fn asked_output() -> Option<(u32, u32)> {
-    let spec = std::env::var("XCL_OUTPUT").unwrap_or_else(|_| "2560x1440".into());
+    let spec = std::env::var("XEL_OUTPUT").unwrap_or_else(|_| "2560x1440".into());
     if spec.trim() == "native" {
         return None;
     }
     let size = parse_output(&spec);
     if size.is_none() {
-        eprintln!("xcl-linux: XCL_OUTPUT={spec}: expected one of the title's modes: 1280x720, 1664x936, 1920x1080, 2560x1440, 3840x2160, or native");
+        eprintln!("xel-linux: XEL_OUTPUT={spec}: expected one of the title's modes: 1280x720, 1664x936, 1920x1080, 2560x1440, 3840x2160, or native");
     }
     size
 }
@@ -464,9 +464,9 @@ fn hook_call(base: usize, size: usize, memcpy: usize, hook: usize, site: &CallSi
     Hooked::Done
 }
 
-/// `XCL_DESC_MARKS=0`: the descriptor writers are left alone.
+/// `XEL_DESC_MARKS=0`: the descriptor writers are left alone.
 pub(crate) fn marks_wanted() -> bool {
-    std::env::var("XCL_DESC_MARKS").map_or(true, |v| v.trim() != "0")
+    std::env::var("XEL_DESC_MARKS").map_or(true, |v| v.trim() != "0")
 }
 
 /// Hooks the title's descriptor writers; how many were.
@@ -476,8 +476,8 @@ fn hook_descriptor_writers(base: usize, size: usize) -> usize {
     let mut done = 0;
     let mut say = |offset: usize, what: &str, h: Hooked| match h {
         Hooked::Done => done += 1,
-        Hooked::Differs => eprintln!("xcl-linux: descriptor marks: {what} at +{offset:#x}: the code differs (another build?); left alone"),
-        Hooked::Failed(why) => eprintln!("xcl-linux: descriptor marks: {what} at +{offset:#x}: not hooked: {why}"),
+        Hooked::Differs => eprintln!("xel-linux: descriptor marks: {what} at +{offset:#x}: the code differs (another build?); left alone"),
+        Hooked::Failed(why) => eprintln!("xel-linux: descriptor marks: {what} at +{offset:#x}: not hooked: {why}"),
     };
     for s in &STORES {
         say(s.window + s.store, "record store", hook_store(base, size, marks, s, &mut room));
@@ -508,7 +508,7 @@ pub fn apply(base: usize, size: usize) {
         let n = hook_descriptor_writers(base, size);
         crate::marks::hooked(n);
         eprintln!(
-            "xcl-linux: descriptor marks: {n} of {} of the title's descriptor writers hooked{}",
+            "xel-linux: descriptor marks: {n} of {} of the title's descriptor writers hooked{}",
             crate::marks::WRITERS,
             if n == crate::marks::WRITERS { "" } else { "; its heap is scanned instead" }
         );
@@ -516,14 +516,14 @@ pub fn apply(base: usize, size: usize) {
     for (site, code, label) in wanted() {
         let len = site.bytes.len();
         if site.at + len > size {
-            eprintln!("xcl-linux: title patch {}: outside the image; left alone", site.what);
+            eprintln!("xel-linux: title patch {}: outside the image; left alone", site.what);
             continue;
         }
         let at = base + site.at;
         // SAFETY: inside the mapped image (checked above).
         let now = unsafe { std::slice::from_raw_parts(at as *const u8, len) };
         if now != site.bytes {
-            eprintln!("xcl-linux: title patch {} at +{:#x}: the code differs (another build?); left alone", site.what, site.at);
+            eprintln!("xel-linux: title patch {} at +{:#x}: the code differs (another build?); left alone", site.what, site.at);
             continue;
         }
         let page = at & !0xfff;
@@ -532,13 +532,13 @@ pub fn apply(base: usize, size: usize) {
         // back read and execute (code).
         unsafe {
             if libc::mprotect(page as *mut _, end - page, libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC) != 0 {
-                eprintln!("xcl-linux: title patch {}: the code could not be made writable", site.what);
+                eprintln!("xel-linux: title patch {}: the code could not be made writable", site.what);
                 continue;
             }
             std::ptr::copy_nonoverlapping(code.as_ptr(), at as *mut u8, code.len());
             libc::mprotect(page as *mut _, end - page, libc::PROT_READ | libc::PROT_EXEC);
         }
-        eprintln!("xcl-linux: title patch {} ({label}) at +{:#x}: applied", site.what, site.at);
+        eprintln!("xel-linux: title patch {} ({label}) at +{:#x}: applied", site.what, site.at);
     }
 }
 

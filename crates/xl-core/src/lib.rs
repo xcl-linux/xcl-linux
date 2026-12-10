@@ -1,4 +1,4 @@
-//! Shared plumbing for the xcl-linux crates (from VIctoria's `victory-core`).
+//! Shared plumbing for the xel-linux crates (from VIctoria's `victory-core`).
 //!
 //! * [`policy`]: refuses to write game-derived data into the source tree.
 //! * [`logging`]: one tracing setup for all binaries.

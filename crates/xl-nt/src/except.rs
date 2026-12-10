@@ -725,10 +725,10 @@ extern "C" fn dispatch_fault(frame: *mut FaultFrame) -> ! {
 
 // --- Dispatch ----------------------------------------------------------------
 
-/// `XCL_TRACE_EH=1`: every frame dispatch and unwind visits, on stderr.
+/// `XEL_TRACE_EH=1`: every frame dispatch and unwind visits, on stderr.
 fn trace() -> bool {
     static T: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *T.get_or_init(|| std::env::var_os("XCL_TRACE_EH").is_some())
+    *T.get_or_init(|| std::env::var_os("XEL_TRACE_EH").is_some())
 }
 
 fn stack_bounds() -> (u64, u64) {
@@ -786,7 +786,7 @@ pub fn dispatch(rec: &mut ExceptionRecord, ctx: &mut Context) -> bool {
         let mut next = context;
         let (handler, data, frame) = unwind::virtual_unwind(UNW_FLAG_EHANDLER, base, f, &mut next);
         if trace() {
-            eprintln!("xcl-linux: dispatch {:#x} at {} frame {frame:#x} handler {:?} (stack {lo:#x}..{hi:#x})", rec.ExceptionCode, where_is(pc as u64), handler.map(|h| where_is(h as u64)));
+            eprintln!("xel-linux: dispatch {:#x} at {} frame {frame:#x} handler {:?} (stack {lo:#x}..{hi:#x})", rec.ExceptionCode, where_is(pc as u64), handler.map(|h| where_is(h as u64)));
         }
         if frame < lo || frame >= hi {
             rec.ExceptionFlags |= EH_STACK_INVALID;
@@ -1106,7 +1106,7 @@ pub fn where_is(pc: u64) -> String {
 /// Writes what happened to stderr: the exception, the registers, the frames.
 pub fn report(rec: &ExceptionRecord, ctx: &Context, what: &str) {
     let mut s = format!(
-        "xcl-linux: {what}: code {:#010x} at {}",
+        "xel-linux: {what}: code {:#010x} at {}",
         rec.ExceptionCode,
         where_is(rec.ExceptionAddress)
     );
@@ -1132,11 +1132,11 @@ pub fn report(rec: &ExceptionRecord, ctx: &Context, what: &str) {
             s += &format!("\n  {name}: {d}");
         }
     }
-    if std::env::var_os("XCL_CRASH_DUMP").is_some() {
+    if std::env::var_os("XEL_CRASH_DUMP").is_some() {
         s += &register_dump(ctx);
     }
-    // `XCL_CRASH_MEM=addr:len[,addr:len]`: those bytes, 32 a line.
-    if let Ok(spec) = std::env::var("XCL_CRASH_MEM") {
+    // `XEL_CRASH_MEM=addr:len[,addr:len]`: those bytes, 32 a line.
+    if let Ok(spec) = std::env::var("XEL_CRASH_MEM") {
         for part in spec.split(',') {
             let Some((a, l)) = part.split_once(':') else { continue };
             let parse = |t: &str| u64::from_str_radix(t.trim_start_matches("0x"), 16).ok();
@@ -1295,7 +1295,7 @@ fn cxx_exception_text(object: usize, info: usize, base: usize) -> String {
     out
 }
 
-/// `XCL_CRASH_DUMP`: what each register points at (64 bytes, then one
+/// `XEL_CRASH_DUMP`: what each register points at (64 bytes, then one
 /// level further for the first two pointers there).
 fn register_dump(ctx: &Context) -> String {
     let read = |at: u64, n: usize| -> Option<Vec<u8>> {

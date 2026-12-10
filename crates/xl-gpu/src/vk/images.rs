@@ -143,7 +143,7 @@ impl Image {
     /// format of the same size (a shadow map cleared and copied by compute,
     /// a stencil mask the lighting writes): shaders see the twins, depth
     /// passes the image, and each is copied into the other between them
-    /// ([`twin_copy`]). None for colour images (or `XCL_VK_TWINS=0`).
+    /// ([`twin_copy`]). None for colour images (or `XEL_VK_TWINS=0`).
     pub(crate) fn twins(&self, gpu: &Gpu) -> &[Option<Arc<Image>>; 2] {
         self.twins.get_or_init(|| make_twins(gpu, self))
     }
@@ -326,7 +326,7 @@ fn features(gpu: &Gpu, format: vk::Format) -> vk::FormatFeatureFlags {
 /// other formats of its size: one of them can, and `format` cannot alone.
 fn extended(format: vk::Format, usage: vk::ImageUsageFlags) -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var("XCL_VK_EXTENDED").map_or(true, |v| v.trim() != "0")) {
+    if !*ON.get_or_init(|| std::env::var("XEL_VK_EXTENDED").map_or(true, |v| v.trim() != "0")) {
         return false;
     }
     let Ok(gpu) = xl_vk::gpu() else { return false };
@@ -492,13 +492,13 @@ fn image_memory(gpu: &Gpu, ty: u32, size: u64, align: u64) -> Result<Place> {
 /// The memory type of a block whose memory was given back to the driver.
 const GIVEN_BACK: u32 = u32::MAX;
 
-/// `XCL_VK_FREE_BLOCKS=0`: a block no image uses any more is kept, as
+/// `XEL_VK_FREE_BLOCKS=0`: a block no image uses any more is kept, as
 /// before (image memory then only grew: 21.7 GB of blocks on a 24 GB card
 /// with 10 GB of images live in run play4, the card's memory full and
 /// 18 GB in GTT).
 fn free_blocks() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("XCL_VK_FREE_BLOCKS").map_or(true, |v| v.trim() != "0"))
+    *ON.get_or_init(|| std::env::var("XEL_VK_FREE_BLOCKS").map_or(true, |v| v.trim() != "0"))
 }
 
 /// Whether a block with these free ranges holds no image.
@@ -608,13 +608,13 @@ fn collect_at(gpu: &Gpu, now: u64) {
 }
 
 /// What images may hold of device memory before old ones go
-/// (`XCL_VK_IMAGE_MB`; else 40 % of the largest device-local heap, 25 % in
+/// (`XEL_VK_IMAGE_MB`; else 40 % of the largest device-local heap, 25 % in
 /// the low-memory mode, `crate::lowmem`: images over the card's memory
 /// spill into system RAM).
 fn budget(gpu: &Gpu) -> u64 {
     static B: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *B.get_or_init(|| {
-        if let Some(mb) = std::env::var("XCL_VK_IMAGE_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()) {
+        if let Some(mb) = std::env::var("XEL_VK_IMAGE_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()) {
             return mb << 20;
         }
         // SAFETY: a query.
@@ -635,11 +635,11 @@ const IDLE: u64 = 120;
 /// again) and that were not used for [`IDLE`] frames, oldest first, down
 /// to 80 % of it.
 /// Whether a present's [`evict`] runs on a thread of ours
-/// ([`evict_later`]): `XCL_VK_EVICT_BEHIND=1`. Off by default (in the
+/// ([`evict_later`]): `XEL_VK_EVICT_BEHIND=1`. Off by default (in the
 /// present, as before): no frame rate gained in the runs fps-r3-*.
 fn evict_behind() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("XCL_VK_EVICT_BEHIND").is_ok_and(|v| v.trim() == "1"))
+    *ON.get_or_init(|| std::env::var("XEL_VK_EVICT_BEHIND").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// An [`evict`] asked for and not begun, and how many have run.
@@ -671,7 +671,7 @@ pub(crate) fn evict_later(gpu: &'static Gpu) {
             EVICT_ASKED.lock().unwrap_or_else(|e| e.into_inner()).1 += 1;
             EVICT_CHANGED.notify_all();
         };
-        if let Err(e) = std::thread::Builder::new().name("xcl-evict".into()).spawn(serve) {
+        if let Err(e) = std::thread::Builder::new().name("xel-evict".into()).spawn(serve) {
             tracing::warn!("vulkan: no thread to let go of images: {e}");
         }
     });
@@ -735,7 +735,7 @@ fn evict_timed(gpu: &Gpu) {
                     evict_ms,
                     calls,
                     times = n + 1,
-                    "vulkan: slots showing images replaced in their memory or of resources released given the null descriptor (XCL_VK_SLOT_STALE=0, XCL_VK_SLOT_LETGO=0: as before)"
+                    "vulkan: slots showing images replaced in their memory or of resources released given the null descriptor (XEL_VK_SLOT_STALE=0, XEL_VK_SLOT_LETGO=0: as before)"
                 );
             }
         }
@@ -842,10 +842,10 @@ fn make_timed(gpu: &Gpu, desc: &ResourceDesc, source: u64) -> Result<Image> {
     // keeps one that may be viewed in others uncompressed in the GENERAL
     // layout we use everywhere: no hierarchical depth test (RADV: a
     // texture-compatible HTILE needs an image of one format; run 83,
-    // `RADV_DEBUG=nohiz` changed nothing). `XCL_VK_DEPTH_MUTABLE=1`: as
+    // `RADV_DEBUG=nohiz` changed nothing). `XEL_VK_DEPTH_MUTABLE=1`: as
     // before.
     static DEPTH_MUTABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let mutable = if depth && !*DEPTH_MUTABLE.get_or_init(|| std::env::var("XCL_VK_DEPTH_MUTABLE").is_ok_and(|v| v == "1")) {
+    let mutable = if depth && !*DEPTH_MUTABLE.get_or_init(|| std::env::var("XEL_VK_DEPTH_MUTABLE").is_ok_and(|v| v == "1")) {
         vk::ImageCreateFlags::empty()
     } else {
         vk::ImageCreateFlags::MUTABLE_FORMAT
@@ -876,7 +876,7 @@ fn make_timed(gpu: &Gpu, desc: &ResourceDesc, source: u64) -> Result<Image> {
             // themselves: test `images_are_written_and_viewed_through_other_formats`).
             // `EXTENDED_USAGE` lets the image be created so, each view then
             // asking only what its format can ([`view_usage`]); as
-            // vkd3d-proton. `XCL_VK_EXTENDED=0`: as before.
+            // vkd3d-proton. `XEL_VK_EXTENDED=0`: as before.
             let with = flags | vk::ImageCreateFlags::EXTENDED_USAGE;
             if props(usage | extra, with) {
                 usage |= extra;
@@ -950,7 +950,7 @@ fn make_timed(gpu: &Gpu, desc: &ResourceDesc, source: u64) -> Result<Image> {
 
 fn twins_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("XCL_VK_TWINS").map_or(true, |v| v != "0"))
+    *ON.get_or_init(|| std::env::var("XEL_VK_TWINS").map_or(true, |v| v != "0"))
 }
 
 /// Makes [`Image::twins`]: the depth plane as `R16_UNORM` (16-bit depth) or
@@ -1093,23 +1093,23 @@ fn memory_key(address: u64, desc: &ResourceDesc) -> ((u64, [u32; 5]), u32) {
 
 /// The image already standing for this memory with this shape and texel
 /// size, if any.
-/// `XCL_VK_ADDR_LOG=<hex>[,<hex>...]`: each image made for, or looked up
+/// `XEL_VK_ADDR_LOG=<hex>[,<hex>...]`: each image made for, or looked up
 /// at, those addresses, with its shape (diagnostics).
 fn addr_log(address: u64, desc: &ResourceDesc, what: &str) {
     static WANT: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
     let want = WANT.get_or_init(|| {
-        std::env::var("XCL_VK_ADDR_LOG")
+        std::env::var("XEL_VK_ADDR_LOG")
             .unwrap_or_default()
             .split(',')
             .filter_map(|v| u64::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok())
             .collect()
     });
-    // `XCL_VK_ADDR_SHAPE=<W>x<H>`: every address with an image of that
+    // `XEL_VK_ADDR_SHAPE=<W>x<H>`: every address with an image of that
     // size, once per address, format and what.
     static SHAPE: std::sync::OnceLock<Option<(u32, u32)>> = std::sync::OnceLock::new();
     static SEEN: Mutex<Option<std::collections::HashSet<(u64, [u32; 6], String)>>> = Mutex::new(None);
     let size = SHAPE.get_or_init(|| {
-        let v = std::env::var("XCL_VK_ADDR_SHAPE").ok()?;
+        let v = std::env::var("XEL_VK_ADDR_SHAPE").ok()?;
         let (w, h) = v.split_once('x')?;
         Some((w.trim().parse().ok()?, h.trim().parse().ok()?))
     });
@@ -1291,12 +1291,12 @@ fn remember(i: &Arc<Image>) {
     }
 }
 
-/// `XCL_VK_SUPERSEDE=0`: images over memory a later image stands for are
+/// `XEL_VK_SUPERSEDE=0`: images over memory a later image stands for are
 /// loaded again on every write to it and stay until unused for [`IDLE`]
 /// frames, as before.
 fn supersede_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("XCL_VK_SUPERSEDE").map_or(true, |v| v.trim() != "0"))
+    *ON.get_or_init(|| std::env::var("XEL_VK_SUPERSEDE").map_or(true, |v| v.trim() != "0"))
 }
 
 /// The title memory of the images loaded from it, by where it begins:
@@ -1390,7 +1390,7 @@ fn supersede_under(i: &Arc<Image>) {
         static SUPERSEDED: AtomicU64 = AtomicU64::new(0);
         let total = SUPERSEDED.fetch_add(n, Ordering::Relaxed) + n;
         if (total - n).leading_zeros() != total.leading_zeros() {
-            tracing::info!(total, "vulkan: images over memory a later image stands for: superseded (XCL_VK_SUPERSEDE=0: as before)");
+            tracing::info!(total, "vulkan: images over memory a later image stands for: superseded (XEL_VK_SUPERSEDE=0: as before)");
         }
     }
 }
@@ -1409,13 +1409,13 @@ fn takes_place_of(new: u64, old: u64) -> bool {
     new.abs_diff(old) < HEAD
 }
 
-/// `XCL_VK_SLOT_STALE=0`: slots let go of only for superseded images not
+/// `XEL_VK_SLOT_STALE=0`: slots let go of only for superseded images not
 /// looked up for [`IDLE`] frames, every 32 frames, their records read
 /// again by the next pass over the heap (and so shown again), as in
 /// f0599d3. Else see `heaps::let_go_stale_slots`.
 pub(crate) fn slot_stale_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("XCL_VK_SLOT_STALE").map_or(true, |v| v.trim() != "0"))
+    *ON.get_or_init(|| std::env::var("XEL_VK_SLOT_STALE").map_or(true, |v| v.trim() != "0"))
 }
 
 /// Frames a replaced image goes unused before the slots showing it are
@@ -1457,11 +1457,11 @@ fn superseded(image: &Image) -> bool {
     image.superseded.load(Ordering::Relaxed)
 }
 
-/// `XCL_VK_SUPERSEDE_SHOWN=0`: a superseded image is not loaded in the
+/// `XEL_VK_SUPERSEDE_SHOWN=0`: a superseded image is not loaded in the
 /// background even while a descriptor slot shows it, as in f0599d3.
 fn supersede_shown_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("XCL_VK_SUPERSEDE_SHOWN").map_or(true, |v| v.trim() != "0"))
+    *ON.get_or_init(|| std::env::var("XEL_VK_SUPERSEDE_SHOWN").map_or(true, |v| v.trim() != "0"))
 }
 
 /// Whether the background checks ([`recheck`]) leave `image` alone:
@@ -1503,10 +1503,10 @@ pub(crate) fn slot_shows(image: &Image, delta: i32) {
 /// of the wrong picture all over the jail, run 44).
 static GPU_WROTE: Mutex<std::collections::VecDeque<(u64, Vec<(u64, u64)>)>> = Mutex::new(std::collections::VecDeque::new());
 
-/// `XCL_VK_GPU_WROTE=0` turns it off.
+/// `XEL_VK_GPU_WROTE=0` turns it off.
 pub(crate) fn gpu_wrote_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("XCL_VK_GPU_WROTE").map_or(true, |v| v != "0"))
+    *ON.get_or_init(|| std::env::var("XEL_VK_GPU_WROTE").map_or(true, |v| v != "0"))
 }
 
 pub(crate) fn gpu_wrote(value: u64, ranges: Vec<(u64, u64)>) {
@@ -1520,11 +1520,11 @@ fn gpu_write_over(start: u64, end: u64) -> Option<u64> {
     q.iter().filter(|(_, ranges)| ranges.iter().any(|&(a, b)| a < end && start < b)).map(|(v, _)| *v).max()
 }
 
-/// `XCL_VK_LOAD_WAIT=0`: a texture is read without waiting for the GPU's
+/// `XEL_VK_LOAD_WAIT=0`: a texture is read without waiting for the GPU's
 /// writes to its memory (as before: read again once they have run).
 fn load_waits() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("XCL_VK_LOAD_WAIT").map_or(true, |v| v.trim() != "0"))
+    *ON.get_or_init(|| std::env::var("XEL_VK_LOAD_WAIT").map_or(true, |v| v.trim() != "0"))
 }
 
 /// Before the CPU reads `[start, end)` of title memory for a texture: the
@@ -1638,9 +1638,9 @@ pub(crate) fn recheck(gpu: &Gpu, budget: usize) {
     // scene the title's render-size targets of frame 38 (five, 60-76 MB)
     // were read and loaded again every frame, 2,000 frames after anything
     // last showed them (runs 72-74: 110 to 75 ms a frame, the same
-    // picture). `XCL_VK_FED_USED=<frames>` (0: all of them, as before).
+    // picture). `XEL_VK_FED_USED=<frames>` (0: all of them, as before).
     static USED: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
-    let used_within = *USED.get_or_init(|| match std::env::var("XCL_VK_FED_USED").ok().and_then(|v| v.trim().parse::<u64>().ok()) {
+    let used_within = *USED.get_or_init(|| match std::env::var("XEL_VK_FED_USED").ok().and_then(|v| v.trim().parse::<u64>().ok()) {
         Some(0) => None,
         Some(n) => Some(n),
         None => Some(FED_USED_WITHIN),
@@ -1705,12 +1705,12 @@ pub(crate) fn recheck(gpu: &Gpu, budget: usize) {
     count_tracking(counts, fed.len());
 }
 
-/// `XCL_VK_PRUNE_WATCHES=0`: the kernel's watches of texture memory, and
+/// `XEL_VK_PRUNE_WATCHES=0`: the kernel's watches of texture memory, and
 /// what they scan, stay for the run once made, as before.
 #[cfg(not(windows))]
 fn prune_watches_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("XCL_VK_PRUNE_WATCHES").map_or(true, |v| v.trim() != "0"))
+    *ON.get_or_init(|| std::env::var("XEL_VK_PRUNE_WATCHES").map_or(true, |v| v.trim() != "0"))
 }
 
 /// Watches over which no image was listed at the last [`prune_watches`].
@@ -1760,7 +1760,7 @@ fn prune_watches() {
         static SAID: AtomicU64 = AtomicU64::new(0);
         let n = SAID.fetch_add(1, Ordering::Relaxed);
         if n < 4 || n.is_power_of_two() {
-            tracing::info!(watches_gone = gone, pages_scanned_before = before, pages_scanned_now = after, "vulkan: watches of texture memory no image is over let go of (XCL_VK_PRUNE_WATCHES=0: as before)");
+            tracing::info!(watches_gone = gone, pages_scanned_before = before, pages_scanned_now = after, "vulkan: watches of texture memory no image is over let go of (XEL_VK_PRUNE_WATCHES=0: as before)");
         }
     }
 }
@@ -2013,7 +2013,7 @@ pub(crate) fn load(gpu: &Gpu, image: &Image) {
     }
 }
 
-/// `XCL_VK_PRINT_ONCE=0`: an image the kernel does not track is
+/// `XEL_VK_PRINT_ONCE=0`: an image the kernel does not track is
 /// fingerprinted whole at every use, as before. Else once a frame: such an
 /// image (pages mapped at another address too, "fingerprinted, not
 /// tracked by the kernel") is shown by the first slot write of its record
@@ -2022,7 +2022,7 @@ pub(crate) fn load(gpu: &Gpu, image: &Image) {
 /// play5 (11:13-11:14), against 0.3 elsewhere.
 fn print_once() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("XCL_VK_PRINT_ONCE").map_or(true, |v| v.trim() != "0"))
+    *ON.get_or_init(|| std::env::var("XEL_VK_PRINT_ONCE").map_or(true, |v| v.trim() != "0"))
 }
 
 /// Whether an untracked image's fingerprint at a use is due in `frame`
@@ -2045,10 +2045,10 @@ fn fed_due(image: &Image, frame: u64) -> bool {
 }
 
 /// Frames to the next fingerprint after `quiet` in a row found no change.
-/// `XCL_VK_FED_BACKOFF=0`: every frame, however long it stayed the same.
+/// `XEL_VK_FED_BACKOFF=0`: every frame, however long it stayed the same.
 fn fed_every(quiet: u32) -> u32 {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var("XCL_VK_FED_BACKOFF").map_or(true, |v| v != "0")) {
+    if !*ON.get_or_init(|| std::env::var("XEL_VK_FED_BACKOFF").map_or(true, |v| v != "0")) {
         return 1;
     }
     1u32.checked_shl(quiet).unwrap_or(FED_EVERY_MOST).min(FED_EVERY_MOST)
@@ -2083,7 +2083,7 @@ fn range_of(image: &Image) -> Option<(u64, u64, ResourceDesc)> {
     range.map(|(at, size)| (at, size, desc))
 }
 
-/// With `XCL_VK_COUNTS=1` (diagnostics): how much of what an upload reads
+/// With `XEL_VK_COUNTS=1` (diagnostics): how much of what an upload reads
 /// differs from what the last upload of the same memory read, counted by
 /// the share of 4 KiB pages changed ("upload again, pages changed %").
 fn count_same_pages(at: u64, size: u64) {
@@ -2130,12 +2130,12 @@ fn upload_now(gpu: &Gpu, image: &Image, desc: &ResourceDesc) {
     }
 }
 
-/// `XCL_VK_UPLOADS=<frame>`: the uploads from that frame on (the first
+/// `XEL_VK_UPLOADS=<frame>`: the uploads from that frame on (the first
 /// 400), each with its texture and why (diagnostics).
 fn say_upload(image: &Image, at: u64, size: u64, desc: &ResourceDesc, why: &str) {
     static FROM: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
     static SAID: AtomicU64 = AtomicU64::new(0);
-    let Some(from) = *FROM.get_or_init(|| std::env::var("XCL_VK_UPLOADS").ok().and_then(|v| v.trim().parse().ok())) else { return };
+    let Some(from) = *FROM.get_or_init(|| std::env::var("XEL_VK_UPLOADS").ok().and_then(|v| v.trim().parse().ok())) else { return };
     let frame = crate::queue::frames_now();
     if frame < from || SAID.fetch_add(1, Ordering::Relaxed) >= 400 {
         return;
@@ -2164,10 +2164,10 @@ fn say_upload(image: &Image, at: u64, size: u64, desc: &ResourceDesc, why: &str)
 /// [`say_upload`].
 static COPIED: Mutex<std::collections::VecDeque<(u64, u64, u64)>> = Mutex::new(std::collections::VecDeque::new());
 
-/// Notes a GPU memory copy (`XCL_VK_UPLOADS`, diagnostics).
+/// Notes a GPU memory copy (`XEL_VK_UPLOADS`, diagnostics).
 pub(crate) fn note_copy(dst: u64, len: u64) {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var_os("XCL_VK_UPLOADS").is_some()) {
+    if !*ON.get_or_init(|| std::env::var_os("XEL_VK_UPLOADS").is_some()) {
         return;
     }
     let mut c = COPIED.lock().unwrap_or_else(|e| e.into_inner());
@@ -2199,11 +2199,11 @@ fn check_kernel(gpu: &Gpu, image: &Image) -> bool {
 /// own address seeing none of the writes through the other. The intro's
 /// video planes were green until the audit happened on each (runs
 /// movie1-4); fingerprinting them at each load instead cost 116 ms a frame
-/// while loading the world (run 89). `XCL_VK_ALIASED=track`: as before.
+/// while loading the world (run 89). `XEL_VK_ALIASED=track`: as before.
 #[cfg(not(windows))]
 fn aliased(image: &Image, at: u64, size: u64, desc: &ResourceDesc) -> bool {
     static TRACK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *TRACK.get_or_init(|| std::env::var("XCL_VK_ALIASED").is_ok_and(|v| v == "track")) {
+    if *TRACK.get_or_init(|| std::env::var("XEL_VK_ALIASED").is_ok_and(|v| v == "track")) {
         return false;
     }
     *image.aliased.get_or_init(|| {
@@ -2275,7 +2275,7 @@ fn upload(gpu: &Gpu, image: &Image, va: u64, layout: &xl_formats::texture::Layou
     super::timing::part(super::timing::Part::Upload, || upload_timed(gpu, image, va, layout))
 }
 
-/// When an upload's bytes are read and detiled, `XCL_VK_UPLOAD_LATER`:
+/// When an upload's bytes are read and detiled, `XEL_VK_UPLOAD_LATER`:
 /// * `0`: in the call, by the caller, as before;
 /// * not set (2 here): by the worker threads when the caller is in a heap
 ///   sync or a texture recheck, which returns once they are done
@@ -2293,7 +2293,7 @@ static LATER: std::sync::atomic::AtomicI8 = std::sync::atomic::AtomicI8::new(-1)
 fn later() -> bool {
     let mode = match LATER.load(Ordering::Relaxed) {
         -1 => {
-            let mode = match std::env::var("XCL_VK_UPLOAD_LATER").as_deref().map(str::trim) {
+            let mode = match std::env::var("XEL_VK_UPLOAD_LATER").as_deref().map(str::trim) {
                 Ok("0") => 0,
                 Ok("1") => 1,
                 _ => 2,
@@ -2449,12 +2449,12 @@ pub(crate) fn all_of_resources() -> Vec<Arc<Image>> {
 /// VIctoria's `texback`: (width, height, format). The water's four
 /// compute-written maps (the CPU samples them for what floats; read as
 /// zeros, boats sank) and the phone camera's 960x536 RGBA8 photo target
-/// (the title encodes its JPEG from title memory). `XCL_VK_TEXBACK` gives
+/// (the title encodes its JPEG from title memory). `XEL_VK_TEXBACK` gives
 /// another list (`WxHfF,...`; empty: none).
 fn texback_kinds() -> &'static [(u32, u32, u32)] {
     static KINDS: std::sync::OnceLock<Vec<(u32, u32, u32)>> = std::sync::OnceLock::new();
     KINDS.get_or_init(|| {
-        let list = std::env::var("XCL_VK_TEXBACK").unwrap_or_else(|_| "256x256f41,256x256f16,64x64f16,128x128f36,960x536f28".into());
+        let list = std::env::var("XEL_VK_TEXBACK").unwrap_or_else(|_| "256x256f41,256x256f16,64x64f16,128x128f36,960x536f28".into());
         list.split(',')
             .filter_map(|k| {
                 let (size, format) = k.trim().split_once('f')?;
@@ -2490,7 +2490,7 @@ pub(crate) fn write_back(gpu: &Gpu) {
     if TEXBACK_IN_FLIGHT.load(Ordering::Relaxed) > 0 {
         TB[TbStat::LatePresents as usize].fetch_add(1, Ordering::Relaxed);
     }
-    if *SCAN.get_or_init(|| std::env::var("XCL_VK_TEXBACK_SCAN").map_or(true, |v| v.trim() != "0")) {
+    if *SCAN.get_or_init(|| std::env::var("XEL_VK_TEXBACK_SCAN").map_or(true, |v| v.trim() != "0")) {
         let due = all_due(kinds);
         TB[TbStat::Scan as usize].fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
         note_due(&due);
@@ -2523,7 +2523,7 @@ pub(crate) fn write_back(gpu: &Gpu) {
     }
 }
 
-/// `XCL_VK_TEXBACK_ASYNC=0`: textures copied back at the present, the
+/// `XEL_VK_TEXBACK_ASYNC=0`: textures copied back at the present, the
 /// title's thread waiting for the GPU to run everything submitted before
 /// (its whole frame: 25-37 ms a frame in the world's slow stretches, run
 /// play7), as before. Otherwise the copies are submitted on their own
@@ -2531,7 +2531,7 @@ pub(crate) fn write_back(gpu: &Gpu) {
 /// memory once the GPU has run them ([`write_back_async`]).
 fn texback_async() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("XCL_VK_TEXBACK_ASYNC").map_or(true, |v| v.trim() != "0"))
+    *ON.get_or_init(|| std::env::var("XEL_VK_TEXBACK_ASYNC").map_or(true, |v| v.trim() != "0"))
 }
 
 /// What the per-second write-back line adds up (`texback_line`).
@@ -2740,7 +2740,7 @@ fn write_back_async(gpu: &Gpu, due: &[(Arc<Image>, u64, ResourceDesc)]) -> Resul
 fn start_landing() {
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
-        std::thread::Builder::new().name("xcl-texback".into()).spawn(landing).expect("the write-back thread");
+        std::thread::Builder::new().name("xel-texback".into()).spawn(landing).expect("the write-back thread");
     });
 }
 
@@ -2817,7 +2817,7 @@ fn texback_settle() {
 /// them, each taken as there: found in the maps without a reference to
 /// every image first (tens of thousands at each present, for the few of
 /// [`texback_kinds`]: 2 ms of the title's present in the cutscenes, run
-/// fps-tl5). `XCL_VK_TEXBACK_SCAN=0`: every image listed first, as before.
+/// fps-tl5). `XEL_VK_TEXBACK_SCAN=0`: every image listed first, as before.
 fn all_due(kinds: &[(u32, u32, u32)]) -> Vec<(Arc<Image>, u64, ResourceDesc)> {
     let mut out = Vec::new();
     if let Some(m) = BY_RESOURCE.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
@@ -2829,13 +2829,13 @@ fn all_due(kinds: &[(u32, u32, u32)]) -> Vec<(Arc<Image>, u64, ResourceDesc)> {
     out
 }
 
-/// `XCL_VK_TEXBACK_BATCH=0`: each texture of a present copied back in a
+/// `XEL_VK_TEXBACK_BATCH=0`: each texture of a present copied back in a
 /// GPU round trip of its own (two waits for everything submitted before:
 /// the uploads ahead, then the copy), as before. Otherwise all of them
 /// in one.
 fn texback_batch() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("XCL_VK_TEXBACK_BATCH").map_or(true, |v| v.trim() != "0"))
+    *ON.get_or_init(|| std::env::var("XEL_VK_TEXBACK_BATCH").map_or(true, |v| v.trim() != "0"))
 }
 
 /// What [`write_back_one`] copies of `image`: its layout, the first mip's
@@ -3387,7 +3387,7 @@ mod tests {
             evict_later(gpu);
         }
         if !evict_behind() {
-            // (`XCL_VK_EVICT_BEHIND=0`: each ran in its call.)
+            // (`XEL_VK_EVICT_BEHIND=0`: each ran in its call.)
             return;
         }
         let began = std::time::Instant::now();
@@ -3706,7 +3706,7 @@ mod tests {
     }
 
     /// An upload whose bytes the worker threads read and detile
-    /// (`XCL_VK_UPLOAD_LATER=1`) puts the same texels in the image as one
+    /// (`XEL_VK_UPLOAD_LATER=1`) puts the same texels in the image as one
     /// done at once, and as the upload did before: block-compressed with
     /// mips, an array, plain texels; many at once in one batch.
     #[test]
@@ -3935,7 +3935,7 @@ mod tests {
         }
         LATER.store(-1, Ordering::Relaxed);
         eprintln!(
-            "{name}: {} uploads, {mb:.0} MB, on the calling thread: as before {:.1} ms; XCL_VK_UPLOAD_LATER=0 (scratch reused) {:.1} ms; default (filled by {} worker threads during the sync, waited for at its end) {:.1} ms; XCL_VK_UPLOAD_LATER=1 {:.1} ms in the calls, the bytes in staging after {:.1} ms",
+            "{name}: {} uploads, {mb:.0} MB, on the calling thread: as before {:.1} ms; XEL_VK_UPLOAD_LATER=0 (scratch reused) {:.1} ms; default (filled by {} worker threads during the sync, waited for at its end) {:.1} ms; XEL_VK_UPLOAD_LATER=1 {:.1} ms in the calls, the bytes in staging after {:.1} ms",
             textures.len(),
             best[0],
             best[1],

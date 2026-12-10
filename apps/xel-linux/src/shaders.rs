@@ -1,4 +1,4 @@
-//! `xcl-linux shaders <game folder>`: every console shader of a title through
+//! `xel-linux shaders <game folder>`: every console shader of a title through
 //! `xl-shader` (GFX10 → DXIL) and `xl-spirv` (DXIL → SPIR-V), each module
 //! checked with `spirv-val --target-env vulkan1.3`, and what failed where
 //! counted by reason.

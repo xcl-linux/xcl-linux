@@ -59,10 +59,10 @@ pub struct Gpu {
 unsafe impl Send for Gpu {}
 unsafe impl Sync for Gpu {}
 
-/// Whether buffer accesses are to be bounds-checked (`XCL_VK_ROBUST`, on
+/// Whether buffer accesses are to be bounds-checked (`XEL_VK_ROBUST`, on
 /// unless `0`).
 fn robust_wanted() -> bool {
-    std::env::var("XCL_VK_ROBUST").map_or(true, |v| v.trim() != "0")
+    std::env::var("XEL_VK_ROBUST").map_or(true, |v| v.trim() != "0")
 }
 
 const DEVICE_EXTENSIONS: &[&CStr] = &[
@@ -119,8 +119,8 @@ impl Gpu {
         // SAFETY: loading the system's Vulkan loader.
         let entry = unsafe { ash::Entry::load() }.context("no Vulkan loader")?;
         let app = vk::ApplicationInfo::default()
-            .application_name(c"xcl-linux")
-            .engine_name(c"xcl-linux")
+            .application_name(c"xel-linux")
+            .engine_name(c"xel-linux")
             .api_version(vk::API_VERSION_1_3);
         // Every window system's surface extension the loader has, besides
         // those asked for: the window system SDL picks is known only later.
@@ -151,7 +151,7 @@ impl Gpu {
             let p = unsafe { instance.get_physical_device_properties(d) };
             p.device_type == want && p.api_version >= vk::API_VERSION_1_3
         });
-        let physical = std::env::var("XCL_GPU")
+        let physical = std::env::var("XEL_GPU")
             .ok()
             .and_then(|i| i.parse::<usize>().ok())
             .and_then(|i| devices.get(i).copied())
@@ -182,7 +182,7 @@ impl Gpu {
         let mut extensions: Vec<*const c_char> = DEVICE_EXTENSIONS.iter().map(|e| e.as_ptr()).collect();
         extensions.extend(OPTIONAL_EXTENSIONS.iter().filter(|e| has(e)).map(|e| e.as_ptr()));
         let mesh_shaders = has(ash::ext::mesh_shader::NAME);
-        let reconverge = has(ash::khr::shader_maximal_reconvergence::NAME) && std::env::var("XCL_VK_RECONVERGE").map_or(true, |v| v.trim() != "0");
+        let reconverge = has(ash::khr::shader_maximal_reconvergence::NAME) && std::env::var("XEL_VK_RECONVERGE").map_or(true, |v| v.trim() != "0");
         let quad = has(ash::khr::shader_quad_control::NAME) && reconverge;
         let uniform_cf = has(ash::khr::shader_subgroup_uniform_control_flow::NAME);
         if !reconverge {
@@ -242,7 +242,7 @@ impl Gpu {
         // D3D12 promises (vkd3d-proton, which VIctoria ran on, enables it).
         // Without it a store past a view's end lands on what follows in the
         // title's memory: during the world's load pointers of the title's
-        // read as floats (+inf/-inf, half floats). `XCL_VK_ROBUST=0`: off.
+        // read as floats (+inf/-inf, half floats). `XEL_VK_ROBUST=0`: off.
         let robust = robust_wanted() && core.robust_buffer_access != 0 && rob2.robust_buffer_access2 != 0;
         let mut rob2 = vk::PhysicalDeviceRobustness2FeaturesEXT::default().null_descriptor(true).robust_buffer_access2(robust);
         // Everything the device offers of these (the console's shaders use
@@ -302,7 +302,7 @@ impl Gpu {
         );
         // On every run, whatever the log level: testers' logs need it.
         eprintln!(
-            "xcl-linux: gpu: {name} ({:04x}:{:04x}), driver {:?} \"{}\" \"{}\" version {}, Vulkan {}.{}.{}; dma-buf import {}, host pointer import {}",
+            "xel-linux: gpu: {name} ({:04x}:{:04x}), driver {:?} \"{}\" \"{}\" version {}, Vulkan {}.{}.{}; dma-buf import {}, host pointer import {}",
             properties.vendor_id,
             properties.device_id,
             driver.0,

@@ -725,7 +725,7 @@ extern "win64" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT 
         .retain(|&(list, _)| list != this as usize);
     // The upload memory stays a few frames more: our GPU work can run behind
     // the title's reset, and a block given out again at once was written
-    // over while the GPU still read it (`XCL_UPLOAD_KEEP=<frames>`, 0: none).
+    // over while the GPU still read it (`XEL_UPLOAD_KEEP=<frames>`, 0: none).
     // SAFETY: the title passes one of our lists.
     let uploads = unsafe { &(*this.cast::<List>()).uploads };
     let blocks = std::mem::take(&mut *uploads.lock().unwrap_or_else(|e| e.into_inner()));
@@ -1858,7 +1858,7 @@ use crate::upload::Upload;
 /// A zeroed block in the shared title space, where shaders reading by
 /// address reach it (a `Vec` of ours lay outside it: the BVH builder's
 /// header init read its build records there as zeros, and no structure
-/// was ever reset). `XCL_HEAP_HOST=1`: the host's heap.
+/// was ever reset). `XEL_HEAP_HOST=1`: the host's heap.
 #[cfg(not(windows))]
 enum Upload {
     Space(usize),
@@ -1897,7 +1897,7 @@ static BURIED: std::sync::Mutex<std::collections::VecDeque<(u64, Vec<Upload>)>> 
 
 fn bury_uploads(blocks: Vec<Upload>) {
     static KEEP: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    let keep = *KEEP.get_or_init(|| std::env::var("XCL_UPLOAD_KEEP").ok().and_then(|v| v.parse().ok()).unwrap_or(4));
+    let keep = *KEEP.get_or_init(|| std::env::var("XEL_UPLOAD_KEEP").ok().and_then(|v| v.parse().ok()).unwrap_or(4));
     let now = crate::queue::frames_now();
     let mut buried = BURIED.lock().unwrap_or_else(|e| e.into_inner());
     if !blocks.is_empty() {
