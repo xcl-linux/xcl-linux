@@ -594,7 +594,9 @@ fn collect_at(gpu: &Gpu, now: u64) {
     let mut gone = GONE.lock().unwrap_or_else(|e| e.into_inner());
     let mut keep = Vec::with_capacity(gone.len());
     for mut g in gone.drain(..) {
-        if g.1.is_none() && now >= g.0 + 2 {
+        // (Not while a part recorded ahead by then is held: it may use it
+        // and be submitted after the submissions counted now.)
+        if g.1.is_none() && now >= g.0 + 2 && super::record::oldest_held_frame().is_none_or(|f| f > g.0) {
             g.1 = Some(gone_after(submitted, ahead, recording));
         }
         match g.1 {

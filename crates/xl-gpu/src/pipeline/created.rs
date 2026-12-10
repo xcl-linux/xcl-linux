@@ -178,7 +178,7 @@ pub(crate) fn declared(d: &[u8; 664]) -> Targets {
     let colors = (0..n).map(|t| crate::vk::formats::vk(u(588 + 4 * t))).collect();
     let dsv = u(620);
     let depth = if dsv == 0 { vk::Format::UNDEFINED } else { crate::vk::formats::vk(dsv) };
-    Targets { colors, depth, rects: false }
+    Targets { colors, depth, rects: false, quad: false }
 }
 
 // --- encoding ---------------------------------------------------------
