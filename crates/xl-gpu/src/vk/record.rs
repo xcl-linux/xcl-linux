@@ -160,6 +160,65 @@ pub(crate) fn full_barrier(gpu: &Gpu, cb: vk::CommandBuffer) {
     unsafe { gpu.device.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&b)) };
 }
 
+/// Kinds of work run since a replay's last barrier ([`Work`]), as bits.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Ran(u8);
+
+impl Ran {
+    pub(crate) fn add(&mut self, w: Work) {
+        self.0 |= match w {
+            Work::None => 0,
+            Work::Compute => 1,
+            Work::Graphics => 2,
+            Work::Transfer => 4,
+        };
+    }
+
+    /// The stages and writes of what ran: the first scope of the barrier after it. Nothing
+    /// known: everything.
+    pub(crate) fn scope(self) -> (vk::PipelineStageFlags2, vk::AccessFlags2) {
+        if self.0 == 0 {
+            return (vk::PipelineStageFlags2::ALL_COMMANDS, vk::AccessFlags2::MEMORY_WRITE);
+        }
+        let (mut stages, mut access) = (vk::PipelineStageFlags2::NONE, vk::AccessFlags2::NONE);
+        if self.0 & 1 != 0 {
+            // Dispatches (and the arguments of indirect ones, read before them).
+            stages |= vk::PipelineStageFlags2::COMPUTE_SHADER | vk::PipelineStageFlags2::DRAW_INDIRECT;
+            access |= vk::AccessFlags2::SHADER_WRITE;
+        }
+        if self.0 & 2 != 0 {
+            stages |= vk::PipelineStageFlags2::ALL_GRAPHICS;
+            access |= vk::AccessFlags2::MEMORY_WRITE;
+        }
+        if self.0 & 4 != 0 {
+            stages |= vk::PipelineStageFlags2::ALL_TRANSFER;
+            access |= vk::AccessFlags2::TRANSFER_WRITE;
+        }
+        (stages, access)
+    }
+}
+
+/// A barrier after work of the kinds `ran` only (`XEL_VK_BARRIERS=full`: [`full_barrier`]):
+/// its stages and writes before everything after. Everything after, as a full barrier: a later
+/// barrier's first scope then always meets this one's second, so the chain reaches back to
+/// all work before (Vulkan's execution dependency chains), and a GPU that waited for one kind
+/// of work does not also drain and flush what no work since used (the colour and depth
+/// caches after dispatches, the pixel stages after copies).
+pub(crate) fn barrier_after(gpu: &Gpu, cb: vk::CommandBuffer, ran: Ran) {
+    if full_barriers() {
+        full_barrier(gpu, cb);
+        return;
+    }
+    let (stages, access) = ran.scope();
+    let b = [vk::MemoryBarrier2::default()
+        .src_stage_mask(stages)
+        .src_access_mask(access)
+        .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+        .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)];
+    // SAFETY: recording into `cb`.
+    unsafe { gpu.device.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&b)) };
+}
+
 /// Per-draw data (the vertex table's constants), handed out from a ring
 /// reset at each submission.
 struct Ring {
@@ -376,7 +435,13 @@ pub(crate) fn needs_barrier(full: bool, last: Work, next: Work) -> bool {
     }
 }
 
+/// `XEL_VK_BARRIERS=full`: every barrier of a replay a full one, and one between every two
+/// lists, as before barriers were narrowed to the work before them.
 fn full_barriers() -> bool {
+    #[cfg(test)]
+    if let Some(full) = TEST_FULL_BARRIERS.with(std::cell::Cell::get) {
+        return full;
+    }
     static FULL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *FULL.get_or_init(|| std::env::var("XEL_VK_BARRIERS").is_ok_and(|v| v == "full"))
 }
@@ -384,6 +449,11 @@ fn full_barriers() -> bool {
 thread_local! {
     /// Barriers replays on this thread recorded (tests).
     static BARRIERS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// A test's choice for [`full_barriers`], for its thread.
+    #[cfg(test)]
+    static TEST_FULL_BARRIERS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// Barriers between the lists of a submission on this thread (tests).
+    static LIST_BARRIERS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// What a replay has bound into its command buffer, so a draw binds only
@@ -683,6 +753,8 @@ struct Replay<'a> {
     fence: vk::Fence,
     /// What ran since the last barrier.
     last: Work,
+    /// Every kind of work run since the last barrier (`last` is the latest).
+    ran: Ran,
     /// Arguments of the indirect draws ahead in this run of draws, clamped
     /// together ([`Replay::clamp_run`]): their ring addresses in order, or
     /// why they are dropped.
@@ -1452,7 +1524,7 @@ impl Replay<'_> {
     fn clamp_one(&mut self, src: u64, counted: u64, max: u32, stride: u32, words: u32, kind: u32) -> Result<u64, &'static str> {
         let dst = self.clamp_record(src, counted, max, stride, words, kind)?;
         // Its output is read as indirect arguments.
-        self.last = Work::Compute;
+        self.ran_as(Work::Compute);
         self.barrier();
         Ok(dst)
     }
@@ -1546,7 +1618,7 @@ impl Replay<'_> {
             }
         }
         if any {
-            self.last = Work::Compute;
+            self.ran_as(Work::Compute);
             self.barrier();
             self.sent = Sent::default();
         }
@@ -1563,9 +1635,10 @@ impl Replay<'_> {
     #[track_caller]
     fn barrier(&mut self) {
         super::timing::counted("barrier at record.rs", std::panic::Location::caller().line());
-        full_barrier(self.gpu, self.cb);
+        barrier_after(self.gpu, self.cb, self.ran);
         BARRIERS.with(|b| b.set(b.get() + 1));
         self.last = Work::None;
+        self.ran = Ran::default();
     }
 
     /// Before work of kind `next` (outside rendering): a barrier if
@@ -1574,7 +1647,13 @@ impl Replay<'_> {
         if needs_barrier(full_barriers(), self.last, next) {
             self.barrier();
         }
-        self.last = next;
+        self.ran_as(next);
+    }
+
+    /// Work of kind `w` is (about to be) recorded.
+    fn ran_as(&mut self, w: Work) {
+        self.last = w;
+        self.ran.add(w);
     }
 
     /// Before a copy, write or clear.
@@ -2521,7 +2600,7 @@ impl Replay<'_> {
                 self.sync_heaps();
                 self.desc_log(&pipe.name, true);
                 self.writers_log(&pipe.name, true);
-                self.last = Work::Compute;
+                self.ran_as(Work::Compute);
                 // SAFETY: recording; the records are in our ring.
                 unsafe { self.d().cmd_bind_pipeline(self.cb, pipe.bind, pipe.pipeline) };
                 self.bind_heaps(pipe.bind, &pipe);
@@ -2711,7 +2790,7 @@ impl Replay<'_> {
         self.vertex_buffers(&pipe);
         self.push(&pipe, false, base_vertex);
         f(self.d(), self.cb);
-        self.last = Work::Graphics;
+        self.ran_as(Work::Graphics);
         self.work += 1;
         if each() {
             self.flush(&format!("draw of {}", pipe.name));
@@ -2946,7 +3025,7 @@ impl Replay<'_> {
         if self.last != Work::None || full_barriers() {
             self.barrier();
         }
-        self.last = Work::Graphics;
+        self.ran_as(Work::Graphics);
         image.mark_written();
         let ty = if r.count > 1 { vk::ImageViewType::TYPE_2D_ARRAY } else { vk::ImageViewType::TYPE_2D };
         let Some(view) = image.view(self.gpu, r.format, Some(ty), r.mip, 1, r.first, r.count, false) else { return };
@@ -3508,14 +3587,25 @@ fn run_some(gpu: &Gpu, lists: &[&Recording], from: (usize, usize)) -> Result<Par
     let mut synced = Vec::new();
     // Values the lists recorded so far write on the GPU ([`met_by_order`]).
     let mut value_writes: Vec<(u64, u64, u32)> = Vec::new();
+    // What ran since the last barrier at the end of the list before.
+    let mut carried = (Work::None, Ran::default());
     for (li, list) in lists.iter().enumerate().skip(from.0) {
         if li > from.0 {
             if !room_for_a_list(slot.ring.used, slot.ring.buffer.size) {
                 full = Some(li);
                 break;
             }
-            // What the lists before did is done and seen.
-            full_barrier(gpu, cb);
+            // What the lists before did is done and seen: a barrier after what ran since
+            // the last one (none if the list ended with one, as most do with their
+            // transitions); every list's own work then begins ordered after it.
+            if full_barriers() {
+                full_barrier(gpu, cb);
+                LIST_BARRIERS.with(|b| b.set(b.get() + 1));
+            } else if carried.1 != Ran::default() {
+                barrier_after(gpu, cb, carried.1);
+                LIST_BARRIERS.with(|b| b.set(b.get() + 1));
+            }
+            carried = (Work::None, Ran::default());
         }
         let mut replay = Replay {
             threads_x: None,
@@ -3547,7 +3637,8 @@ fn run_some(gpu: &Gpu, lists: &[&Recording], from: (usize, usize)) -> Result<Par
             work: 0,
             dropped: 0,
             fence,
-            last: Work::None,
+            last: carried.0,
+            ran: carried.1,
             clamped: std::collections::VecDeque::new(),
             clamp_until: 0,
             clamped_dispatches: std::collections::VecDeque::new(),
@@ -3639,6 +3730,7 @@ fn run_some(gpu: &Gpu, lists: &[&Recording], from: (usize, usize)) -> Result<Par
             }
         }
         replay.end_rendering();
+        carried = (replay.last, replay.ran);
         wrote.append(&mut replay.title_writes);
         work += replay.work;
         dropped += replay.dropped;
@@ -4567,6 +4659,154 @@ mod tests {
         let list = Recording { cmds: vec![Cmd::Indirect { kind: 2, stride: 12, max: 1, args: 0x10, count: 0 }], pipeline: 0 };
         run(gpu, &[&list]).unwrap();
         assert!(take_why().iter().any(|(w, _)| w.starts_with("indirect")));
+    }
+
+    /// A narrowed barrier's first scope is the work that ran since the last one: dispatches
+    /// (and indirect arguments), graphics, copies; nothing known: everything.
+    #[test]
+    fn a_barrier_waits_for_the_work_that_ran_only() {
+        let scope = |kinds: &[Work]| {
+            let mut r = Ran::default();
+            for &k in kinds {
+                r.add(k);
+            }
+            r.scope()
+        };
+        type S = vk::PipelineStageFlags2;
+        type A = vk::AccessFlags2;
+        assert_eq!(scope(&[]), (S::ALL_COMMANDS, A::MEMORY_WRITE));
+        assert_eq!(scope(&[Work::None]), (S::ALL_COMMANDS, A::MEMORY_WRITE));
+        let (s, a) = scope(&[Work::Compute]);
+        assert_eq!(s, S::COMPUTE_SHADER | S::DRAW_INDIRECT);
+        assert_eq!(a, A::SHADER_WRITE);
+        assert!(!a.contains(A::COLOR_ATTACHMENT_WRITE), "no colour or depth flush after dispatches");
+        let (s, a) = scope(&[Work::Transfer]);
+        assert_eq!((s, a), (S::ALL_TRANSFER, A::TRANSFER_WRITE));
+        let (s, a) = scope(&[Work::Graphics, Work::Compute, Work::Transfer]);
+        assert!(s.contains(S::ALL_GRAPHICS | S::COMPUTE_SHADER | S::ALL_TRANSFER));
+        assert!(a.contains(A::MEMORY_WRITE));
+    }
+
+    /// Hazards stay ordered through narrowed barriers, on the card: copies write what a
+    /// dispatch reads (write -> read), the dispatch writes what a copy reads, a second
+    /// dispatch writes over the first one's output after the copy read it (write -> write and
+    /// read -> write), and the copy after it sees the second. (Run with the validation layer's
+    /// synchronization checks to have each hazard checked too.)
+    #[test]
+    fn narrowed_barriers_order_copies_and_dispatches() {
+        let Some((gpu, va)) = title_memory("narrowed_barriers_order_copies_and_dispatches", 1 << 16) else { return };
+        let Some(program) = clamp_pipeline(gpu) else { panic!("no clamp program") };
+        let space = crate::vk_memory::space().expect("space");
+        let at = |v: u64| crate::vk_memory::gpu_address(v as usize).unwrap();
+        let buf = |v: u64| space.at(v - xl_nt::um::SPACE.0 as u64);
+        let (staged, src, dst, copy) = (va, va + 0x1000, va + 0x2000, va + 0x3000);
+        put(staged, &[4, 2, 1, 70000, 1, 1, 5, 6, 7]);
+        put(src, &[0; 9]);
+        put(dst, &[0xffff_ffff; 6]);
+        put(copy, &[0xffff_ffff; 12]);
+        let clamp = |src: u64| Clamp { src: at(src), dst: at(dst), count: 0, max: 2, stride: 12, words: 3, kind: 2, groups: 65535 };
+        let copy_words = |cb: vk::CommandBuffer, from: u64, to: u64, words: u64| {
+            let ((sb, so), (db, d_o)) = (buf(from), buf(to));
+            // SAFETY: recording a copy inside our title memory.
+            unsafe { gpu.device.cmd_copy_buffer(cb, sb, db, &[vk::BufferCopy { src_offset: so, dst_offset: d_o, size: 4 * words }]) };
+        };
+        let (mut copies, mut dispatches) = (Ran::default(), Ran::default());
+        copies.add(Work::Transfer);
+        dispatches.add(Work::Compute);
+        TEST_FULL_BARRIERS.with(|f| f.set(Some(false)));
+        gpu.run_once(|cb| {
+            full_barrier(gpu, cb);
+            copy_words(cb, staged, src, 6); // write
+            barrier_after(gpu, cb, copies);
+            record_clamp(gpu, cb, program, clamp(src)); // read -> write dst
+            barrier_after(gpu, cb, dispatches);
+            copy_words(cb, dst, copy, 6); // read dst
+            copy_words(cb, staged + 24, src, 3); // write over what the dispatch read
+            barrier_after(gpu, cb, copies);
+            record_clamp(gpu, cb, program, clamp(src)); // write dst again
+            barrier_after(gpu, cb, dispatches);
+            copy_words(cb, dst, copy + 24, 6);
+            full_barrier(gpu, cb);
+        })
+        .unwrap();
+        TEST_FULL_BARRIERS.with(|f| f.set(None));
+        assert_eq!(get(copy, 6), [4, 2, 1, 0, 0, 0], "the first dispatch's output");
+        assert_eq!(get(copy + 6 * 4, 6), [5, 6, 7, 0, 0, 0], "the second's, over it");
+    }
+
+    /// A list that ends with a barrier needs none before the next one; a list whose work
+    /// runs to its end gets one (narrowed to that work), and the next list sees what it
+    /// wrote (write -> read, write -> write across lists).
+    #[test]
+    fn lists_need_a_barrier_between_them_only_after_work() {
+        let Some((gpu, va)) = title_memory("lists_need_a_barrier_between_them_only_after_work", 1 << 16) else { return };
+        let list = |cmds: Vec<Cmd>| Recording { cmds, pipeline: 0 };
+        let run_counted = |lists: &[&Recording], full: bool| {
+            TEST_FULL_BARRIERS.with(|f| f.set(Some(full)));
+            let before = LIST_BARRIERS.with(std::cell::Cell::get);
+            run(gpu, lists).unwrap();
+            wait_for(gpu, submitted());
+            TEST_FULL_BARRIERS.with(|f| f.set(None));
+            LIST_BARRIERS.with(std::cell::Cell::get) - before
+        };
+        // Ended with the title's barrier: nothing more between the lists.
+        let a = list(vec![Cmd::Write { address: va, value: 5, bytes: 4 }, Cmd::Barrier]);
+        let b = list(vec![Cmd::CopyMemory { dst: va + 0x100, src: va, len: 4 }, Cmd::Barrier]);
+        let c = list(vec![Cmd::Write { address: va + 0x100, value: 6, bytes: 4 }]);
+        let d = list(vec![Cmd::CopyMemory { dst: va + 0x200, src: va + 0x100, len: 4 }]);
+        put(va, &[0]);
+        put(va + 0x100, &[0]);
+        put(va + 0x200, &[0]);
+        assert_eq!(run_counted(&[&a, &b, &c, &d], false), 1, "only after the list ending in work");
+        assert_eq!(get(va + 0x100, 1), [6], "c wrote over b's copy");
+        assert_eq!(get(va + 0x200, 1), [6], "d copied what c wrote");
+        put(va + 0x200, &[0]);
+        assert_eq!(run_counted(&[&a, &b, &c, &d], true), 3, "XEL_VK_BARRIERS=full: one between every two");
+        assert_eq!(get(va + 0x200, 1), [6]);
+    }
+
+    /// The barriers of a synthetic frame shaped as the title's (lists that end with their
+    /// transitions, a few that do not, copies, clears and writes between): fewer between the
+    /// lists, the same number inside them, and title memory as with full barriers.
+    #[test]
+    fn a_frame_of_lists_records_fewer_barriers() {
+        let Some((gpu, va)) = title_memory("a_frame_of_lists_records_fewer_barriers", 1 << 20) else { return };
+        let lists: Vec<Recording> = (0..200u64)
+            .map(|i| {
+                let at = va + 0x1000 * (i % 64);
+                let mut cmds = vec![
+                    Cmd::Write { address: at, value: i, bytes: 4 },
+                    Cmd::CopyMemory { dst: at + 0x800, src: at, len: 4 },
+                ];
+                // 190 of the 200 end with the title's barrier.
+                if i % 20 != 0 {
+                    cmds.push(Cmd::Barrier);
+                }
+                Recording { cmds, pipeline: 0 }
+            })
+            .collect();
+        let refs: Vec<&Recording> = lists.iter().collect();
+        let mut counts = Vec::new();
+        for full in [true, false] {
+            for i in 0..64 {
+                put(va + 0x1000 * i + 0x800, &[0xdead]);
+            }
+            TEST_FULL_BARRIERS.with(|f| f.set(Some(full)));
+            let (b0, l0) = (BARRIERS.with(std::cell::Cell::get), LIST_BARRIERS.with(std::cell::Cell::get));
+            run(gpu, &refs).unwrap();
+            wait_for(gpu, submitted());
+            TEST_FULL_BARRIERS.with(|f| f.set(None));
+            let (b, l) = (BARRIERS.with(std::cell::Cell::get) - b0, LIST_BARRIERS.with(std::cell::Cell::get) - l0);
+            for i in 0..64u64 {
+                let last = (0..200u64).filter(|k| k % 64 == i).max().unwrap();
+                assert_eq!(get(va + 0x1000 * i + 0x800, 1), [last as u32], "full {full}: slot {i}");
+            }
+            eprintln!("synthetic frame, full {full}: {b} barriers in lists, {l} between them");
+            counts.push((b, l));
+        }
+        assert_eq!(counts[0].0, counts[1].0, "the same inside the lists");
+        assert_eq!(counts[0].1, 199);
+        assert_eq!(counts[1].1, 10, "only after the 10 lists that end in work");
     }
 }
 
