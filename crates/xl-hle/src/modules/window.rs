@@ -163,6 +163,9 @@ pub extern "win64" fn CreateWindowExA(
     // the full picture); default sizes (CW_USEDEFAULT) take 1920x1080.
     let size = |v: i32, d: u32| if v <= 0 || v == i32::MIN { d } else { v as u32 };
     if parent == 0 {
+        // Keyboard and pads reach GameInput as they come (on the window's
+        // thread with `XCL_INPUT_THREAD`), not when the title pumps.
+        xl_window::on_event(super::gameinput::host_event);
         xl_window::create(if title.is_empty() { "xcl-linux" } else { &title }, size(width, 1920), size(height, 1080));
     }
     let cs = CreateStruct { params, instance, menu, parent, cy: height, cx: width, y, x, style, name, class, ex_style };
@@ -250,8 +253,8 @@ pub(crate) fn virtual_key(usage: u32) -> Option<u32> {
     })
 }
 
-/// Turns the window's events into messages; keyboard and mouse go to
-/// GameInput as well.
+/// Turns the window's events into messages (GameInput had them already,
+/// through the listener `CreateWindowExA` sets).
 fn pump() {
     let events = xl_window::pump();
     if events.is_empty() {
@@ -260,7 +263,6 @@ fn pump() {
     let hwnd = main_window();
     let mut s = state();
     for e in events {
-        super::gameinput::host_event(&e);
         let m = |message: u32, wparam: usize, lparam: isize| Msg { hwnd, message, wparam, lparam, time: 0, pt: [0, 0], private: 0 };
         match e {
             xl_window::Event::Close => s.queue.push_back(m(WM_CLOSE, 0, 0)),

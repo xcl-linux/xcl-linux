@@ -26,6 +26,9 @@ mod hid;
 #[cfg(windows)]
 pub(super) mod mouse;
 
+#[cfg(not(windows))]
+mod look;
+
 /// The documented errors.
 pub(crate) const DEVICE_DISCONNECTED: HRESULT = 0x838A_0001_u32 as i32;
 pub(crate) const DEVICE_NOT_FOUND: HRESULT = 0x838A_0002_u32 as i32;
@@ -65,6 +68,41 @@ const DEVICES: usize = PADS + 2;
 /// Readings kept per device for next/previous lookups.
 const HISTORY: usize = 256;
 const POLL: Duration = Duration::from_millis(8);
+/// The least time between two polls woken by input.
+const POLL_GAP: Duration = Duration::from_millis(1);
+
+/// Whether a key or pad change wakes the poll at once (`XCL_INPUT_WAKE`,
+/// on; `0`: only the poll every [`POLL`], as before, so a change waited
+/// up to 8 ms, 4 on average, before the title could read it).
+fn waking() -> bool {
+    static ON: LazyLock<bool> =
+        LazyLock::new(|| xl_window::parse_switch(std::env::var("XCL_INPUT_WAKE").ok().as_deref()));
+    *ON
+}
+
+/// Input changed since the poll last looked, and what wakes it.
+static WAKE: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
+
+/// Tells the poll that input changed.
+fn wake_poll() {
+    *lock(&WAKE.0) = true;
+    WAKE.1.notify_all();
+}
+
+/// Waits until input changed or `most` passed; whether it changed.
+fn woken(most: Duration) -> bool {
+    let mut changed = lock(&WAKE.0);
+    let until = Instant::now() + most;
+    while !*changed {
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return false;
+        }
+        changed = WAKE.1.wait_timeout(changed, left).unwrap_or_else(PoisonError::into_inner).0;
+    }
+    *changed = false;
+    true
+}
 
 /// The keyboard's stand-in gamepad (virtual key, button); README lists it.
 /// Sticks: W/A/S/D left, I/J/K/L right; triggers Z and C.
@@ -710,20 +748,33 @@ struct Slot {
 }
 
 /// (VIctory-BigCheese) Milliseconds for keyboard left-stick X to ramp from
-/// center to full lock (`VICTORY_KEY_STEER_MS`, default 250; 0 = instant).
-/// Returns to center / opposite direction twice as fast so tapping A/D in
-/// cars doesn't swerve violently at low frame rates.
+/// center to full lock (`VICTORY_KEY_STEER_MS`; 0 = instant). Returns to
+/// center / opposite direction twice as fast so tapping A/D in cars doesn't
+/// swerve violently at low frame rates.
+///
+/// Unset, instant: a ramp the console's stick does not have, and lag. At
+/// 250 ms, A or D held one 15 fps frame (67 ms) gave the title 0.27 of the
+/// stick, inside its dead zone, so strafing and steering began two to
+/// four frames late. `XCL_KEY_INSTANT=0` brings the 250 ms ramp back.
 fn key_steer_ms() -> u64 {
     if cfg!(test) {
         return 0;
     }
     static MS: LazyLock<u64> = LazyLock::new(|| {
-        std::env::var("VICTORY_KEY_STEER_MS")
-            .ok()
-            .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(250)
+        steer_ms(
+            std::env::var("VICTORY_KEY_STEER_MS").ok().as_deref(),
+            std::env::var("XCL_KEY_INSTANT").ok().as_deref(),
+        )
     });
     *MS
+}
+
+/// [`key_steer_ms`] of its two switches: the milliseconds asked for, else
+/// none unless `instant` is `0` (then VIctoria's 250).
+fn steer_ms(asked: Option<&str>, instant: Option<&str>) -> u64 {
+    asked
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(if xl_window::parse_switch(instant) { 0 } else { 250 })
 }
 
 #[derive(Default)]
@@ -767,6 +818,10 @@ struct State {
     running: Vec<(u64, ThreadId)>,
     /// Eased keyboard left-stick X (`VICTORY_KEY_STEER_MS`).
     steer: Steer,
+    /// The stand-in pad as the last poll made it, before the mouse's stick
+    /// is added at a read (`look::apply`).
+    #[cfg(not(windows))]
+    fallback_base: PadState,
     /// Native KB/M pause/settings menu mouse stepper.
     #[cfg(windows)]
     menu_stepper: mouse::MenuStepper,
@@ -827,6 +882,8 @@ impl Hub {
                 pending: Vec::new(),
                 running: Vec::new(),
                 steer: Steer::default(),
+                #[cfg(not(windows))]
+                fallback_base: PadState::default(),
                 #[cfg(windows)]
                 menu_stepper: mouse::MenuStepper::default(),
                 #[cfg(windows)]
@@ -848,13 +905,25 @@ impl Hub {
         }
     }
 
-    /// A hub over the host's input, polled from now on.
+    /// A hub over the host's input, polled from now on: every [`POLL`], and
+    /// at once when a key or pad changes ([`woken`]).
     fn start(source: Box<dyn Source>) -> &'static Hub {
         let hub = Hub::new(source, one_pad());
         hub.poll();
-        std::thread::spawn(move || {
+        let _ = std::thread::Builder::new().name("xcl-input".into()).spawn(move || {
+            let mut last = Instant::now();
             loop {
-                std::thread::sleep(POLL);
+                if waking() {
+                    woken(POLL);
+                    // Not more than once a millisecond (a moving stick
+                    // sends an event per report).
+                    if let Some(rest) = POLL_GAP.checked_sub(last.elapsed()) {
+                        std::thread::sleep(rest);
+                    }
+                } else {
+                    std::thread::sleep(POLL);
+                }
+                last = Instant::now();
                 hub.poll();
             }
         });
@@ -1042,6 +1111,10 @@ impl State {
             .smooth(merged(fallback(&keys), mouse), now, key_steer_ms());
         if one_pad {
             let pad = pads.into_iter().flatten().fold(stand_in, merged);
+            #[cfg(not(windows))]
+            {
+                self.fallback_base = pad;
+            }
             self.update(devices, FALLBACK, Some(Value::Pad(pad)), now, &mut events);
             self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
             return events;
@@ -1049,6 +1122,10 @@ impl State {
         let any_pad = pads.iter().any(Option::is_some);
         for (slot, pad) in pads.into_iter().enumerate() {
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
+        }
+        #[cfg(not(windows))]
+        {
+            self.fallback_base = stand_in;
         }
         let fallback = (!any_pad).then_some(Value::Pad(stand_in));
         self.update(devices, FALLBACK, fallback, now, &mut events);
@@ -1125,8 +1202,12 @@ fn enter_key() -> KeyState {
 /// window module's message pump).
 static HELD_KEYS: Mutex<Vec<KeyState>> = Mutex::new(Vec::new());
 
-/// A window event for input: keys held, focus.
+/// A window event for input: keys held, focus; a key or pad change wakes
+/// the poll, so the title's next read has it. Called as each event comes
+/// (on the window's thread, `xl_window::threaded`).
 pub(crate) fn host_event(e: &xl_window::Event) {
+    #[cfg(not(windows))]
+    look::event(e);
     let mut held = HELD_KEYS.lock().unwrap_or_else(PoisonError::into_inner);
     match *e {
         xl_window::Event::Key { usage, down, .. } => {
@@ -1142,14 +1223,22 @@ pub(crate) fn host_event(e: &xl_window::Event) {
             }
         }
         xl_window::Event::Focus(false) => held.clear(),
-        _ => {}
+        // Mouse motion is taken at each read; buttons and the wheel are
+        // polled.
+        xl_window::Event::Gamepad | xl_window::Event::MouseButton { .. } | xl_window::Event::Wheel { .. } => {}
+        _ => return,
     }
+    drop(held);
+    wake_poll();
 }
 
 #[cfg(not(windows))]
 fn host() -> Box<dyn Source> {
-    /// Pads from SDL (XInput-style bits there), keys from the window.
-    struct Sdl;
+    /// Pads from SDL (XInput-style bits there), keys from the window. The
+    /// pads are read once a poll (at slot 0; slots are asked in order).
+    struct Sdl {
+        pads: Vec<xl_window::Pad>,
+    }
     const BUTTONS: [(u16, u32); 14] = [
         (0x0001, UP),
         (0x0002, DOWN),
@@ -1332,17 +1421,20 @@ fn host() -> Box<dyn Source> {
 
     impl Source for Sdl {
         fn pad(&mut self, slot: usize) -> Option<PadState> {
+            if slot == 0 {
+                self.pads = xl_window::pads();
+            }
             let held = if slot == 0 { control_held() } else { PadState::default() };
             if slot == 0
-                && xl_window::pads().is_empty()
+                && self.pads.is_empty()
                 && let Some(buttons) = pressed()
             {
                 return Some(merged(PadState { buttons, ..PadState::default() }, held));
             }
-            if slot == 0 && xl_window::pads().is_empty() && held != PadState::default() {
+            if slot == 0 && self.pads.is_empty() && held != PadState::default() {
                 return Some(held);
             }
-            let p = *xl_window::pads().get(slot)?;
+            let p = *self.pads.get(slot)?;
             // With a real pad the start screen listens to it: the automatic
             // Enter is its A too.
             let auto = if slot == 0 && auto_enter() { A } else { 0 };
@@ -1357,8 +1449,12 @@ fn host() -> Box<dyn Source> {
                 right_y: p.right.1,
             }))
         }
+        fn mouse_pad(&mut self, _active: bool) -> PadState {
+            look::pad()
+        }
         fn keys(&mut self) -> Vec<KeyState> {
             let mut keys = HELD_KEYS.lock().unwrap_or_else(PoisonError::into_inner).clone();
+            keys.extend(look::wheel_key());
             if auto_enter() && !keys.iter().any(|k| k.virtual_key == 0x0D) {
                 keys.push(KeyState { virtual_key: 0x0D, ..crate::modules::gameinput::enter_key() });
             }
@@ -1368,7 +1464,7 @@ fn host() -> Box<dyn Source> {
             xl_window::rumble(slot, low, high);
         }
     }
-    Box::new(Sdl)
+    Box::new(Sdl { pads: Vec::new() })
 }
 
 static HUB: LazyLock<&'static Hub> = LazyLock::new(|| Hub::start(host()));
@@ -1457,6 +1553,13 @@ extern "win64" fn current_reading(
                 );
             }
         }
+    }
+    // The mouse's stick for this frame, read now (`look`).
+    #[cfg(not(windows))]
+    if kind & GAMEPAD_KIND != 0 && look::enabled() && state.slots[FALLBACK].connected {
+        let pad = look::apply(state.fallback_base);
+        let mut ignored = Vec::new();
+        state.update(&hub.devices, FALLBACK, Some(Value::Pad(pad)), now(), &mut ignored);
     }
     let newest = |i: usize| {
         state.slots[i]
@@ -2655,6 +2758,45 @@ mod tests {
 
     fn release(reading: *const Reading) {
         slot::<extern "win64" fn(*const Reading) -> u32, _>(reading, 0x10)(reading);
+    }
+
+    #[test]
+    fn keyboard_steering_is_instant_unless_asked() {
+        assert_eq!(steer_ms(None, None), 0);
+        assert_eq!(steer_ms(None, Some("1")), 0);
+        assert_eq!(steer_ms(None, Some("0")), 250, "XCL_KEY_INSTANT=0: VIctoria's ramp");
+        assert_eq!(steer_ms(Some("120"), None), 120, "VICTORY_KEY_STEER_MS still wins");
+        assert_eq!(steer_ms(Some("x"), Some("0")), 250);
+        // Instant: a key held is full stick in the first reading.
+        let mut steer = Steer::default();
+        let pad = steer.smooth(PadState { left_x: 1.0, ..PadState::default() }, 1_000, steer_ms(None, None));
+        assert_eq!(pad.left_x, 1.0);
+        // The old ramp: one 15 fps frame in, about a quarter of the stick.
+        let mut steer = Steer { x: 0.0, at: 0 };
+        let pad = steer.smooth(PadState { left_x: 1.0, ..PadState::default() }, 66_667, 250);
+        assert!((pad.left_x - 0.27).abs() < 0.01, "{}", pad.left_x);
+    }
+
+    #[test]
+    fn a_key_or_pad_change_wakes_the_poll_at_once() {
+        // Nothing changed: the wait runs its time out.
+        assert!(!woken(Duration::from_millis(1)));
+        let start = Instant::now();
+        let waker = std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_millis(20));
+            host_event(&xl_window::Event::Key { usage: 7, down: true, repeat: false }); // D
+        });
+        // Far longer than the poll's 8 ms: only the key ends it early.
+        assert!(woken(Duration::from_secs(30)));
+        assert!(start.elapsed() < Duration::from_secs(5));
+        waker.join().unwrap();
+        assert!(HELD_KEYS.lock().unwrap().iter().any(|k| k.virtual_key == b'D'));
+        host_event(&xl_window::Event::Key { usage: 7, down: false, repeat: false });
+        assert!(woken(Duration::ZERO), "a release wakes it too");
+        assert!(!HELD_KEYS.lock().unwrap().iter().any(|k| k.virtual_key == b'D'));
+        // Window events that are not input leave it asleep.
+        host_event(&xl_window::Event::Resized { width: 1, height: 1 });
+        assert!(!woken(Duration::from_millis(1)));
     }
 
     #[test]
