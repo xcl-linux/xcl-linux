@@ -2,8 +2,9 @@
 //! loader does (`victory-loader/src/resolution.rs`): each compared byte for
 //! byte first and left alone, said so, if it differs (another build).
 //!
-//! **Output size** (`XEL_OUTPUT=<w>x<h>`, one of the title's own modes;
-//! 2560x1440 without it, as VIctoria; `native` for none). The title takes
+//! **Output size** (chosen by `xl_gpu::output` from `XEL_RESOLUTION`, or
+//! `XEL_OUTPUT=<w>x<h>`, one of the title's own modes; 2560x1440 without
+//! either, as VIctoria; `native` for none; [`set_output`]). The title takes
 //! its output size from its settings (3840x2160 as a Series X wrote them),
 //! not from the display mode it is told, and renders at 2/3 of it: at 4K
 //! it drew 2.25 times the pixels of VIctoria's 1440p runs. At
@@ -70,8 +71,23 @@ const POOL_CHECK: Site = Site {
     bytes: &[0x48, 0x3d, 0xff, 0xff, 0x1f, 0x00, 0x76, 0x01, 0xcc], // cmp rax, 1FFFFFh ; jbe +1 ; int3
 };
 
-/// `XEL_OUTPUT`: the size asked for, `None` for the title's own.
+/// The output size chosen before the title loads ([`set_output`]):
+/// unset, `XEL_OUTPUT` is read here.
+static CHOSEN_OUTPUT: std::sync::OnceLock<Option<(u32, u32)>> = std::sync::OnceLock::new();
+
+/// The output size the title is to have (`None`: its own), chosen above
+/// this crate (`xl_gpu::output`, which knows the console); call before the
+/// title loads. A second call is ignored.
+pub fn set_output(size: Option<(u32, u32)>) {
+    let _ = CHOSEN_OUTPUT.set(size);
+}
+
+/// The size asked for, `None` for the title's own: [`set_output`]'s, else
+/// `XEL_OUTPUT`'s.
 fn asked_output() -> Option<(u32, u32)> {
+    if let Some(&chosen) = CHOSEN_OUTPUT.get() {
+        return chosen;
+    }
     let spec = std::env::var("XEL_OUTPUT").unwrap_or_else(|_| "2560x1440".into());
     if spec.trim() == "native" {
         return None;
@@ -612,6 +628,17 @@ mod tests {
         assert_eq!(pool_check_code(), [0x48, 0x3d, 0xff, 0xff, 0x1f, 0x00, 0xeb, 0x01]);
         assert_eq!(parse_output("2560x1440"), Some((2560, 1440)));
         assert_eq!(parse_output("2000x1000"), None);
+    }
+
+    /// The size chosen above this crate (`xl_gpu::output`) is the one
+    /// patched in: here `native`, where `XEL_OUTPUT` unset would mean
+    /// 2560x1440. (The only test that sets it.)
+    #[test]
+    fn the_chosen_output_wins_over_xel_output() {
+        set_output(None);
+        set_output(Some((1280, 720)));
+        assert_eq!(asked_output(), None, "the first choice holds");
+        assert!(wanted().is_empty(), "native: no output patch");
     }
 
     /// Fresh read-write-execute memory of ours.
