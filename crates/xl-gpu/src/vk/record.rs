@@ -171,6 +171,17 @@ pub(crate) fn full_barrier(gpu: &Gpu, cb: vk::CommandBuffer) {
 pub(crate) struct Ran(u8);
 
 impl Ran {
+    const COMPUTE: Ran = Ran(1);
+    const GRAPHICS: Ran = Ran(2);
+    const TRANSFER: Ran = Ran(4);
+    /// Host ray-tracing structures (`crate::rt::host::run`): builds and copies of structures
+    /// (ACCELERATION_STRUCTURE_BUILD), their size queries, dispatches and copies.
+    const RT: Ran = Ran(8);
+
+    const fn with(self, other: Ran) -> Ran {
+        Ran(self.0 | other.0)
+    }
+
     pub(crate) fn add(&mut self, w: Work) {
         self.0 |= match w {
             Work::None => 0,
@@ -200,7 +211,58 @@ impl Ran {
             stages |= vk::PipelineStageFlags2::ALL_TRANSFER;
             access |= vk::AccessFlags2::TRANSFER_WRITE;
         }
+        if self.0 & 8 != 0 {
+            // Mixed work, a few times a frame, between full barriers of its own: everything
+            // (ACCELERATION_STRUCTURE_BUILD is only valid where the device has the feature).
+            return (vk::PipelineStageFlags2::ALL_COMMANDS, vk::AccessFlags2::MEMORY_WRITE);
+        }
         (stages, access)
+    }
+
+    /// The kinds of work replaying `cmd` may record, for the barrier after it: every
+    /// command, with no catch-all (a new command does not compile until it is placed here).
+    ///
+    /// - State (pipelines, tables, constants, views, dynamic state, targets): none.
+    /// - Draws: graphics (every graphics stage: shaders, colour and depth attachments, the
+    ///   indirect arguments), and copies (index and vertex ranges over a piece's end staged
+    ///   into the ring).
+    /// - Dispatches: compute.
+    /// - Indirect work: its arguments are read at DRAW_INDIRECT (in both the compute and the
+    ///   graphics scopes) after the clamp program (compute) bounds them; draws then graphics.
+    /// - Clears: through the view inside rendering (attachment stages: graphics) or of the
+    ///   whole image (CLEAR: copies). Resolves are not recorded off Windows.
+    /// - Copies and value writes (`Write`, also what the title's query resolves become):
+    ///   copies (ALL_TRANSFER: COPY and CLEAR for fills).
+    /// - Barriers: none themselves. Waits for a value: none (the submission is cut there; the
+    ///   wait is on the CPU). Page mappings (`CopyPageMappings`) are not commands: the queue
+    ///   applies them once the work before them has run.
+    /// - Host ray-tracing structures: [`Ran::RT`].
+    pub(crate) fn of(cmd: &Cmd) -> Ran {
+        match cmd {
+            Cmd::Pipeline(_)
+            | Cmd::Heaps(_)
+            | Cmd::Table { .. }
+            | Cmd::Constants { .. }
+            | Cmd::RootView { .. }
+            | Cmd::Topology(_)
+            | Cmd::Viewports(_)
+            | Cmd::Scissors(_)
+            | Cmd::BlendFactor(_)
+            | Cmd::StencilRef(_)
+            | Cmd::DepthBounds(..)
+            | Cmd::QuadMask(_)
+            | Cmd::Index { .. }
+            | Cmd::Vertex { .. }
+            | Cmd::Targets { .. } => Ran::default(),
+            Cmd::Draw { .. } | Cmd::DrawIndexed { .. } | Cmd::Mesh(..) => Ran::GRAPHICS.with(Ran::TRANSFER),
+            Cmd::Dispatch(..) | Cmd::DispatchThreads(..) => Ran::COMPUTE,
+            Cmd::Indirect { kind: 2, .. } => Ran::COMPUTE,
+            Cmd::Indirect { .. } => Ran::COMPUTE.with(Ran::GRAPHICS).with(Ran::TRANSFER),
+            Cmd::ClearColor { .. } | Cmd::ClearDepth { .. } => Ran::GRAPHICS.with(Ran::TRANSFER),
+            Cmd::CopyMemory { .. } | Cmd::Write { .. } | Cmd::CopyTexture { .. } | Cmd::CopyImage { .. } => Ran::TRANSFER,
+            Cmd::Barrier | Cmd::WaitValue { .. } => Ran::default(),
+            Cmd::Rt(_) => Ran::RT,
+        }
     }
 }
 
@@ -3125,6 +3187,17 @@ impl Replay<'_> {
     }
 
     fn run(&mut self, cmd: &Cmd) {
+        self.run_cmd(cmd);
+        // What the command may have recorded since the last barrier is in the next one's
+        // first scope, whatever kinds its own code noted ([`Ran::of`]).
+        // (Nothing when it ended with a barrier of its own, as clamps and host ray-tracing
+        // structures do.)
+        if self.last != Work::None {
+            self.ran = self.ran.with(Ran::of(cmd));
+        }
+    }
+
+    fn run_cmd(&mut self, cmd: &Cmd) {
         match cmd {
             Cmd::Pipeline(p) => {
                 self.pipeline = *p;
@@ -3287,6 +3360,7 @@ impl Replay<'_> {
                 self.end_rendering();
                 self.barrier();
                 crate::rt::host::run(self.gpu, self.cb, op, &crate::rt::Space);
+                self.ran = self.ran.with(Ran::RT);
                 self.barrier();
                 self.forget_compute();
             }
@@ -5046,6 +5120,70 @@ mod tests {
 
     /// A narrowed barrier's first scope is the work that ran since the last one: dispatches
     /// (and indirect arguments), graphics, copies; nothing known: everything.
+    /// Every command's kinds of work ([`Ran::of`]), and what the barrier after it then waits
+    /// for: state none; draws their graphics stages (attachments, indirect arguments) and
+    /// ring copies; dispatches compute; indirect work its arguments at DRAW_INDIRECT and the
+    /// clamp (compute); clears the attachment stages or CLEAR; copies and value writes the
+    /// transfer stages; barriers and waits none; host ray-tracing structures everything.
+    #[test]
+    fn every_command_has_its_kinds_of_work() {
+        type S = vk::PipelineStageFlags2;
+        let target = Target { resource: std::ptr::null_mut(), desc: None, depth: false };
+        let at = Location::Footprint { address: 0x1000, shape: (28, 4, 4, 1, 16) };
+        let ind = |kind| Cmd::Indirect { kind, stride: 16, max: 1, args: 0x10, count: 0 };
+        let (none, c, g, t) = (Ran::default(), Ran::COMPUTE, Ran::GRAPHICS, Ran::TRANSFER);
+        let cases: Vec<(Cmd, Ran)> = vec![
+            (Cmd::Pipeline(1), none),
+            (Cmd::Heaps(vec![1, 2]), none),
+            (Cmd::Table { compute: true, slot: 0, handle: 0 }, none),
+            (Cmd::Constants { compute: false, slot: 0, offset: 0, values: vec![1] }, none),
+            (Cmd::RootView { compute: true, slot: 0, address: 0 }, none),
+            (Cmd::Topology(4), none),
+            (Cmd::Viewports(vec![[0.0; 6]]), none),
+            (Cmd::Scissors(vec![[0; 4]]), none),
+            (Cmd::BlendFactor([1.0; 4]), none),
+            (Cmd::StencilRef(1), none),
+            (Cmd::DepthBounds(0.0, 1.0), none),
+            (Cmd::QuadMask(!0), none),
+            (Cmd::Index { address: 0, size: 6, format: 42 }, none),
+            (Cmd::Vertex { start: 0, views: vec![(0, 0, 0)] }, none),
+            (Cmd::Targets { colors: vec![Some(target)], depth: None }, none),
+            (Cmd::Draw { vertices: 3, instances: 1, first: 0, first_instance: 0 }, g.with(t)),
+            (Cmd::DrawIndexed { indices: 3, instances: 1, first: 0, base: 0, first_instance: 0 }, g.with(t)),
+            (Cmd::Mesh(1, 1, 1), g.with(t)),
+            (Cmd::Dispatch(1, 1, 1), c),
+            (Cmd::DispatchThreads(64, 1, 1), c),
+            (ind(0), c.with(g).with(t)),
+            (ind(1), c.with(g).with(t)),
+            (ind(2), c),
+            (ind(3), c.with(g).with(t)),
+            (Cmd::ClearColor { target: target, color: [0.0; 4], rects: vec![] }, g.with(t)),
+            (Cmd::ClearDepth { target: target, flags: 1, depth: 1.0, stencil: 0, rects: vec![] }, g.with(t)),
+            (Cmd::CopyMemory { dst: 0x100, src: 0x200, len: 4 }, t),
+            (Cmd::Write { address: 0x100, value: 1, bytes: 4 }, t),
+            (Cmd::Barrier, none),
+            (Cmd::CopyTexture { dst: at, src: at, at: [0; 3], source: None }, t),
+            (Cmd::CopyImage { dst: 1, src: 2 }, t),
+            (Cmd::WaitValue { address: 0x100, comparison: 0, reference: 1, wide: false }, none),
+            (Cmd::Rt(Arc::new(crate::rt::Op::Copy { dest: 0x100, source: 0x200, mode: 0 })), Ran::RT),
+        ];
+        for (cmd, want) in &cases {
+            assert_eq!(Ran::of(cmd), *want, "{}", cmd.brief());
+        }
+        // What the barrier after each waits for.
+        let scope = |cmd: &Cmd| Ran::of(cmd).scope().0;
+        for k in 0..4 {
+            assert!(scope(&ind(k)).contains(S::DRAW_INDIRECT), "indirect {k}: its arguments");
+        }
+        let draw = scope(&Cmd::Draw { vertices: 3, instances: 1, first: 0, first_instance: 0 });
+        assert!(draw.contains(S::ALL_GRAPHICS), "attachments, shaders, indirect arguments");
+        let clear = scope(&cases[24].0);
+        assert!(clear.contains(S::ALL_GRAPHICS | S::ALL_TRANSFER), "attachment clears and CLEAR");
+        assert!(scope(&cases[27].0).contains(S::ALL_TRANSFER), "value writes: fills");
+        assert_eq!(Ran::RT.scope(), (S::ALL_COMMANDS, vk::AccessFlags2::MEMORY_WRITE), "structures: everything");
+        assert_eq!(cases.len(), 33, "a case for every command (and each indirect kind)");
+    }
+
     #[test]
     fn a_barrier_waits_for_the_work_that_ran_only() {
         let scope = |kinds: &[Work]| {
