@@ -358,7 +358,12 @@ pub(crate) fn watch(start: u64, len: u64) -> Option<Arc<Watch>> {
         return None;
     }
     r.add_span(first, last);
-    let w = Arc::new(Watch { start, end: start + len, written: Mutex::new(Vec::new()), generation: AtomicU64::new(1), queued: false.into(), eager: false.into() });
+    // Each watch counts from its own base: one made again over a range
+    // (its old one let go of, [`prune`]) never gives a generation an image
+    // loaded under the old one, so that image is loaded again.
+    static BASE: AtomicU64 = AtomicU64::new(0);
+    let base = BASE.fetch_add(1 << 32, Ordering::Relaxed);
+    let w = Arc::new(Watch { start, end: start + len, written: Mutex::new(Vec::new()), generation: AtomicU64::new(1 + base), queued: false.into(), eager: false.into() });
     r.watches.insert((start, Arc::as_ptr(&w) as usize), (start + len, Arc::downgrade(&w)));
     r.longest = r.longest.max(len);
     Some(w)
@@ -431,6 +436,43 @@ pub(crate) fn poll() {
     }
 }
 
+/// Lets go of the watches gone and of the spans no watch is over any
+/// more, so [`poll`] scans only what is watched: the spans only grew
+/// before, every page a texture ever stood on scanned at each poll (run
+/// play4: 5.6 ms a frame of scans at 08:57, 26 ms at 09:08). The pages
+/// left keep their marks; a watch over them later protects them again.
+/// Returns the spans' pages before and after.
+pub(crate) fn prune() -> (u64, u64) {
+    let mut r = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+    let pages = |spans: &BTreeMap<u64, u64>| spans.iter().map(|(a, b)| (b - a) / PAGE).sum::<u64>();
+    let before = pages(&r.spans);
+    r.watches.retain(|_, (_, w)| w.strong_count() > 0);
+    r.spans = spans_of(r.watches.iter().map(|(&(start, _), &(end, _))| (start, end)));
+    (before, pages(&r.spans))
+}
+
+/// The spans (pages, merged where they touch) under ranges given in order
+/// of their start.
+fn spans_of(ranges: impl Iterator<Item = (u64, u64)>) -> BTreeMap<u64, u64> {
+    let mut spans = BTreeMap::new();
+    let mut open: Option<(u64, u64)> = None;
+    for (start, end) in ranges {
+        let (a, b) = (start & !(PAGE - 1), end.next_multiple_of(PAGE));
+        open = match open {
+            Some((s, e)) if a <= e => Some((s, e.max(b))),
+            Some((s, e)) => {
+                spans.insert(s, e);
+                Some((a, b))
+            }
+            None => Some((a, b)),
+        };
+    }
+    if let Some((s, e)) = open {
+        spans.insert(s, e);
+    }
+    spans
+}
+
 /// Whether a [`poll_later`] is asked for and not done yet.
 static PENDING: Mutex<bool> = Mutex::new(false);
 static PENDING_CHANGED: std::sync::Condvar = std::sync::Condvar::new();
@@ -500,6 +542,45 @@ mod tests {
             assert_eq!(p as u64, at);
             at
         }
+    }
+
+    /// The spans under watches: pages, merged where they touch or overlap,
+    /// apart where they do not.
+    #[test]
+    fn spans_are_the_pages_under_the_watches() {
+        let got: Vec<(u64, u64)> = spans_of([(0x1000, 0x1800), (0x1800, 0x2000), (0x2000, 0x2100), (0x5000, 0x9000), (0x6000, 0x7000), (0xa001, 0xa002)].into_iter()).into_iter().collect();
+        assert_eq!(got, [(0x1000, 0x3000), (0x5000, 0x9000), (0xa000, 0xb000)]);
+        assert!(spans_of(std::iter::empty()).is_empty());
+    }
+
+    /// A watch let go of no longer keeps its pages scanned; one made again
+    /// over the same range has another generation.
+    #[test]
+    fn watches_gone_take_their_spans_with_them() {
+        let name = "watches_gone_take_their_spans_with_them";
+        let base = shared(32);
+        let Some(first) = watched(name, base, 16 * PAGE) else { return };
+        let kept = watch(base + 16 * PAGE, 16 * PAGE).expect("watched");
+        let g = first.generation();
+        let covered = |a: u64| {
+            let r = REGISTRY.lock().unwrap();
+            r.spans.range(..=a).next_back().is_some_and(|(_, &e)| e > a)
+        };
+        assert!(covered(base) && covered(base + 20 * PAGE));
+        drop(first);
+        prune();
+        assert!(!covered(base), "nothing watches it any more");
+        assert!(covered(base + 20 * PAGE), "the other still is");
+        let again = watch(base, 16 * PAGE).expect("watched again");
+        assert!(covered(base), "scanned again");
+        assert_ne!(again.generation(), g, "another generation");
+        // Written: seen by the new watch.
+        let g = again.generation();
+        // SAFETY: our own mapping.
+        unsafe { *(base as *mut u8) = 1 };
+        poll();
+        assert!(again.generation() > g, "the write is seen");
+        drop(kept);
     }
 
     fn watched(name: &str, base: u64, len: u64) -> Option<Arc<Watch>> {
