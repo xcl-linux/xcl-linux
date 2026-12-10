@@ -98,8 +98,63 @@ fn provider() -> &'static dyn Provider {
     PROVIDER.get_or_init(|| Box::new(Memfd)).as_ref()
 }
 
+/// Bytes of a pool chunk, at most (the default): [`set_chunk_bytes`] may
+/// make them smaller before the first one is made.
 pub const CHUNK: usize = 1 << 30;
-const PAGES_PER_CHUNK: u32 = (CHUNK / GRANULE) as u32;
+
+/// Pages of a pool chunk ([`set_chunk_bytes`]; [`CHUNK`] unless told).
+static CHUNK_PAGES: AtomicU32 = AtomicU32::new((CHUNK / GRANULE) as u32);
+
+fn per_chunk() -> u32 {
+    CHUNK_PAGES.load(Ordering::Relaxed)
+}
+
+/// Bytes of a pool chunk now.
+pub fn chunk_bytes() -> usize {
+    per_chunk() as usize * GRANULE
+}
+
+/// Makes pool chunks `bytes` (whole granules, at most [`CHUNK`]): each is
+/// imported into the GPU whole, which pins all of it (udmabuf), so the last
+/// chunk's unused part is RAM nothing uses; and udmabuf refuses chunks
+/// over its `size_limit_mb`. Only before the first chunk: false after.
+pub fn set_chunk_bytes(bytes: usize) -> bool {
+    let p = pool();
+    if !p.fds.is_empty() || bytes < GRANULE || bytes > CHUNK {
+        return false;
+    }
+    CHUNK_PAGES.store((bytes / GRANULE) as u32, Ordering::Relaxed);
+    true
+}
+
+/// Bytes of chunks the pool may make in all (0: no limit). Chunks of the
+/// GPU side are pinned: past what the PC can hold, the machine does not
+/// swap, it stops; an allocation refused instead fails the title's call.
+static LIMIT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Sets the pool's limit ([`LIMIT`]; 0: none).
+pub fn set_pool_limit(bytes: usize) {
+    LIMIT.store(bytes, Ordering::Relaxed);
+}
+
+/// The pool's limit (0: none).
+pub fn pool_limit() -> usize {
+    LIMIT.load(Ordering::Relaxed)
+}
+
+/// Bytes of the chunks made so far (all of them in memory, on the GPU side).
+pub fn pool_chunk_bytes() -> usize {
+    pool().fds.len() * chunk_bytes()
+}
+
+/// Pages an allocation can still get: those free, the rest of the last
+/// chunk, and the chunks the limit leaves room for (`limit_chunks`: `None`,
+/// no limit).
+fn room(free: usize, bump: u32, chunks: usize, per_chunk: u32, limit_chunks: Option<usize>) -> u64 {
+    let Some(limit) = limit_chunks else { return u64::MAX };
+    let in_last = (chunks as u64 * u64::from(per_chunk)).saturating_sub(u64::from(bump));
+    free as u64 + in_last + limit.saturating_sub(chunks) as u64 * u64::from(per_chunk)
+}
 
 struct Pool {
     fds: Vec<i32>,
@@ -126,27 +181,49 @@ fn pool() -> MutexGuard<'static, Pool> {
 impl Pool {
     /// `n` pages as runs of consecutive pages `(first, count)`.
     fn alloc(&mut self, n: usize) -> Option<Vec<(u32, u32)>> {
+        let limit = LIMIT.load(Ordering::Relaxed);
+        if limit != 0 {
+            let chunks = limit / chunk_bytes();
+            if (n as u64) > room(self.free.len(), self.bump, self.fds.len(), per_chunk(), Some(chunks)) {
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| {
+                    eprintln!(
+                        "xcl-linux: memory: REFUSED {} MiB more title memory: the pool holds {} MiB of {} MiB allowed \
+                         (memory the GPU uses is pinned and cannot be swapped; past this the machine would lock up). \
+                         XCL_POOL_LIMIT_MB=<n> sets the limit, 0 removes it",
+                        n * GRANULE >> 20,
+                        self.fds.len() * chunk_bytes() >> 20,
+                        limit >> 20
+                    );
+                });
+                return None;
+            }
+        }
         let mut runs: Vec<(u32, u32)> = Vec::new();
         let mut left = n as u32;
         while left > 0 {
             if let Some(p) = self.free.pop() {
                 match runs.last_mut() {
                     // A run never crosses chunks: each is its own file.
-                    Some(r) if r.0 + r.1 == p && p % PAGES_PER_CHUNK != 0 => r.1 += 1,
+                    Some(r) if r.0 + r.1 == p && p % per_chunk() != 0 => r.1 += 1,
                     _ => runs.push((p, 1)),
                 }
                 left -= 1;
                 continue;
             }
-            let chunk_end = (self.fds.len() as u32) * PAGES_PER_CHUNK;
+            let chunk_end = (self.fds.len() as u32) * per_chunk();
             if self.bump == chunk_end {
-                let fd = provider().chunk(self.fds.len(), CHUNK)?;
+                let fd = provider().chunk(self.fds.len(), chunk_bytes())?;
                 self.fds.push(fd);
+                let made = self.fds.len();
+                if made.is_power_of_two() || made % 4 == 0 {
+                    eprintln!("xcl-linux: memory: pool chunk {made} made: {} MiB of title memory (on the GPU side: pinned)", made * chunk_bytes() >> 20);
+                }
             }
-            let chunk_end = (self.fds.len() as u32) * PAGES_PER_CHUNK;
+            let chunk_end = (self.fds.len() as u32) * per_chunk();
             let take = left.min(chunk_end - self.bump);
             match runs.last_mut() {
-                Some(r) if r.0 + r.1 == self.bump && self.bump % PAGES_PER_CHUNK != 0 => r.1 += take,
+                Some(r) if r.0 + r.1 == self.bump && self.bump % per_chunk() != 0 => r.1 += take,
                 _ => runs.push((self.bump, take)),
             }
             self.bump += take;
@@ -157,8 +234,8 @@ impl Pool {
     }
 
     fn release(&mut self, page: u32) {
-        let fd = self.fds[(page / PAGES_PER_CHUNK) as usize];
-        provider().discard(fd, (page % PAGES_PER_CHUNK) as usize * GRANULE, GRANULE);
+        let fd = self.fds[(page / per_chunk()) as usize];
+        provider().discard(fd, (page % per_chunk()) as usize * GRANULE, GRANULE);
         self.free.push(page);
         self.used -= 1;
     }
@@ -179,7 +256,7 @@ impl Pool {
     }
 
     fn place(&self, page: u32) -> (i32, usize) {
-        (self.fds[(page / PAGES_PER_CHUNK) as usize], (page % PAGES_PER_CHUNK) as usize * GRANULE)
+        (self.fds[(page / per_chunk()) as usize], (page % per_chunk()) as usize * GRANULE)
     }
 }
 
@@ -194,19 +271,19 @@ pub fn page_ptr(page: u32) -> Option<*mut u8> {
     static VIEWS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
     let (fd, off) = {
         let p = pool();
-        if (page / PAGES_PER_CHUNK) as usize >= p.fds.len() {
+        if (page / per_chunk()) as usize >= p.fds.len() {
             return None;
         }
         p.place(page)
     };
-    let chunk = (page / PAGES_PER_CHUNK) as usize;
+    let chunk = (page / per_chunk()) as usize;
     let mut v = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
     while v.len() <= chunk {
         v.push(0);
     }
     if v[chunk] == 0 {
         // SAFETY: a new shared view of a pool chunk.
-        let p = unsafe { libc::mmap(std::ptr::null_mut(), CHUNK, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, fd, 0) };
+        let p = unsafe { libc::mmap(std::ptr::null_mut(), chunk_bytes(), libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, fd, 0) };
         if p == libc::MAP_FAILED {
             return None;
         }
@@ -749,7 +826,7 @@ pub fn map_physical(va: usize, pages: &[Option<u32>], prot: u32) -> bool {
             Some(first) => {
                 // A run of consecutive pages maps in one call.
                 let mut n = 1;
-                while i + n < pages.len() && pages[i + n] == Some(first + n as u32) && (first + n as u32) % PAGES_PER_CHUNK != 0 {
+                while i + n < pages.len() && pages[i + n] == Some(first + n as u32) && (first + n as u32) % per_chunk() != 0 {
                     n += 1;
                 }
                 let (fd, off) = pool().place(first);
@@ -802,14 +879,25 @@ mod tests {
 
     use super::*;
 
+    /// The pool's room under a limit: free pages, the rest of the last
+    /// chunk, and whole chunks the limit allows; none past it.
+    #[test]
+    fn the_pool_limit_counts_free_pages_and_chunks_left() {
+        assert_eq!(room(0, 0, 0, 16, None), u64::MAX, "no limit");
+        assert_eq!(room(0, 0, 0, 16, Some(2)), 32, "two chunks to make");
+        assert_eq!(room(3, 20, 2, 16, Some(2)), 3 + 12, "free pages and the last chunk's rest");
+        assert_eq!(room(1, 32, 2, 16, Some(2)), 1, "full: only what was given back");
+        assert_eq!(room(0, 48, 3, 16, Some(2)), 0, "over the limit (set late): nothing more");
+    }
+
     #[test]
     fn runs_never_cross_a_chunk() {
         // A pool of its own, near the end of its first chunk (the second
         // chunk is a new, empty file).
-        let mut p = Pool { fds: vec![-1], bump: PAGES_PER_CHUNK - 2, free: Vec::new(), used: 0, shown: None, held: None };
-        assert_eq!(p.alloc(4).unwrap(), vec![(PAGES_PER_CHUNK - 2, 2), (PAGES_PER_CHUNK, 2)]);
-        let mut p = Pool { fds: vec![-1, -1], bump: 2 * PAGES_PER_CHUNK, free: vec![PAGES_PER_CHUNK, PAGES_PER_CHUNK - 1], used: 2, shown: None, held: None };
-        assert_eq!(p.alloc(2).unwrap(), vec![(PAGES_PER_CHUNK - 1, 1), (PAGES_PER_CHUNK, 1)]);
+        let mut p = Pool { fds: vec![-1], bump: per_chunk() - 2, free: Vec::new(), used: 0, shown: None, held: None };
+        assert_eq!(p.alloc(4).unwrap(), vec![(per_chunk() - 2, 2), (per_chunk(), 2)]);
+        let mut p = Pool { fds: vec![-1, -1], bump: 2 * per_chunk(), free: vec![per_chunk(), per_chunk() - 1], used: 2, shown: None, held: None };
+        assert_eq!(p.alloc(2).unwrap(), vec![(per_chunk() - 1, 1), (per_chunk(), 1)]);
     }
 
     #[test]

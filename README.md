@@ -36,6 +36,11 @@ which turns the title's shaders into Vulkan shaders.
 - **Plenty of system RAM: 32 GB or more for now.** Besides the title's own memory (about 10 GB),
   xcl-linux currently keeps about 16 GB of GPU data in system RAM within the first minute. With
   less RAM the machine may start swapping and become unresponsive (see Known issues).
+  The title's memory is shared with the GPU through `/dev/udmabuf`, which pins it (it cannot be
+  swapped out). At startup xcl-linux compares `MemAvailable` with what it needs and, when short,
+  turns on a low-memory mode (smaller budgets, and a hard limit on title memory so that the title
+  fails instead of the machine locking up); `XCL_LOW_MEMORY=1` forces it, `=0` keeps it off,
+  `XCL_POOL_LIMIT_MB=<n>` sets the limit (0: none). See `crates/xl-gpu/src/lowmem.rs`.
 - **A Vulkan 1.3 GPU and driver** with mesh shaders and ray tracing, which modern titles need:
   - **AMD** (RDNA2 or newer, Mesa RADV): the platform it is developed and tested on (RDNA3).
   - **NVIDIA** (RTX 20 series or newer, proprietary driver or NVK): meant to work, but **not tested

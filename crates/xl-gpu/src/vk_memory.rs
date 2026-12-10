@@ -142,6 +142,9 @@ fn install_once() -> bool {
         }
     };
     host_forms(gpu);
+    // Budgets by the PC's memory, the pool's limit and chunk size: before
+    // the first chunk.
+    crate::lowmem::check(gpu);
     let space = match Space::new(gpu, (SPACE.1 - SPACE.0) as u64) {
         Ok(s) => s,
         Err(e) => {
