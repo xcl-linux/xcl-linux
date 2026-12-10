@@ -410,7 +410,15 @@ pub(crate) mod used {
             None => format!("{key:016x} -"),
             Some(t) => {
                 let colors: Vec<String> = t.colors.iter().map(|f| f.as_raw().to_string()).collect();
-                format!("{key:016x} {} {} {}", if colors.is_empty() { ".".to_owned() } else { colors.join(",") }, t.depth.as_raw(), u8::from(t.rects))
+                // A quad mask variant (`vk::quad`): ` q` after the targets
+                // (earlier builds read the line without it).
+                format!(
+                    "{key:016x} {} {} {}{}",
+                    if colors.is_empty() { ".".to_owned() } else { colors.join(",") },
+                    t.depth.as_raw(),
+                    u8::from(t.rects),
+                    if t.quad { " q" } else { "" }
+                )
             }
         }
     }
@@ -429,7 +437,8 @@ pub(crate) mod used {
         };
         let depth = vk::Format::from_raw(w.next()?.parse().ok()?);
         let rects = w.next()? == "1";
-        Some((key, Some(Targets { colors, depth, rects })))
+        let quad = w.next() == Some("q");
+        Some((key, Some(Targets { colors, depth, rects, quad })))
     }
 
     struct Used {
@@ -484,9 +493,12 @@ pub(crate) mod used {
 
         #[test]
         fn a_line_reads_back_as_written() {
-            let t = Targets { colors: vec![vk::Format::R8G8B8A8_UNORM, vk::Format::R16G16B16A16_SFLOAT], depth: vk::Format::D32_SFLOAT, rects: true };
-            assert_eq!(parse(&line(0xabc, Some(&t))), Some((0xabc, Some(t))));
-            let none = Targets { colors: Vec::new(), depth: vk::Format::UNDEFINED, rects: false };
+            let t = Targets { colors: vec![vk::Format::R8G8B8A8_UNORM, vk::Format::R16G16B16A16_SFLOAT], depth: vk::Format::D32_SFLOAT, rects: true, quad: false };
+            assert_eq!(parse(&line(0xabc, Some(&t))), Some((0xabc, Some(t.clone()))));
+            let q = Targets { quad: true, ..t.clone() };
+            assert!(line(0xabc, Some(&q)).ends_with(" 1 q"));
+            assert_eq!(parse(&line(0xabc, Some(&q))), Some((0xabc, Some(q))));
+            let none = Targets { colors: Vec::new(), depth: vk::Format::UNDEFINED, rects: false, quad: false };
             assert_eq!(parse(&line(7, Some(&none))), Some((7, Some(none))));
             assert_eq!(parse(&line(u64::MAX, None)), Some((u64::MAX, None)));
             assert_eq!(parse("zz -"), None);

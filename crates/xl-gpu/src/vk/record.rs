@@ -62,6 +62,8 @@ pub(crate) enum Cmd {
     BlendFactor([f32; 4]),
     StencilRef(u32),
     DepthBounds(f32, f32),
+    /// The quad sample mask (`super::quad`), until the next pipeline set.
+    QuadMask(u64),
     Index { address: u64, size: u32, format: u32 },
     Vertex { start: u32, views: Vec<(u64, u32, u32)> },
     /// Color targets by slot (`None`: no target there, as D3D12's null
@@ -96,7 +98,7 @@ pub(crate) enum Cmd {
 
 impl Cmd {
     /// One line about it (diagnostics).
-    fn brief(&self) -> String {
+    pub(crate) fn brief(&self) -> String {
         match self {
             Cmd::Pipeline(p) => format!("pipeline {p:x}"),
             Cmd::Heaps(h) => format!("heaps {h:x?}"),
@@ -104,6 +106,7 @@ impl Cmd {
             Cmd::Constants { compute, slot, offset, values } => format!("constants c={compute} {slot}+{offset} {:x?}", &values[..values.len().min(8)]),
             Cmd::RootView { compute, slot, address } => format!("view c={compute} {slot} {address:x}"),
             Cmd::Topology(t) => format!("topology {t}"),
+            Cmd::QuadMask(m) => format!("quad mask {m:#018x}"),
             Cmd::Indirect { kind, stride, max, args, count } => format!("indirect kind {kind} {max}x{stride} at {args:x} count {count:x}"),
             Cmd::WaitValue { address, comparison, reference, .. } => format!("wait {address:x} cmp {comparison} ref {reference:x}"),
             Cmd::Vertex { start, views } => format!("vertex {start} {views:x?}"),
@@ -666,6 +669,10 @@ struct Replay<'a> {
     /// The bound pipeline's own reference in place of `stencil` (`Fixed::stencil_value`).
     stencil_value: Option<u32>,
     bounds: (f32, f32),
+    /// The quad sample mask set since the pipeline (`super::quad`).
+    quad: Option<u64>,
+    /// The mask the pipeline being drawn with is given (its variant's).
+    quad_drawn: u64,
     index: Option<(u64, u32, u32)>,
     vertex: [(u64, u32, u32); VERTEX_TABLE_ENTRIES as usize],
     targets: (Vec<Option<Target>>, Option<Target>),
@@ -1718,6 +1725,12 @@ impl Replay<'_> {
             }
             tracing::info!(pipe = %pipe.name, push = ?words, ?views, "vulkan: push");
         }
+        if let Some(at) = pipe.quad_at {
+            let at = at as usize;
+            if at + 8 <= bytes.len() {
+                bytes[at..at + 8].copy_from_slice(&self.quad_drawn.to_le_bytes());
+            }
+        }
         // SAFETY: recording into our command buffer with the pipeline's layout.
         unsafe { self.d().cmd_push_constants(self.cb, pipe.layout, vk::ShaderStageFlags::ALL, 0, &bytes) };
     }
@@ -1853,7 +1866,7 @@ impl Replay<'_> {
         // SAFETY: recording into our command buffer; views live for the run.
         unsafe { self.d().cmd_begin_rendering(self.cb, &info) };
         self.rendering = true;
-        self.formats = super::pipes::Targets { colors: formats, depth: depth_format, rects: false };
+        self.formats = super::pipes::Targets { colors: formats, depth: depth_format, rects: false, quad: false };
         true
     }
 
@@ -1931,6 +1944,27 @@ impl Replay<'_> {
             if wait::waits(mode, once, wait::loading()) {
                 wait = Wait::Made;
             }
+        }
+        // The quad sample mask leaving pixels out: the pipeline's variant
+        // that keeps the others (`super::quad`), made for this pipeline
+        // the first time; until it is made, drawn whole (as before), or
+        // left out when the mask keeps no pixel.
+        if !compute
+            && let Some(pixels) = super::quad::masked(self.quad)
+            && super::quad::on()
+        {
+            let variant = targets.as_ref().map(|t| super::pipes::Targets { quad: true, ..t.clone() });
+            let wait_variant = if matches!(wait, Wait::Made) && !crate::pipeline::vk_pipe_made(self.pipeline as This, variant.as_ref()) { Wait::Made } else { Wait::Up(std::time::Duration::ZERO) };
+            if let Some(pipe) = crate::pipeline::vk_pipe(self.pipeline as This, variant.as_ref(), wait_variant) {
+                super::quad::count(super::quad::VARIANT);
+                self.quad_drawn = self.quad.unwrap_or(u64::MAX);
+                return Some(pipe);
+            }
+            if pixels == 0 {
+                super::quad::count(super::quad::LEFT_OUT);
+                return None;
+            }
+            super::quad::count(super::quad::WHOLE);
         }
         let made = crate::pipeline::vk_pipe(self.pipeline as This, targets.as_ref(), wait);
         if made.is_none() {
@@ -3002,7 +3036,12 @@ impl Replay<'_> {
 
     fn run(&mut self, cmd: &Cmd) {
         match cmd {
-            Cmd::Pipeline(p) => self.pipeline = *p,
+            Cmd::Pipeline(p) => {
+                self.pipeline = *p;
+                // A pipeline set puts its own sample mask back.
+                self.quad = None;
+            }
+            Cmd::QuadMask(m) => self.quad = Some(*m),
             Cmd::Heaps(hs) => {
                 self.heaps = [None, None];
                 for &h in hs {
@@ -3331,6 +3370,7 @@ fn is_work(c: &Cmd) -> bool {
             | Cmd::BlendFactor(_)
             | Cmd::StencilRef(_)
             | Cmd::DepthBounds(..)
+            | Cmd::QuadMask(_)
             | Cmd::Index { .. }
             | Cmd::Vertex { .. }
             | Cmd::Targets { .. }
@@ -3537,13 +3577,15 @@ fn run_some(gpu: &Gpu, lists: &[&Recording], from: (usize, usize)) -> Result<Par
             stencil: 0,
             stencil_value: None,
             bounds: (0.0, 1.0),
+            quad: None,
+            quad_drawn: u64::MAX,
             index: None,
             vertex: [(0, 0, 0); VERTEX_TABLE_ENTRIES as usize],
             targets: (Vec::new(), None),
             rendering: false,
             depth_twin: None,
             snap_groups: [0; 3],
-            formats: super::pipes::Targets { colors: Vec::new(), depth: vk::Format::UNDEFINED, rects: false },
+            formats: super::pipes::Targets { colors: Vec::new(), depth: vk::Format::UNDEFINED, rects: false, quad: false },
             work: 0,
             dropped: 0,
             fence,
