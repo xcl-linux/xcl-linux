@@ -156,7 +156,9 @@ static APPLY_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 static PLACED: AtomicBool = AtomicBool::new(false);
 
 /// Puts `output` into the settings block at `block`, and the legacy
-/// interface layout when `legacy`.
+/// interface layout when `legacy`; without it the layout flag is cleared
+/// (a block the title saved after a run below 4K may hold it, and at 4K on
+/// Series X its pool has no room for the layout: two 4K surfaces more).
 ///
 /// # Safety
 /// `block` is a writable settings block (0x6F8 bytes).
@@ -165,8 +167,8 @@ unsafe fn fill_block(block: *mut u8, output: (u32, u32), legacy: bool) {
     unsafe {
         block.add(OUTPUT_SIZE).cast::<u32>().write_unaligned(output.0);
         block.add(OUTPUT_SIZE + 4).cast::<u32>().write_unaligned(output.1);
+        block.add(LEGACY_FLAG).write(u8::from(legacy));
         if legacy {
-            block.add(LEGACY_FLAG).write(1);
             block.add(LEGACY_SIZE).cast::<u32>().write_unaligned(LEGACY_UI.0);
             block.add(LEGACY_SIZE + 4).cast::<u32>().write_unaligned(LEGACY_UI.1);
         }
@@ -464,11 +466,12 @@ mod tests {
     #[test]
     fn the_settings_block_gets_the_size_and_below_4k_the_4k_layout() {
         let mut block = vec![0u8; 0x6f8];
+        block[0x638] = 1; // as a block saved after a run with the layout
         // SAFETY: a block of the size.
         unsafe { fill_block(block.as_mut_ptr(), (2560, 1440), false) };
         let u32_at = |b: &[u8], at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
         assert_eq!((u32_at(&block, 0x654), u32_at(&block, 0x658)), (2560, 1440));
-        assert_eq!(block[0x638], 0, "no layout unless the pool was resized");
+        assert_eq!(block[0x638], 0, "no layout unless the pool was resized: a saved one cleared");
         // SAFETY: as above.
         unsafe { fill_block(block.as_mut_ptr(), (1280, 720), true) };
         assert_eq!((u32_at(&block, 0x654), u32_at(&block, 0x658)), (1280, 720));
