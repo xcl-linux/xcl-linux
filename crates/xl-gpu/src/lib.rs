@@ -100,6 +100,7 @@ mod safecopy;
 mod sampler;
 pub mod shader_cache;
 pub mod streamed;
+mod texevents;
 #[cfg(windows)]
 mod shadow;
 pub(crate) mod signature;

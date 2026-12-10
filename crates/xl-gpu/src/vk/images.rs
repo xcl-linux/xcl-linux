@@ -1632,7 +1632,20 @@ fn quick_print(va: u64, size: u64) -> u64 {
 /// [`load`] loads it again, as one the lane made (that copy after the
 /// first).
 fn take_upload(image: &Arc<Image>, u: &super::texahead::Upload) {
-    let fresh = range_of(image).is_some_and(|(at, size, _)| written_generation(at, size).is_some_and(|(g, _)| g == u.generation) && quick_print(at, size) == u.print);
+    let fresh = range_of(image).is_some_and(|(at, size, _)| match written_generation(at, size) {
+        Some((g, _)) if g == u.generation => quick_print(at, size) == u.print,
+        // Final since it was read (prepared at its view's creation, which
+        // comes before the placement's end, `crate::texevents`): the
+        // loader had written it all by then and nothing writes it from
+        // the placement on, so its sampled fingerprint tells. Loaded for
+        // that generation.
+        Some((g, _)) if g & crate::streamed::FINAL == crate::streamed::FINAL && quick_print(at, size) == u.print => {
+            image.print.store(g, Ordering::Relaxed);
+            image.final_gen.store(g, Ordering::Relaxed);
+            true
+        }
+        _ => false,
+    });
     if !fresh {
         super::texahead::stale();
         image.print.store(0, Ordering::Relaxed);
@@ -4957,6 +4970,56 @@ pub(crate) mod tests {
         crate::streamed::tests::set_active(false);
         drop(image);
         let_go_placed(base);
+    }
+
+    /// A texture prepared ahead before its memory was placed (its view is
+    /// made in the place, `crate::texevents`) is taken as loaded for the
+    /// placement when its sampled bytes are unchanged, and loaded once
+    /// more when they changed.
+    #[test]
+    fn a_texture_prepared_before_its_placement_is_taken_as_final() {
+        let name = "a_texture_prepared_before_its_placement_is_taken_as_final";
+        let gpu = match xl_vk::gpu() {
+            Ok(g) => g,
+            Err(e) => return xl_vk::skip_test(name, e),
+        };
+        if let Err(why) = crate::dirty::available() {
+            return xl_vk::skip_test(name, why);
+        }
+        if !super::super::texahead::on() {
+            return xl_vk::skip_test(name, "textures ahead off");
+        }
+        // Alone on the textures prepared ahead (another test drops what is
+        // not taken).
+        let _one = super::super::heaps::tests::hold_ahead();
+        let _serial = crate::streamed::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        crate::streamed::tests::reset();
+        crate::streamed::tests::set_active(true);
+        let one = crate::streamed::Windows { cpu: 0, size: 0, gpu: 0 };
+        let desc = texture_desc(64, 64, 1, 1, 28);
+        for changed in [false, true] {
+            let base = shared(16);
+            // SAFETY: our mapping.
+            unsafe { std::ptr::write_bytes(base as *mut u8, 0x5a, 64 << 10) };
+            super::super::texahead::offer(gpu, base, &desc);
+            super::super::texahead::settle();
+            if changed {
+                // SAFETY: our mapping (the first bytes are sampled).
+                unsafe { *(base as *mut u8) = 1 };
+            }
+            crate::streamed::placed(one, &[(base, 64 << 10)]);
+            let uploads = crate::streamed::tests::uploads();
+            let image = of_placed(gpu, base, &desc).expect("an image");
+            load(gpu, &image);
+            assert!(is_final(&image));
+            let g = crate::streamed::final_over(base, 64 * 64 * 4).expect("final");
+            assert_eq!(image.print.load(Ordering::Relaxed), g);
+            assert_eq!(crate::streamed::tests::uploads(), uploads + u64::from(changed), "loaded again only if changed");
+            drop(image);
+            let_go_placed(base);
+        }
+        crate::streamed::tests::reset();
+        crate::streamed::tests::set_active(false);
     }
 
     /// What a frame of texture checks costs the lane while a scene is shown

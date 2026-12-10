@@ -1380,6 +1380,8 @@ pub(crate) extern "win64" fn create_placed_srv(
 ) {
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
         record(handle, View::Placed(false, resource, desc));
+        // Its texture prepared from now (`crate::texevents`).
+        crate::texevents::placed_view(&resource, &desc);
     }
 }
 

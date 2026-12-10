@@ -108,6 +108,10 @@ fn listen(events: &[Event]) {
         })
         .collect();
     crate::vk::cache::rebound(&rebound);
+    // What was final there is final no more (`crate::texevents`).
+    for &(va, len, _) in &rebound {
+        crate::texevents::unmapped(va, len);
+    }
 }
 
 /// Tells the translator what the host card is, as VIctoria does from its

@@ -185,18 +185,23 @@ fn table() -> std::sync::MutexGuard<'static, Option<Table>> {
 /// prepared, unless an image stands for it, it is prepared already, or
 /// the budget is near.
 pub(crate) fn offer(gpu: &'static Gpu, address: u64, desc: &ResourceDesc) {
+    offer_counted(gpu, address, desc);
+}
+
+/// [`offer`]; whether it was queued now.
+pub(crate) fn offer_counted(gpu: &'static Gpu, address: u64, desc: &ResourceDesc) -> bool {
     if !on() {
-        return;
+        return false;
     }
-    let Some((key, bytes)) = super::images::preparable(gpu, address, desc) else { return };
+    let Some((key, bytes)) = super::images::preparable(gpu, address, desc) else { return false };
     let mut t = table();
     let t = t.get_or_insert_with(Table::default);
     if t.map.contains_key(&key) {
-        return;
+        return false;
     }
     if t.bytes + bytes > cap() || super::images::live_bytes() + t.bytes + bytes > super::images::image_budget(gpu) {
         COUNTS[OVER].fetch_add(1, Ordering::Relaxed);
-        return;
+        return false;
     }
     COUNTS[OFFERED].fetch_add(1, Ordering::Relaxed);
     t.bytes += bytes;
@@ -205,6 +210,7 @@ pub(crate) fn offer(gpu: &'static Gpu, address: u64, desc: &ResourceDesc) {
     t.queue.push_back((key, address, *desc));
     start_threads(gpu);
     CHANGED.notify_all();
+    true
 }
 
 fn forget(t: &mut Table, key: &Key) {
