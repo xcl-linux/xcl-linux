@@ -522,6 +522,33 @@ fn slot_fast() -> Fast {
     f.unwrap_or(env)
 }
 
+/// `XEL_VK_SLOT_LEAN=0`: slot writes as before. Else (the default) the
+/// slot writes of a sync spend less on what is not the descriptors:
+/// - a slot given no view (a record not a view's, or of a view gone: a
+///   third of the world's 120,000 slot writes a frame, runs of
+///   2026-12-10) is given the null descriptors at once, not made as a
+///   view would be (an empty [`Finished`], its timers and counts);
+/// - the descriptors made are timed one make in [`GET_SAMPLE`] (two clock
+///   readings a make, ~40 ns, for 20,000 makes a frame, mostly constant
+///   buffer views of new addresses), and their time and count are added
+///   to the shared counts once a sync instead of once a make;
+/// - a record made before is found with one hash look-up, not two;
+/// - the newer generation of [`Made`] starts in the map the older one
+///   left (cleared on a worker thread), not in a new one: some 10 MB
+///   allocated and faulted in each time constants of new addresses
+///   turned the generations (every 3 frames in the world).
+///
+/// The heap's bytes, strides table and the images slots hold are the same
+/// either way (`lean_slot_writes_leave_the_heap_as_before`).
+fn slot_lean() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("XEL_VK_SLOT_LEAN").map_or(true, |v| v.trim() != "0"))
+}
+
+/// Makes of descriptors ([`VkHeap::make_in`]) per one timed, with
+/// [`slot_lean`] (the time charged that many times over).
+const GET_SAMPLE: u32 = 16;
+
 /// Syncs of heaps so far (all heaps: [`Finished::checked`] compares them).
 static SYNCS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -653,10 +680,19 @@ struct Slots {
     /// records made before ([`slot_fast`]).
     sync: u64,
     fast: Fast,
+    /// [`slot_lean`], read at the sync's start.
+    lean: bool,
+    /// With [`Slots::lean`], the descriptors made in this sync: their time
+    /// (as [`VkHeap::make_in`] charges it) and count, added to the shared
+    /// counts at its end.
+    got: (u64, u64),
     /// Tests: [`Slots::fast`] whatever [`slot_fast`] says, and the
     /// puts kept or not whatever [`puts_later`] says.
     #[cfg(test)]
     forced: Option<Fast>,
+    /// Tests: [`Slots::lean`] whatever [`slot_lean`] says.
+    #[cfg(test)]
+    forced_lean: Option<bool>,
     #[cfg(test)]
     forced_puts: Option<bool>,
     /// Tests: threads a sync runs on ([`super::slotpool::threads`]) and
@@ -676,8 +712,12 @@ impl Slots {
             made_constants: Made { kind: "constants", ..Made::default() },
             sync: 0,
             fast: Fast::Off,
+            lean: false,
+            got: (0, 0),
             #[cfg(test)]
             forced: None,
+            #[cfg(test)]
+            forced_lean: None,
             #[cfg(test)]
             forced_puts: None,
             #[cfg(test)]
@@ -709,9 +749,26 @@ impl Slots {
     fn begin(&mut self) {
         self.sync = SYNCS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         self.fast = slot_fast();
+        self.lean = slot_lean();
         #[cfg(test)]
         if let Some(f) = self.forced {
             self.fast = f;
+        }
+        #[cfg(test)]
+        if let Some(l) = self.forced_lean {
+            self.lean = l;
+        }
+        for made in [&mut self.made, &mut self.made_constants] {
+            made.lean = self.lean;
+        }
+    }
+
+    /// The descriptors made and kept in [`Slots::got`] go to the shared
+    /// counts.
+    fn charge_got(&mut self) {
+        let (ns, n) = std::mem::take(&mut self.got);
+        if n > 0 {
+            super::timing::part_add(super::timing::Part::GetDescriptor, std::time::Duration::from_nanos(ns), n);
         }
     }
 }
@@ -783,6 +840,16 @@ impl Sink {
         }
     }
 
+    /// [`Sink::put`] of what is made of no view: the null descriptor in
+    /// every array the slot was not null in, no stride.
+    fn put_null(&mut self, heap: &VkHeap, slot: u32, shown: &mut u16) {
+        match self {
+            Sink::Now => heap.put_bytes(layouts(xl_vk::gpu().expect("device")), slot, *shown, 0, (0, 0), &[]),
+            Sink::Later(l) => l.puts.push((slot, *shown, 0, (0, 0), l.bytes.len())),
+        }
+        *shown = 0;
+    }
+
     /// The slot (`held`, its entry) holds `image` from now on, or once
     /// the batch's bytes are put.
     fn hold(&mut self, slot: u32, held: &mut Option<Arc<super::images::Image>>, image: Option<Arc<super::images::Image>>) {
@@ -845,6 +912,11 @@ struct Made {
     /// many times they turned.
     kind: &'static str,
     turns: u64,
+    /// [`slot_lean`] (set at each sync's start).
+    lean: bool,
+    /// With [`Made::lean`]: the map of the generation let go of last,
+    /// emptied on a worker thread, for the next newer one.
+    spare: Arc<Mutex<Option<HashMap<u64, Finished, std::hash::BuildHasherDefault<Mix>>>>>,
 }
 
 /// Entries of each of [`Made`]'s generations.
@@ -880,8 +952,16 @@ impl Made {
         let spaced = crate::vk_memory::space().is_some();
         if spaced != self.spaced {
             // Buffer views made before were made without addresses.
-            *self = Made { spaced, kind: self.kind, ..Made::default() };
+            *self = Made { spaced, kind: self.kind, lean: self.lean, ..Made::default() };
             return None;
+        }
+        if self.lean && self.now.len() < MADE {
+            // One look-up of the newer generation (not full: an entry
+            // brought from the older one turns nothing, as in `insert`).
+            return match self.now.entry(key) {
+                std::collections::hash_map::Entry::Occupied(e) => Some(e.into_mut()),
+                std::collections::hash_map::Entry::Vacant(e) => Some(e.insert(self.before.remove(&key)?)),
+            };
         }
         if !self.now.contains_key(&key) {
             let f = self.before.remove(&key)?;
@@ -923,12 +1003,25 @@ impl Made {
             }
             // (Room made at once: grown a doubling at a time, the newer was
             // copied over 16 times a generation.)
-            let now = std::mem::replace(&mut self.now, HashMap::with_capacity_and_hasher(MADE, Default::default()));
+            let fresh = if self.lean { self.spare.lock().unwrap_or_else(|e| e.into_inner()).take() } else { None };
+            let fresh = fresh.unwrap_or_else(|| HashMap::with_capacity_and_hasher(MADE, Default::default()));
+            let now = std::mem::replace(&mut self.now, fresh);
             let old = std::mem::replace(&mut self.before, now);
             // Let go of on a worker thread: 65,536 entries and their bytes
             // freed took a millisecond of the sync.
             static DROPS: OnceLock<Arc<super::workers::Group>> = OnceLock::new();
-            super::workers::spawn(DROPS.get_or_init(super::workers::Group::new), move || drop(old));
+            let spare = self.lean.then(|| self.spare.clone());
+            super::workers::spawn(DROPS.get_or_init(super::workers::Group::new), move || {
+                let mut old = old;
+                match spare {
+                    // Emptied, its room kept for the next generation.
+                    Some(spare) => {
+                        old.clear();
+                        *spare.lock().unwrap_or_else(|e| e.into_inner()) = Some(old);
+                    }
+                    None => drop(old),
+                }
+            });
         }
     }
 }
@@ -1180,14 +1273,18 @@ impl VkHeap {
     /// even with the same record; else (the audit, the sweep) it stays null.
     fn sync_ranges(&self, gpu: &Gpu, shadow: &mut [[u32; 3]], slots: &mut Slots, ranges: Vec<(u32, u32)>, told: bool) -> (u32, u32) {
         let (threads, least) = slots.threads();
-        if threads > 1 && self.shareable(slots) {
+        let r = if threads > 1 && self.shareable(slots) {
             let ranges = merged(ranges, self.count.min(shadow.len() as u32));
             if ranges.iter().map(|&(a, b)| b - a).sum::<u32>() >= least {
-                return self.sync_shared(gpu, shadow, slots, ranges, told, threads);
+                self.sync_shared(gpu, shadow, slots, ranges, told, threads)
+            } else {
+                self.sync_serial(gpu, shadow, slots, ranges, told)
             }
-            return self.sync_serial(gpu, shadow, slots, ranges, told);
-        }
-        self.sync_serial(gpu, shadow, slots, ranges, told)
+        } else {
+            self.sync_serial(gpu, shadow, slots, ranges, told)
+        };
+        slots.charge_got();
+        r
     }
 
     /// [`VkHeap::sync_ranges`] on this thread alone.
@@ -1573,7 +1670,7 @@ impl VkHeap {
                 continue;
             }
             let mut got = (out.made_ns, out.gets);
-            let (mut f, image, keep) = self.make_in(gpu, Some(v), &mut got);
+            let (mut f, image, keep) = self.make_in(gpu, Some(v), &mut got, false);
             (out.made_ns, out.gets) = got;
             debug_assert!(image.is_none());
             f.checked = sync;
@@ -1664,10 +1761,16 @@ impl VkHeap {
             self.put(sets::SAMPLER_HEAP, slot, &b);
             return;
         }
-        let Slots { held, sets: shown, made, made_constants, sync, fast, .. } = slots;
-        let (sync, fast) = (*sync, *fast);
+        let Slots { held, sets: shown, made, made_constants, sync, fast, lean, got, .. } = slots;
+        let (sync, fast, lean) = (*sync, *fast, *lean);
         let made = if split_made() && constant_record(words) { made_constants } else { made };
         let (Some(held), Some(shown)) = (held.get_mut(slot as usize), shown.get_mut(slot as usize)) else { return };
+        if lean && view.is_none() && !super::timing::counts_on() {
+            // What [`VkHeap::make`] makes of no view, put as it is.
+            sink.put_null(self, slot, shown);
+            sink.hold(slot, held, None);
+            return;
+        }
         let key = Made::key(words);
         // A writable buffer view tells the card copies (`cache`) each time a
         // slot is given it, made before or not: copies of its pages made
@@ -1750,7 +1853,7 @@ impl VkHeap {
             };
             super::timing::counted(kind, u32::from(made.seen(key)));
         }
-        let (mut f, image, keep) = self.make(gpu, view);
+        let (mut f, image, keep) = if lean { self.make_in(gpu, view, got, true) } else { self.make(gpu, view) };
         // (Its image was looked up and shown in the making.)
         f.checked = sync;
         sink.put(self, slot, &f, shown);
@@ -1766,15 +1869,16 @@ impl VkHeap {
     /// short only now).
     fn make(&self, gpu: &Gpu, view: Option<&View>) -> (Finished, Option<Arc<super::images::Image>>, bool) {
         let mut got = (0, 0);
-        let r = self.make_in(gpu, view, &mut got);
+        let r = self.make_in(gpu, view, &mut got, false);
         super::timing::part_add(super::timing::Part::GetDescriptor, std::time::Duration::from_nanos(got.0), got.1);
         r
     }
 
     /// [`VkHeap::make`], the time and count of the descriptors got added
     /// to `got` (not to the shared counts: threads making at once would
-    /// wait for each other's).
-    fn make_in(&self, gpu: &Gpu, view: Option<&View>, got: &mut (u64, u64)) -> (Finished, Option<Arc<super::images::Image>>, bool) {
+    /// wait for each other's). `lean` ([`slot_lean`]): the time of one make
+    /// in [`GET_SAMPLE`] is taken, charged that many times over.
+    fn make_in(&self, gpu: &Gpu, view: Option<&View>, got: &mut (u64, u64), lean: bool) -> (Finished, Option<Arc<super::images::Image>>, bool) {
         // Read once: looked up for each of ~90,000 slot writes a frame, the
         // environment cost more than the writes.
         static DUMMY: OnceLock<bool> = OnceLock::new();
@@ -1824,7 +1928,39 @@ impl VkHeap {
         }
         let mut made = 0u16;
         let mut bytes = Vec::new();
+        if lean {
+            thread_local! {
+                static N: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+            }
+            // The bytes allocated once, at their size.
+            let size: u64 = (1..HEAP_SETS).filter(|&set| out[set].is_some() && set_type(set as u32).is_some()).map(|set| l.size[set]).sum();
+            bytes = vec![0; size as usize];
+            let timed = size > 0
+                && N.with(|c| {
+                    let n = c.get().wrapping_add(1);
+                    c.set(n);
+                    n % GET_SAMPLE == 0
+                });
+            let t0 = timed.then(std::time::Instant::now);
+            let mut at = 0;
+            for set in 1..HEAP_SETS {
+                let Some(t) = set_type(set as u32) else { continue };
+                if let Some(d) = out[set].take() {
+                    let n = l.size[set] as usize;
+                    get(gpu, t, d, &mut bytes[at..at + n]);
+                    at += n;
+                    got.1 += 1;
+                    made |= 1 << set;
+                }
+            }
+            if let Some(t0) = t0 {
+                got.0 += t0.elapsed().as_nanos() as u64 * u64::from(GET_SAMPLE);
+            }
+        }
         for set in 1..HEAP_SETS {
+            if lean {
+                break;
+            }
             let Some(t) = set_type(set as u32) else { continue };
             if let Some(d) = out[set].take() {
                 let at = bytes.len();
@@ -2996,6 +3132,92 @@ mod tests {
         assert!(s.made.now.values().all(|f| f.checked <= s.sync), "checked in this sync or before");
     }
 
+    /// The lean slot writes ([`slot_lean`]) leave the heap as the writes
+    /// before them: every array's bytes, the strides table, the images
+    /// held and the arrays each slot is not null in, through rounds of
+    /// syncs of records made before, records of no view (null words, other
+    /// words, a stale table entry), constants of new addresses (enough to
+    /// turn [`Made`]'s generations, the newer starting in the spare map),
+    /// and an image gone; with the fast copies on and off, puts kept and
+    /// put at once.
+    #[test]
+    fn lean_slot_writes_leave_the_heap_as_before() {
+        let name = "lean_slot_writes_leave_the_heap_as_before";
+        let gpu = match xl_vk::gpu() {
+            Ok(g) => g,
+            Err(e) => return xl_vk::skip_test(name, e),
+        };
+        let mut records = test_records(6, 8, 6);
+        records.push([0; 3]);
+        records.push([0, 5, 9]);
+        records.push([crate::descriptor::VIEW_TAG, 0xfff_fff0, 7]);
+        let n = 4096u32;
+        let mirrors: Vec<(Arc<VkHeap>, u64)> = (0..2).map(|_| test_mirror(gpu, n)).collect();
+        let (_, scratch) = crate::descriptor::test_view_heap(1);
+        let ways = [(Fast::On, true), (Fast::Off, false), (Fast::Check, true), (Fast::On, false)];
+        let mut x = 0x2545_f491u64;
+        let mut rand = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let turns = |m: &VkHeap| {
+            let s = m.slots.lock().unwrap();
+            s.made_constants.turns
+        };
+        let rounds = 72u32;
+        for round in 0..rounds {
+            if round == 20 {
+                // An image goes: its records are made anew.
+                let Some(View::Placed(_, _, d)) = crate::descriptor::view_of(records[0]) else { panic!("a placed view") };
+                for (m, _) in &mirrors {
+                    let mut s = m.slots.lock().unwrap();
+                    let Slots { held, sets, .. } = &mut *s;
+                    for i in 0..n as usize {
+                        if held[i].is_some() {
+                            m.null_slot(i as u32, &mut sets[i]);
+                            swap_held(&mut held[i], None);
+                        }
+                    }
+                }
+                super::super::images::let_go_placed(u64::from(d[10]) | u64::from(d[11]) << 32);
+            }
+            let (fast, later) = ways[round as usize % ways.len()];
+            let these: Vec<[u32; 3]> = (0..n)
+                .map(|_| {
+                    if rand() % 2 == 0 {
+                        // A constant of a new address.
+                        crate::descriptor::create_cbv(std::ptr::null(), &[0x60_0000 + ((rand() % 0x10_0000) as u32) * 256, 0, 256, 0], scratch);
+                        // SAFETY: the slot just written.
+                        unsafe { (scratch as *const [u32; 3]).read_unaligned() }
+                    } else {
+                        records[(rand() % records.len() as u64) as usize]
+                    }
+                })
+                .collect();
+            for (k, (m, start)) in mirrors.iter().enumerate() {
+                {
+                    let mut s = m.slots.lock().unwrap();
+                    (s.forced, s.forced_puts, s.forced_lean, s.forced_threads) = (Some(fast), Some(later), Some(k == 1), Some((1, 0)));
+                }
+                put_records(*start, 0, &these);
+                sync_all(gpu, m);
+            }
+            let state = |m: &VkHeap| {
+                let s = m.slots.lock().unwrap();
+                (s.sets.clone(), s.gone.clone())
+            };
+            assert_eq!(state(&mirrors[1].0), state(&mirrors[0].0), "round {round}: the arrays not null, the slots let go of");
+            for (i, (a, b)) in all_slots(gpu, &mirrors[1].0, n).iter().zip(&all_slots(gpu, &mirrors[0].0, n)).enumerate() {
+                assert_eq!(a, b, "round {round}, {fast:?}, puts kept {later}: slot {i}'s bytes, stride and image held");
+            }
+        }
+        // (Twice: the second turn's newer generation is the spare map.)
+        assert!(turns(&mirrors[1].0) >= 2, "the constants' generations turned");
+        assert_eq!(turns(&mirrors[1].0), turns(&mirrors[0].0), "as often both ways");
+    }
+
     /// A texture record checked in a sync is looked up again in the next:
     /// once its image went (let go of when nothing showed it), the next
     /// sync's writes of it show the image that stands for the memory now,
@@ -3036,10 +3258,14 @@ mod tests {
     /// that made what they name.
     /// Each of `ways` in turn, on the same mirror (each is a heap's whole
     /// buffer: a test process makes only so many).
-    fn slot_write_ns(gpu: &Gpu, records: &[[u32; 3]], slots: u32, rounds: u32, ways: &[Fast]) -> Vec<f64> {
-        let (m, start) = test_mirror(gpu, slots);
+    /// `same`: of each 10 slots, how many are written again with the record
+    /// they hold (the marks tell of them, the sync reads them and finds
+    /// them unchanged); the cost is per slot read then.
+    fn slot_write_ns(gpu: &Gpu, (m, start): &(Arc<VkHeap>, u64), records: &[[u32; 3]], slots: u32, rounds: u32, ways: &[(Fast, bool)], same: u32) -> Vec<f64> {
+        let (m, start) = (m, *start);
         let put = |round: u32| {
             for i in 0..slots {
+                let round = if i % 10 < same { 0 } else { round };
                 let r = records[((i as usize) * 7 + round as usize) % records.len()];
                 // SAFETY: slot `i` of the heap.
                 unsafe { ((start + 32 * u64::from(i)) as *mut [u32; 3]).write_unaligned(r) };
@@ -3049,8 +3275,11 @@ mod tests {
         sync_all(gpu, &m);
         let mut round = 0;
         ways.iter()
-            .map(|&fast| {
-                m.slots.lock().unwrap().forced = Some(fast);
+            .map(|&(fast, lean)| {
+                {
+                    let mut s = m.slots.lock().unwrap();
+                    (s.forced, s.forced_lean) = (Some(fast), Some(lean));
+                }
                 let mut nanos = 0u128;
                 for _ in 0..rounds {
                     round += 1;
@@ -3062,7 +3291,10 @@ mod tests {
                     let mut s = m.slots.lock().unwrap();
                     s.begin();
                     let t = std::time::Instant::now();
-                    assert_eq!(m.sync_ranges(gpu, &mut shadow, &mut s, vec![(0, slots)], true).0, slots, "every slot changed");
+                    let changed = m.sync_ranges(gpu, &mut shadow, &mut s, vec![(0, slots)], true).0;
+                    if same == 0 {
+                        assert_eq!(changed, slots, "every slot changed");
+                    }
                     nanos += t.elapsed().as_nanos();
                 }
                 nanos as f64 / (f64::from(slots) * f64::from(rounds))
@@ -3288,7 +3520,7 @@ mod tests {
         }
         sync_all(gpu, &m);
         let mut cbv = 0u32;
-        let mut frame = |rand: &mut dyn FnMut() -> u64| -> Vec<(Vec<(u32, [u32; 3])>, Vec<(u32, u32)>)> {
+        let mut frame = |rand: &mut dyn FnMut() -> u64, nulls: u64| -> Vec<(Vec<(u32, [u32; 3])>, Vec<(u32, u32)>)> {
             (0..syncs)
                 .map(|_| {
                     let mut writes = Vec::new();
@@ -3307,6 +3539,10 @@ mod tests {
                                 crate::descriptor::create_cbv(std::ptr::null(), &[0x80_0000 + cbv * 256, 0, 256, 0], scratch);
                                 // SAFETY: the slot just written.
                                 unsafe { (scratch as *const [u32; 3]).read_unaligned() }
+                            } else if roll < 20 + nulls {
+                                // No view's (the world's slot writes of
+                                // 2026-12-10: a third).
+                                [0; 3]
                             } else if roll < 70 {
                                 pool[(rand() % 64) as usize]
                             } else {
@@ -3319,13 +3555,17 @@ mod tests {
                 })
                 .collect()
         };
-        for threads in [1usize, 2, 3, 4, 6, 8] {
-            m.slots.lock().unwrap().forced_threads = Some((threads, SHARE_MIN));
+        let ways = [(1usize, false, 0u64), (1, true, 0), (1, false, 33), (1, true, 33), (2, true, 0), (3, true, 0), (4, true, 0), (6, true, 0), (8, true, 0)];
+        for (threads, lean, nulls) in ways {
+            {
+                let mut s = m.slots.lock().unwrap();
+                (s.forced_threads, s.forced_lean) = (Some((threads, SHARE_MIN)), Some(lean));
+            }
             // A frame to warm up, then the frames timed.
             let (mut nanos, mut changed, mut read) = (0u128, 0u64, 0u64);
             let mut audit = 0u32;
             for f in 0..=frames {
-                let work = frame(&mut rand);
+                let work = frame(&mut rand, nulls);
                 for (writes, ranges) in work {
                     for &(i, r) in &writes {
                         // SAFETY: slot `i` of the heap.
@@ -3348,7 +3588,8 @@ mod tests {
             }
             let ms = nanos as f64 / 1e6 / frames as f64;
             eprintln!(
-                "slot_sync_cost: {threads} threads: {ms:.2} ms a frame, {:.0} ns per slot write ({} written, {} read a frame)",
+                "slot_sync_cost: {threads} threads, XEL_VK_SLOT_LEAN {}, {nulls}% no view: {ms:.2} ms a frame, {:.0} ns per slot write ({} written, {} read a frame)",
+                u8::from(lean),
                 nanos as f64 / changed.max(1) as f64,
                 changed / frames as u64,
                 read / frames as u64
@@ -3370,10 +3611,22 @@ mod tests {
         let textures = test_records(256, 0, 0);
         let constants = test_records(0, 1024, 0);
         let mixed = test_records(256, 1024, 0);
-        for (what, records) in [("textures", &textures), ("constants", &constants), ("mixed", &mixed)] {
-            let ways = [Fast::Off, Fast::On];
-            for (fast, ns) in ways.iter().zip(slot_write_ns(gpu, records, slots, rounds, &ways)) {
-                eprintln!("slot_write_cost: {what}, {fast:?}: {ns:.0} ns per slot write ({slots} slots x {rounds} rounds, XEL_VK_SLOT_PUTS {})", u8::from(puts_later()));
+        // A third of the records no view's (the world's share, runs of
+        // 2026-12-10).
+        let mut nulls = mixed.clone();
+        // (Each other words: no slot is written its own record again.)
+        nulls.extend((0..mixed.len() as u32 / 2).map(|k| [0, k + 1, 0]));
+        // One mirror for all (a test process makes only so many).
+        let mirror = test_mirror(gpu, slots);
+        for (what, records, same) in [("textures", &textures, 0), ("constants", &constants, 0), ("mixed", &mixed, 0), ("mixed, a third no view", &nulls, 0), ("mixed, 9 in 10 written the same", &mixed, 9)] {
+            let ways = [(Fast::Off, false), (Fast::On, false), (Fast::On, true)];
+            for ((fast, lean), ns) in ways.iter().zip(slot_write_ns(gpu, &mirror, records, slots, rounds, &ways, same)) {
+                eprintln!(
+                    "slot_write_cost: {what}, {fast:?}, XEL_VK_SLOT_LEAN {}: {ns:.0} ns per slot {} ({slots} slots x {rounds} rounds, XEL_VK_SLOT_PUTS {})",
+                    u8::from(*lean),
+                    if same > 0 { "read" } else { "write" },
+                    u8::from(puts_later())
+                );
             }
         }
     }
