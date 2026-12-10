@@ -127,7 +127,7 @@ static PATCHING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// The protection of the page at `at` as `mprotect` flags, from our region
 /// table (images are read-execute when not known).
-fn page_prot(at: usize) -> i32 {
+pub(crate) fn page_prot(at: usize) -> i32 {
     match crate::um::query(at) {
         Some((_, _, _, true, prot, _)) if prot != 0 => win_to_prot(prot),
         _ => libc::PROT_READ | libc::PROT_EXEC,
