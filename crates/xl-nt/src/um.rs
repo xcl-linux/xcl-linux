@@ -89,9 +89,11 @@ impl Provider for Memfd {
 
 static PROVIDER: OnceLock<Box<dyn Provider>> = OnceLock::new();
 
-/// The GPU side's pool memory (set once, before the title runs).
-pub fn set_provider(p: Box<dyn Provider>) {
-    let _ = PROVIDER.set(p);
+/// The GPU side's pool memory (set once, before the title runs). False
+/// when too late: a pool page was handed out before, which fixed the pool
+/// on plain memfds the GPU never sees.
+pub fn set_provider(p: Box<dyn Provider>) -> bool {
+    PROVIDER.set(p).is_ok()
 }
 
 fn provider() -> &'static dyn Provider {
