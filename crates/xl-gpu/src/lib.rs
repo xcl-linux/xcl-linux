@@ -26,6 +26,7 @@ mod capture;
 #[cfg(windows)]
 mod compose;
 pub mod console;
+pub mod output;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
 #[cfg(windows)]
@@ -99,6 +100,8 @@ mod safecopy;
 #[cfg(windows)]
 mod sampler;
 pub mod shader_cache;
+pub mod streamed;
+mod texevents;
 #[cfg(windows)]
 mod shadow;
 pub(crate) mod signature;
@@ -118,6 +121,8 @@ pub mod lowmem;
 pub mod vk_memory;
 #[cfg(not(windows))]
 pub(crate) mod vk;
+#[cfg(not(windows))]
+pub mod rt;
 #[cfg(windows)]
 #[cfg(windows)]
 mod upload;

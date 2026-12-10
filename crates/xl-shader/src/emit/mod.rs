@@ -155,7 +155,8 @@ pub use shader::{
     VIEW_STRIDE_BITS, half_views, raw_views, record_place_offsets, record_places, record_twins,
     records, set_half_views,
     record_range_words, records_carry_places, records_carry_ranges, set_raw_views,
-    set_record_twins, set_records, set_view_heap_limit, view_heap_limit,
+    set_record_twins, set_records, set_slot_index, set_view_heap_limit, slot_index, view_heap_limit,
+    VIEW_SLOTS_MAX,
 };
 
 /// The loop limit without an override: 2^20.

@@ -35,8 +35,12 @@ pub(crate) const HEAP_SETS: usize = 9;
 pub(crate) const VIEW_SLOTS: u32 = 1 << 21;
 /// The last view slot, kept null; heap indices are clamped to it.
 pub(crate) const NULL_SLOT: u32 = VIEW_SLOTS - 1;
+/// The view slot of the storage buffer view of a heap's table of slot
+/// indices ([`slot_index_on`]): shaders read it at a constant index.
+pub(crate) const INDEX_SLOT: u32 = NULL_SLOT - 1;
 /// Descriptors an array may hold in the layout.
 const MAX_SLOTS: u32 = VIEW_SLOTS;
+const _: () = assert!(VIEW_SLOTS == xl_shader::emit::VIEW_SLOTS_MAX);
 /// Slots of every sampler heap's array, at least: the translator clamps a
 /// sampler index a shader computes to 2,047 (`xl_shader::emit`'s
 /// `heap_handle_at`), not to the bound heap's count, so every sampler
@@ -54,7 +58,8 @@ fn slots_for(gpu: &Gpu, samplers: bool, title: u32) -> (u32, u32, u32) {
         let n = title.min(MAX_SLOTS);
         return (n, n.max(SAMPLER_SLOTS), 0);
     }
-    let base = NULL_SLOT - 1 - memory_windows(gpu).1;
+    // (The slot before the null one is the table of slot indices'.)
+    let base = INDEX_SLOT - 1 - memory_windows(gpu).1;
     (title.min(base), VIEW_SLOTS, base)
 }
 
@@ -192,6 +197,176 @@ pub(crate) fn get(gpu: &Gpu, t: vk::DescriptorType, data: Data, out: &mut [u8]) 
     unsafe { gpu.descriptors.get_descriptor(&info, out) };
 }
 
+/// `XEL_VK_SLOT_INDEX=0`: a view heap slot's descriptors are mirrored into
+/// each array at the slot, as before. Else (the default; never on Windows)
+/// each distinct record the title writes is made once into the arrays at an
+/// index of its own (an id), kept while a slot or the records made before
+/// name it, and a slot is mirrored by writing that id into the heap's table
+/// of slot indices ([`Index`]), which translated shaders read before they
+/// pick a view (`xl_shader::emit::set_slot_index`): 4 bytes a slot write
+/// in place of a descriptor of 16 to 64 bytes per array the view is of,
+/// and of the null descriptors of the arrays the slot was not null in.
+///
+/// Read once: the translator's setting and the heaps follow it for the run
+/// (the shader cache keys on it).
+pub(crate) fn slot_index_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = INDEX_HERE.get() {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !cfg!(windows) && std::env::var("XEL_VK_SLOT_INDEX").map_or(true, |v| v.trim() != "0"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For a test's thread alone: [`slot_index_on`] for the heaps it makes.
+    static INDEX_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// The translator's setting for [`slot_index_on`]: the view slot of the
+/// table's storage buffer view, or 0.
+pub(crate) fn slot_index_setting() -> u32 {
+    if slot_index_on() { INDEX_SLOT } else { 0 }
+}
+
+/// A view heap's table of slot indices ([`slot_index_on`]) and its ids.
+///
+/// An id is a place in each of the heap's arrays below
+/// [`VkHeap::memory_base`], holding what was made of one record
+/// ([`Finished::id`]): its descriptors in the arrays of its view's kinds,
+/// null in the others. An id is in use while a title slot's entry names it
+/// or a record made before ([`Made`]) holds it; the others are found when
+/// the free ones run short ([`VkHeap::sweep_ids`]), at the start of a
+/// sync's slot writes (no write is under way then). An id taken again is
+/// one no slot names: a shader can reach it only through a slot written
+/// after it, as with a slot's own descriptors written over before.
+///
+/// Host slots (the memory windows, the table's own view, the null slot)
+/// name themselves, and a slot of no view names the null slot.
+pub(crate) struct Index {
+    /// One dword per view slot ([`VIEW_SLOTS`]), what shaders read.
+    pub buffer: HostBuffer,
+    /// What each title slot's entry is (the buffer is not read back: it
+    /// is write-combined memory).
+    ids: Box<[std::sync::atomic::AtomicU32]>,
+    /// The arrays each id's descriptors are not null in, a bit each.
+    sets: Box<[std::sync::atomic::AtomicU16]>,
+    /// The ids not in use, taken from the end.
+    free: Mutex<Vec<u32>>,
+    /// Sweeps so far (high 32 bits), and the ids the last left free.
+    sweeps: std::sync::atomic::AtomicU64,
+    /// Which table this is, for the threads' blocks of ids ([`IDS`]).
+    serial: u64,
+    /// Ids below this were taken at some time (the free ones are taken
+    /// lowest first): a sweep looks at those alone.
+    top: std::sync::atomic::AtomicU32,
+}
+
+/// Ids a thread takes from a table's free ones at a time ([`VkHeap::take_id`]):
+/// the threads of a shared sync make records at once, and took turns at
+/// the lock once a record.
+const ID_BLOCK: usize = 256;
+
+thread_local! {
+    /// The thread's block of ids: the table's serial, the sweeps it was
+    /// taken after, the ids left. A sweep makes the blocks taken before it
+    /// stale (it finds their ids free again: no slot names them).
+    static IDS: std::cell::RefCell<(u64, u64, Vec<u32>)> = const { std::cell::RefCell::new((0, 0, Vec::new())) };
+}
+
+/// Ids a sweep wants free at least ([`VkHeap::ensure_ids`]), besides those a
+/// sync may take.
+const IDS_SPARE: u32 = 1 << 16;
+
+impl Index {
+    /// A table for a heap of `count` title slots whose host slots start at
+    /// `memory_base` (ids are below it); `zeros`: every entry 0 (the empty
+    /// heap's, whose every slot is null), no ids.
+    fn new(gpu: &Gpu, count: u32, memory_base: u32, zeros: bool) -> anyhow::Result<Index> {
+        let buffer = gpu.host_buffer_in(u64::from(VIEW_SLOTS) * 4, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS, on_card())?;
+        let (count, base) = if zeros { (0, 0) } else { (count, memory_base) };
+        let p = buffer.ptr as *mut u32;
+        for i in 0..VIEW_SLOTS {
+            // Title slots (and those past them) null to begin with; host
+            // slots name themselves.
+            let v = if zeros {
+                0
+            } else if i < memory_base {
+                NULL_SLOT
+            } else {
+                i
+            };
+            // SAFETY: inside the mapping of VIEW_SLOTS dwords.
+            unsafe { p.add(i as usize).write(v) };
+        }
+        Ok(Index {
+            buffer,
+            ids: (0..count).map(|_| std::sync::atomic::AtomicU32::new(NULL_SLOT)).collect(),
+            sets: (0..base).map(|_| std::sync::atomic::AtomicU16::new(0)).collect(),
+            free: Mutex::new((0..base).rev().collect()),
+            sweeps: std::sync::atomic::AtomicU64::new(0),
+            serial: {
+                static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+                SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            },
+            top: std::sync::atomic::AtomicU32::new(0),
+        })
+    }
+
+    /// The buffer's GPU address.
+    fn address(&self, gpu: &Gpu) -> u64 {
+        // SAFETY: our buffer.
+        unsafe { gpu.device.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(self.buffer.buffer)) }
+    }
+
+    /// Title slot `slot` names id `id` from now on.
+    fn put(&self, slot: u32, id: u32) {
+        let Some(e) = self.ids.get(slot as usize) else { return };
+        if e.load(std::sync::atomic::Ordering::Relaxed) == id {
+            return;
+        }
+        e.store(id, std::sync::atomic::Ordering::Relaxed);
+        // SAFETY: slot < count <= VIEW_SLOTS, inside the mapping.
+        unsafe { (self.buffer.ptr as *mut u32).add(slot as usize).write_volatile(id) };
+    }
+
+    /// The id title slot `slot` names.
+    #[cfg(test)]
+    fn id(&self, slot: u32) -> u32 {
+        self.ids.get(slot as usize).map_or(NULL_SLOT, |e| e.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// A free id, from the thread's block ([`ID_BLOCK`]).
+    fn take(&self) -> Option<u32> {
+        let epoch = self.sweeps.load(std::sync::atomic::Ordering::Relaxed) >> 32;
+        IDS.with_borrow_mut(|(serial, swept, ids)| {
+            if *serial != self.serial || *swept != epoch {
+                // Another table's, or from before a sweep: those ids are
+                // found again by a sweep (no slot names them).
+                ids.clear();
+                (*serial, *swept) = (self.serial, epoch);
+            }
+            if ids.is_empty() {
+                let mut free = self.free.lock().unwrap_or_else(|e| e.into_inner());
+                let at = free.len().saturating_sub(ID_BLOCK);
+                // Lowest first, as they come off the list (kept from the
+                // highest down).
+                if let Some(&high) = free.get(at) {
+                    self.top.fetch_max(high + 1, std::sync::atomic::Ordering::Relaxed);
+                }
+                ids.extend(free.drain(at..));
+            }
+            ids.pop()
+        })
+    }
+
+    /// Ids free now.
+    fn free_now(&self) -> usize {
+        self.free.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+}
+
 /// A title heap's mirror.
 pub(crate) struct VkHeap {
     pub buffer: HostBuffer,
@@ -213,6 +388,9 @@ pub(crate) struct VkHeap {
     /// `memory_base + 1 + w` is window `w` of the space buffer. 0 for a
     /// sampler heap.
     pub memory_base: u32,
+    /// The table of slot indices ([`slot_index_on`]; none: a sampler heap,
+    /// or off).
+    pub index: Option<Index>,
     /// The record words last mirrored at each slot.
     shadow: Mutex<Vec<[u32; 3]>>,
     /// What the slots show besides their bytes ([`Slots`]).
@@ -790,6 +968,10 @@ struct Finished {
     /// and shown (made or copied): later writes in that sync need not
     /// again ([`slot_fast`]).
     checked: u64,
+    /// Where its descriptors are in the arrays with [`slot_index_on`]
+    /// ([`Index`]): the id a slot showing it names. [`NULL_SLOT`]: no
+    /// descriptor but null ones (or no table).
+    id: u32,
 }
 
 /// Where a slot write's descriptor bytes and held image go.
@@ -805,8 +987,9 @@ enum Sink {
 #[derive(Default)]
 struct Later {
     /// Each slot write: its slot, the arrays not null in it before and
-    /// after, its strides-table entry and where its bytes start in `bytes`.
-    puts: Vec<(u32, u16, u16, (u32, u64), usize)>,
+    /// after, its strides-table entry, where its bytes start in `bytes`
+    /// and its id ([`Finished::id`]).
+    puts: Vec<(u32, u16, u16, (u32, u64), usize, u32)>,
     bytes: Vec<u8>,
     /// The images the slots hold now, in order.
     holds: Vec<(u32, Option<Arc<super::images::Image>>)>,
@@ -833,8 +1016,10 @@ impl Sink {
         match self {
             Sink::Now => heap.put_finished(slot, f, shown),
             Sink::Later(l) => {
-                l.puts.push((slot, *shown, f.sets, f.stride, l.bytes.len()));
-                l.bytes.extend_from_slice(&f.bytes);
+                l.puts.push((slot, *shown, f.sets, f.stride, l.bytes.len(), f.id));
+                if heap.index.is_none() {
+                    l.bytes.extend_from_slice(&f.bytes);
+                }
                 *shown = f.sets;
             }
         }
@@ -844,8 +1029,8 @@ impl Sink {
     /// every array the slot was not null in, no stride.
     fn put_null(&mut self, heap: &VkHeap, slot: u32, shown: &mut u16) {
         match self {
-            Sink::Now => heap.put_bytes(layouts(xl_vk::gpu().expect("device")), slot, *shown, 0, (0, 0), &[]),
-            Sink::Later(l) => l.puts.push((slot, *shown, 0, (0, 0), l.bytes.len())),
+            Sink::Now => heap.put_bytes(layouts(xl_vk::gpu().expect("device")), slot, *shown, 0, (0, 0), &[], NULL_SLOT),
+            Sink::Later(l) => l.puts.push((slot, *shown, 0, (0, 0), l.bytes.len(), NULL_SLOT)),
         }
         *shown = 0;
     }
@@ -873,8 +1058,8 @@ impl Later {
     /// slots hold (what a slot showed before may go once it changed).
     fn finish(self, heap: &VkHeap, slots: &mut Slots) {
         let l = layouts(xl_vk::gpu().expect("device"));
-        for &(slot, before, sets, stride, at) in &self.puts {
-            heap.put_bytes(l, slot, before, sets, stride, &self.bytes[at..]);
+        for &(slot, before, sets, stride, at, id) in &self.puts {
+            heap.put_bytes(l, slot, before, sets, stride, &self.bytes[at..], id);
         }
         for (slot, image) in self.holds {
             if let Some(h) = slots.held.get_mut(slot as usize) {
@@ -1048,6 +1233,26 @@ impl std::hash::Hasher for Mix {
     }
 }
 
+/// Tests: a mirror let go of frees its buffers (a test process makes many;
+/// the runtime keeps its mirrors for the run).
+#[cfg(test)]
+impl Drop for VkHeap {
+    fn drop(&mut self) {
+        let Ok(gpu) = xl_vk::gpu() else { return };
+        let mut buffers = vec![&self.buffer];
+        buffers.extend(self.strides.as_ref().map(|(b, _)| b));
+        buffers.extend(self.index.as_ref().map(|x| &x.buffer));
+        for b in buffers {
+            // SAFETY: our objects, which no work in flight uses (tests
+            // let a mirror go once done with it).
+            unsafe {
+                gpu.device.destroy_buffer(b.buffer, None);
+                gpu.device.free_memory(b.memory, None);
+            }
+        }
+    }
+}
+
 // SAFETY: the mapping is ours and written under `shadow`'s lock.
 unsafe impl Send for VkHeap {}
 unsafe impl Sync for VkHeap {}
@@ -1111,6 +1316,7 @@ impl VkHeap {
             step: heap.step(),
             strides,
             memory_base,
+            index: if samplers || !slot_index_on() { None } else { Some(Index::new(gpu, count, memory_base, false)?) },
             shadow: Mutex::new(vec![[0; 3]; count as usize]),
             slots: Mutex::new(Slots::new(count)),
             // Tracking starts before the first sync reads every slot, so no
@@ -1145,8 +1351,102 @@ impl VkHeap {
         if !samplers {
             h.put_memory_windows(gpu);
         }
+        if let Some(x) = &h.index {
+            let mut b = vec![0u8; l.size[sets::SSBO_HEAP as usize] as usize];
+            get(gpu, vk::DescriptorType::STORAGE_BUFFER, Data::Buffer(x.address(gpu), u64::from(VIEW_SLOTS) * 4, vk::Format::UNDEFINED), &mut b);
+            h.put(sets::SSBO_HEAP, INDEX_SLOT, &b);
+            tracing::info!(ids = memory_base, "vulkan: view slots name their descriptors by index (XEL_VK_SLOT_INDEX=0: in place)");
+        }
         tracing::info!(samplers, count, title_count = heap.count(), bytes = at, start = format_args!("{:#x}", heap.start), gpu = format_args!("{address:#x}"), "vulkan: a descriptor heap mirrored");
         Ok(h)
+    }
+
+    /// Puts what was made of a record, the descriptors `bytes` of the arrays
+    /// `sets` (in set order), at id `id` ([`Index`]); the arrays its last
+    /// record was of and this one is not get the null descriptor (a freed
+    /// id keeps its descriptors until it is taken again: no slot names it).
+    fn place(&self, l: &Layouts, id: u32, sets: u16, bytes: &[u8]) {
+        if let Some(x) = &self.index
+            && let Some(e) = x.sets.get(id as usize)
+        {
+            let stale = e.load(std::sync::atomic::Ordering::Relaxed) & !sets;
+            for set in 1..HEAP_SETS {
+                if stale & 1 << set != 0 {
+                    self.put_in(l, set as u32, id, &l.null[set]);
+                }
+            }
+        }
+        let mut at = 0;
+        for set in 1..HEAP_SETS {
+            if sets & 1 << set != 0 {
+                let n = l.size[set] as usize;
+                self.put_in(l, set as u32, id, &bytes[at..at + n]);
+                at += n;
+            }
+        }
+        if let Some(x) = &self.index
+            && let Some(e) = x.sets.get(id as usize)
+        {
+            e.store(sets, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// Ids for a sync that may take `need`: the free ones are found again
+    /// ([`VkHeap::sweep_ids`]) when fewer are left (and some were taken
+    /// since the last time: with as many in use, another sweep finds no
+    /// more).
+    fn ensure_ids(&self, slots: &Slots, need: u32) {
+        let Some(x) = &self.index else { return };
+        let want = need.min(self.memory_base / 2) as usize + IDS_SPARE as usize;
+        let free = x.free_now();
+        if free >= want {
+            return;
+        }
+        let last = x.sweeps.load(std::sync::atomic::Ordering::Relaxed);
+        // (The free ids the last sweep left, in the low bits.)
+        if last != 0 && (last & 0xFFFF_FFFF) as usize <= free + IDS_SPARE as usize / 4 {
+            return;
+        }
+        self.sweep_ids(slots);
+    }
+
+    /// Finds the ids no title slot and no record made before names, and
+    /// makes them free. Only between slot writes: every id taken is then a
+    /// slot's or a record's (or in a thread's block, which the sweep makes
+    /// stale).
+    fn sweep_ids(&self, slots: &Slots) {
+        let Some(x) = &self.index else { return };
+        let began = std::time::Instant::now();
+        let limit = self.memory_base;
+        let mut used = vec![0u64; limit.div_ceil(64) as usize];
+        let mut mark = |id: u32| {
+            if id < limit {
+                used[id as usize / 64] |= 1 << (id % 64);
+            }
+        };
+        for e in x.ids.iter() {
+            mark(e.load(std::sync::atomic::Ordering::Relaxed));
+        }
+        for m in [&slots.made, &slots.made_constants] {
+            for f in m.now.values().chain(m.before.values()) {
+                mark(f.id);
+            }
+        }
+        let mut free = x.free.lock().unwrap_or_else(|e| e.into_inner());
+        let before = free.len();
+        free.clear();
+        let top = x.top.load(std::sync::atomic::Ordering::Relaxed).min(limit);
+        // Highest first: never taken, then those taken and not in use.
+        free.extend((top..limit).rev());
+        free.extend((0..top).rev().filter(|&id| used[id as usize / 64] >> (id % 64) & 1 == 0));
+        let in_use = top as usize - (free.len() - (limit - top) as usize);
+        let n = x.sweeps.load(std::sync::atomic::Ordering::Relaxed) >> 32;
+        x.sweeps.store((n + 1) << 32 | free.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        let ms = began.elapsed().as_secs_f64() * 1e3;
+        super::timing::counted("slot index: sweeps", 0);
+        if (n + 1).is_power_of_two() {
+            tracing::info!(sweeps = n + 1, free_before = before, free = free.len(), in_use, top, ms, frame = crate::queue::frames_now(), "vulkan: view slot ids swept");
+        }
     }
 
     fn put(&self, set: u32, slot: u32, bytes: &[u8]) {
@@ -1240,6 +1540,41 @@ impl VkHeap {
         self.sync_ranges(gpu, &mut shadow, slots, ranges, true)
     }
 
+    /// Mirrors slots `first..end` now if the mirror is free ([`table_filled`]):
+    /// a sync of its own, as [`presync`]'s, on the calling thread (a title
+    /// thread: it never waits for the locks). Whether it did.
+    pub(crate) fn capture(&self, gpu: &Gpu, first: u32, end: u32) -> bool {
+        if self.samplers || first >= end || self.fresh.load(std::sync::atomic::Ordering::Relaxed) {
+            return false;
+        }
+        // Never waited for: a title thread waiting on another's fill spent
+        // more than the fills saved (`table_fill_cost`: on 8 threads
+        // spinning up to 40 us, 151 ms of the fill threads a frame for 8 ms
+        // of the sync's 17).
+        let (Ok(mut shadow), Ok(mut slots)) = (self.shadow.try_lock(), self.slots.try_lock()) else {
+            super::timing::counted("table fill: heap busy", 0);
+            return false;
+        };
+        let _fills = super::ahead::fills();
+        slots.begin();
+        self.ensure_ids(&slots, end - first);
+        // Not shared among threads: a table is a few slots, and the
+        // fills are many threads' already. (Timed apart from the syncs'
+        // slot writes.)
+        let time = std::time::Instant::now();
+        // Read now, so not again by the next sync: their marks are cleared
+        // first (a write after this marks its slot again).
+        if self.marked {
+            xl_nt::marks::unmark(self.start, first, end);
+        }
+        FILLING.set(true);
+        let (changed, _) = self.sync_serial(gpu, &mut shadow, &mut slots, vec![(first, end)], true);
+        FILLING.set(false);
+        slots.charge_got();
+        super::timing::fill_mirrored(time.elapsed(), changed);
+        true
+    }
+
     /// [`presync`] of this heap: its marked slots alone (no audit, no
     /// sweep: those belong to [`VkHeap::sync`]). Nothing before the heap's
     /// first sync, which reads it whole.
@@ -1272,6 +1607,11 @@ impl VkHeap {
     /// whole), so a slot [`let_go_stale_slots`] let go of is mirrored again
     /// even with the same record; else (the audit, the sweep) it stays null.
     fn sync_ranges(&self, gpu: &Gpu, shadow: &mut [[u32; 3]], slots: &mut Slots, ranges: Vec<(u32, u32)>, told: bool) -> (u32, u32) {
+        if self.index.is_some() {
+            // At most an id a slot written.
+            let need = ranges.iter().map(|&(a, b)| u64::from(b.saturating_sub(a))).sum::<u64>();
+            self.ensure_ids(slots, need.min(u64::from(u32::MAX)) as u32);
+        }
         let (threads, least) = slots.threads();
         let r = if threads > 1 && self.shareable(slots) {
             let ranges = merged(ranges, self.count.min(shadow.len() as u32));
@@ -1297,9 +1637,11 @@ impl VkHeap {
         // The changed slots' views are looked up a batch at a time
         // ([`view_batch`]), then written in the same order.
         let batch = view_batch();
-        let mut at_slots: Vec<u32> = Vec::with_capacity(batch);
-        let mut records: Vec<[u32; 3]> = Vec::with_capacity(batch);
-        let mut views: Vec<Option<View>> = Vec::with_capacity(batch);
+        // (Room for no more than the slots read: a table's sync is a few.)
+        let room = batch.min(ranges.iter().map(|&(a, b)| b.saturating_sub(a) as usize).sum());
+        let mut at_slots: Vec<u32> = Vec::with_capacity(room);
+        let mut records: Vec<[u32; 3]> = Vec::with_capacity(room);
+        let mut views: Vec<Option<View>> = Vec::with_capacity(room);
         for i in ranges.into_iter().flat_map(|(a, b)| a..b) {
             read += 1;
             let at = self.start + u64::from(i) * self.step;
@@ -1328,7 +1670,7 @@ impl VkHeap {
             }
         }
         self.write_batch(gpu, slots, &mut at_slots, &mut records, &mut views);
-        if changed > 0 {
+        if changed > 0 && !FILLING.get() {
             super::timing::part_add(super::timing::Part::SlotWrite, time.elapsed(), u64::from(changed));
         }
         (changed, read)
@@ -1611,7 +1953,7 @@ impl VkHeap {
             Made(&'m Finished),
             Here(usize),
         }
-        let null = Finished { sets: 0, bytes: Box::new([]), stride: (0, 0), image: None, checked: 0 };
+        let null = Finished { sets: 0, bytes: Box::new([]), stride: (0, 0), image: None, checked: 0, id: NULL_SLOT };
         // Made here, and the record of each to be kept.
         let mut here: Vec<(Finished, Option<[u32; 3]>)> = Vec::new();
         let mut puts: Vec<(u32, From<'_>)> = Vec::with_capacity(items.len());
@@ -1687,7 +2029,7 @@ impl VkHeap {
             };
             // SAFETY: slot `i` is this chunk's.
             let shown = unsafe { &mut *raw.shown.add(i as usize) };
-            self.put_bytes(l, i, *shown, f.sets, f.stride, &f.bytes);
+            self.put_bytes(l, i, *shown, f.sets, f.stride, &f.bytes, f.id);
             *shown = f.sets;
         }
         drop(puts);
@@ -1974,7 +2316,30 @@ impl VkHeap {
             }
         }
         let image = shows.as_ref().map(|(i, unordered)| (Arc::downgrade(i), *unordered));
-        (Finished { sets: made, bytes: bytes.into_boxed_slice(), stride, image, checked: 0 }, shows.map(|(i, _)| i), keep)
+        // With a table of slot indices: put in the arrays once, at an id of
+        // its own.
+        let mut id = NULL_SLOT;
+        if let Some(x) = &self.index
+            && made != 0
+        {
+            match x.take() {
+                Some(at) => {
+                    self.place(l, at, made, &bytes);
+                    id = at;
+                }
+                None => {
+                    // Made again when next written (`ensure_ids` sweeps
+                    // before the next sync's writes).
+                    super::once("slot-ids", format_args!("a view heap's slot ids ran out: slots shown null until the next sync"));
+                    super::timing::counted("slot index: no id", 0);
+                    made = 0;
+                    keep = false;
+                }
+            }
+        }
+        // (Its bytes are in the arrays at its id: none kept.)
+        let bytes = if self.index.is_some() { Box::default() } else { bytes.into_boxed_slice() };
+        (Finished { sets: made, bytes, stride, image, checked: 0, id }, shows.map(|(i, _)| i), keep)
     }
 
     /// Puts `f` in slot `slot`, whose arrays `shown` are not null (then
@@ -1986,6 +2351,11 @@ impl VkHeap {
     fn null_slot(&self, slot: u32, shown: &mut u16) {
         let l = layouts(xl_vk::gpu().expect("device"));
         self.put_stride_word(slot, (0, 0));
+        if let Some(x) = &self.index {
+            x.put(slot, NULL_SLOT);
+            *shown = 0;
+            return;
+        }
         for set in 1..HEAP_SETS {
             if *shown & 1 << set != 0 {
                 self.put(set as u32, slot, &l.null[set]);
@@ -1996,15 +2366,21 @@ impl VkHeap {
 
     fn put_finished(&self, slot: u32, f: &Finished, shown: &mut u16) {
         let l = layouts(xl_vk::gpu().expect("device"));
-        self.put_bytes(l, slot, *shown, f.sets, f.stride, &f.bytes);
+        self.put_bytes(l, slot, *shown, f.sets, f.stride, &f.bytes, f.id);
         *shown = f.sets;
     }
 
     /// [`VkHeap::put_finished`] of a slot whose arrays `before` were not
     /// null, given the arrays `sets`, descriptors `bytes` (in set order)
-    /// and strides-table entry `stride`.
-    fn put_bytes(&self, l: &Layouts, slot: u32, before: u16, sets: u16, stride: (u32, u64), bytes: &[u8]) {
+    /// and strides-table entry `stride`; with a table of slot indices, only
+    /// its id `id` goes in, at the slot ([`Index`]).
+    #[allow(clippy::too_many_arguments)]
+    fn put_bytes(&self, l: &Layouts, slot: u32, before: u16, sets: u16, stride: (u32, u64), bytes: &[u8], id: u32) {
         self.put_stride_word(slot, stride);
+        if let Some(x) = &self.index {
+            x.put(slot, id);
+            return;
+        }
         let mut at = 0;
         for set in 1..HEAP_SETS {
             let n = l.size[set] as usize;
@@ -2036,7 +2412,7 @@ impl VkHeap {
         // As many as `slots_for` left room for: the title's memory may have
         // gone on the device since (more windows), and the rest would land
         // on the null slot and past it.
-        let room = NULL_SLOT.saturating_sub(self.memory_base + 1);
+        let room = INDEX_SLOT.saturating_sub(self.memory_base + 1);
         for w in 0..windows.min(room) {
             let start = u64::from(w) * window;
             let range = window.min(space.size - start);
@@ -2318,6 +2694,41 @@ pub(crate) fn buffer_view(v: &View) -> Option<BufferView> {
 
 static HEAPS: Mutex<Option<HashMap<usize, Arc<VkHeap>>>> = Mutex::new(None);
 
+/// The view heap the title fills its descriptor tables in
+/// ([`table_filled`]): the last large view heap mirrored, never let go of.
+static FILLED_HEAP: std::sync::atomic::AtomicPtr<VkHeap> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+
+thread_local! {
+    /// The thread mirrors a table it filled ([`VkHeap::capture`]): its slot
+    /// writes are not the syncs'.
+    static FILLING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The fewest slots of a heap tables are filled in ([`FILLED_HEAP`]): the
+/// title's has 1.2M; small view heaps are a tool's.
+const FILLED_HEAP_LEAST: u32 = 1 << 16;
+
+/// The title has filled the descriptor table at `table` whole, `slots`
+/// slots of 32 bytes (`super::tablefill`): they are mirrored now, on the
+/// title's thread, unless the heap's mirror is busy (a sync, another
+/// fill) or not read whole yet; then the sync mirrors them, as their
+/// marks tell it. Whether they were.
+pub(crate) fn table_filled(table: u64, slots: u32) -> bool {
+    let p = FILLED_HEAP.load(std::sync::atomic::Ordering::Acquire);
+    // SAFETY: an `Arc`'s pointer, never let go of.
+    let Some(h) = (unsafe { p.as_ref() }) else { return false };
+    if slots == 0 || table < h.start || (table - h.start) % h.step != 0 {
+        return false;
+    }
+    let first = (table - h.start) / h.step;
+    if first >= u64::from(h.count) {
+        return false;
+    }
+    let first = first as u32;
+    let Ok(gpu) = xl_vk::gpu() else { return false };
+    h.capture(gpu, first, first.saturating_add(slots.min(1024)).min(h.count))
+}
+
 /// The mirror of title heap `heap`, made on first use; `None` for heaps
 /// shaders do not see.
 pub(crate) fn mirror(gpu: &Gpu, heap: This) -> Option<Arc<VkHeap>> {
@@ -2340,6 +2751,15 @@ pub(crate) fn mirror(gpu: &Gpu, heap: This) -> Option<Arc<VkHeap>> {
         Ok(m) => {
             let m = Arc::new(m);
             all.insert(heap as usize, m.clone());
+            // Only when the fills are mirrored: else nothing reads it, and
+            // each large heap's mirror (288 MiB of the 4 GiB descriptor
+            // buffers may take) was kept for the run for nothing, the one
+            // before it too once another was made.
+            if !m.samplers && m.count >= FILLED_HEAP_LEAST && super::tablefill::on() {
+                // Kept for the run (a fill may be reading it as another
+                // mirror is made).
+                FILLED_HEAP.store(Arc::into_raw(m.clone()).cast_mut(), std::sync::atomic::Ordering::Release);
+            }
             Some(m)
         }
         Err(e) => {
@@ -2410,6 +2830,16 @@ pub(crate) fn empty(gpu: &Gpu, samplers: bool) -> &'static VkHeap {
         // reads nulls for every table (and where this buffer is, should a
         // GPU fault name an address near it).
         tracing::warn!(samplers = s, bytes, gpu = format_args!("{address:#x}"), frame = crate::queue::frames_now(), "vulkan: a list draws with no descriptor heap of this kind bound: an empty one (all null) is bound");
+        // Its table of slot indices: every slot names slot 0, null.
+        let index = (!s && slot_index_on()).then(|| Index::new(gpu, 0, 0, true).expect("empty heap's slot table"));
+        if let Some(x) = &index {
+            let set = sets::SSBO_HEAP as usize;
+            let mut b = vec![0u8; l.size[set] as usize];
+            get(gpu, vk::DescriptorType::STORAGE_BUFFER, Data::Buffer(x.address(gpu), u64::from(VIEW_SLOTS) * 4, vk::Format::UNDEFINED), &mut b);
+            let at = offsets[set] + u64::from(INDEX_SLOT) * l.size[set];
+            // SAFETY: inside the buffer laid out above (VIEW_SLOTS per array).
+            unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), buffer.ptr.add(at as usize), b.len()) };
+        }
         VkHeap {
             marked: false,
             buffer,
@@ -2421,6 +2851,7 @@ pub(crate) fn empty(gpu: &Gpu, samplers: bool) -> &'static VkHeap {
             step: 32,
             strides: None,
             memory_base: 0,
+            index,
             slots: Mutex::new(Slots::new(16)),
             shadow: Mutex::new(vec![[0; 3]; 16]),
             #[cfg(not(windows))]
@@ -2453,8 +2884,15 @@ fn dummy(gpu: &Gpu) -> vk::ImageView {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// [`AHEAD`] for the tests of other modules that prepare textures
+    /// ahead: the prepared ones are one table, which a test here empties
+    /// (`textures_prepared_and_not_taken_go` drops what is not taken).
+    pub(crate) fn hold_ahead() -> std::sync::MutexGuard<'static, ()> {
+        AHEAD.lock().unwrap_or_else(|e| e.into_inner())
+    }
 
     #[test]
     fn an_access_by_address_in_the_last_bytes_of_a_page_stays_in_the_zero_buffer() {
@@ -2602,7 +3040,7 @@ mod tests {
             return xl_vk::skip_test(name, why);
         }
         let (heap, start) = crate::descriptor::test_view_heap(100_000);
-        let m = mirror(gpu, heap).expect("a mirror");
+        let m = test_mirror_of(gpu, heap);
         assert!(m.tracked.is_some(), "the heap's memory is tracked");
         assert_eq!({ crate::dirty::poll(); m.sync(gpu) }, (0, 100_000), "the first sync reads it whole");
         // The heap's first and last pages are shared with other memory
@@ -2647,7 +3085,7 @@ mod tests {
         const N: u32 = 100_000;
         let (heap, start) = crate::descriptor::test_view_heap(N);
         assert!(xl_nt::marks::adopt_now(start, N), "no other heap adopted in this process");
-        let m = mirror(gpu, heap).expect("a mirror");
+        let m = test_mirror_of(gpu, heap);
         assert!(m.marked, "marked");
         assert_eq!(m.sync(gpu), (0, N), "the first sync reads it whole");
         // (Its pages, if watched, are handed out by a poll only: another
@@ -2706,6 +3144,31 @@ mod tests {
         xl_nt::marks::mark_range(slot(71_000), 32);
         assert_eq!(m.sync(gpu).0, 1);
         assert_eq!(slot_bytes_all(gpu, &m, 71_000), after, "as the sync mirrors it");
+        // A table filled whole (`tablefill`): mirrored at the fill, its
+        // marks cleared, so the next sync does not visit it again.
+        for i in 80_000..80_008 {
+            // SAFETY: as above.
+            unsafe { (slot(i) as *mut [u32; 3]).write_unaligned(w) };
+        }
+        xl_nt::marks::mark_range(slot(80_000), 8 * 32);
+        assert!(m.capture(gpu, 80_000, 80_008), "mirrored at the fill");
+        for i in 80_000..80_008 {
+            assert_eq!(slot_bytes_all(gpu, &m, i), after, "slot {i} as the sync mirrors it");
+        }
+        assert_eq!(m.sync_marked(gpu), 0, "its marks were cleared");
+        assert_eq!(m.sync(gpu).0, 0, "nothing left for the sync");
+        // With the mirror busy the fill leaves the table to the sync, marked.
+        for i in 81_000..81_004 {
+            // SAFETY: as above.
+            unsafe { (slot(i) as *mut [u32; 3]).write_unaligned(w) };
+        }
+        xl_nt::marks::mark_range(slot(81_000), 4 * 32);
+        {
+            let _busy = m.shadow.lock().unwrap();
+            assert!(!m.capture(gpu, 81_000, 81_004), "busy: left");
+        }
+        assert_eq!(m.sync_marked(gpu), 4, "still marked, mirrored by the sync");
+        assert_eq!(slot_bytes_all(gpu, &m, 81_003), after);
         xl_nt::marks::let_go(start);
         assert_eq!(m.sync_marked(gpu), 0, "not once the heap is let go of");
     }
@@ -2772,12 +3235,48 @@ mod tests {
         out
     }
 
-    /// The descriptor bytes of array `set` at slot `slot` of `m`.
+    /// The descriptor bytes of array `set` that slot `slot` of `m` shows:
+    /// at the slot, or at the id the slot's entry in its table of slot
+    /// indices names ([`Index`]).
     fn slot_bytes(gpu: &Gpu, m: &VkHeap, set: usize, slot: u32) -> Vec<u8> {
         let n = layouts(gpu).size[set];
-        let at = m.offsets[set] + u64::from(slot) * n;
+        let at = m.offsets[set] + u64::from(resolved(m, slot)) * n;
         // SAFETY: inside the mapping (slot < count).
         unsafe { std::slice::from_raw_parts(m.buffer.ptr.add(at as usize), n as usize) }.to_vec()
+    }
+
+    /// The descriptors made of a record, in set order: kept with it, or at
+    /// its id ([`Index`]).
+    fn finished_bytes(gpu: &Gpu, m: &VkHeap, f: &Finished) -> Vec<u8> {
+        if m.index.is_none() {
+            return f.bytes.to_vec();
+        }
+        let l = layouts(gpu);
+        let mut out = Vec::new();
+        for set in 1..HEAP_SETS {
+            if f.sets & 1 << set != 0 {
+                let at = m.offsets[set] + u64::from(f.id) * l.size[set];
+                // SAFETY: inside the heap's mapping.
+                out.extend_from_slice(unsafe { std::slice::from_raw_parts(m.buffer.ptr.add(at as usize), l.size[set] as usize) });
+            }
+        }
+        out
+    }
+
+    /// Where slot `slot` of `m` finds its descriptors: its table entry (as
+    /// the shaders read it, from the buffer), else the slot itself.
+    fn resolved(m: &VkHeap, slot: u32) -> u32 {
+        match &m.index {
+            // SAFETY: inside the table's mapping (VIEW_SLOTS dwords).
+            Some(x) if slot < VIEW_SLOTS => {
+                let id = unsafe { (x.buffer.ptr as *const u32).add(slot as usize).read_volatile() };
+                if slot < m.count {
+                    assert_eq!(id, x.id(slot), "slot {slot}: the table's entry is the one kept");
+                }
+                id
+            }
+            _ => slot,
+        }
     }
 
     /// The strides-table word and address at slot `slot` of `m`.
@@ -2795,7 +3294,71 @@ mod tests {
     fn test_mirror(gpu: &Gpu, count: u32) -> (Arc<VkHeap>, u64) {
         crate::vk_memory::install();
         let (heap, start) = crate::descriptor::test_view_heap(count);
-        (mirror(gpu, heap).expect("a mirror"), start)
+        (test_mirror_of(gpu, heap), start)
+    }
+
+    /// Tests that hold mirrors at once, at most. A view mirror's buffer is
+    /// 288 MiB, and a process's descriptor buffers all lie in 4 GiB (RADV
+    /// gives them memory of 32-bit addresses only): past about a dozen
+    /// mirrors at once the next one is refused (out of device memory). A
+    /// test holds two at most, and the shared ones (`ahead_mirror`, the
+    /// empty heaps) stay for the run.
+    const MIRROR_TESTS: u32 = 4;
+
+    /// Tests holding mirrors now ([`MIRROR_TESTS`] at most), and their
+    /// turns.
+    static MIRROR_GATE: (Mutex<u32>, std::sync::Condvar) = (Mutex::new(0), std::sync::Condvar::new());
+
+    /// A test thread's turn to hold mirrors, and the mirrors it made: when
+    /// the test ends (its thread exits, passed or failed) those nothing
+    /// else holds are let go of, and the turn passes on.
+    struct MirrorTurn {
+        made: Vec<std::sync::Weak<VkHeap>>,
+    }
+
+    impl Drop for MirrorTurn {
+        fn drop(&mut self) {
+            for m in self.made.drain(..).filter_map(|w| w.upgrade()) {
+                // Only the map and `m` hold it: the test's own.
+                if Arc::strong_count(&m) == 2 {
+                    let_go_mirror(m);
+                }
+            }
+            let (n, turns) = &MIRROR_GATE;
+            *n.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
+            turns.notify_one();
+        }
+    }
+
+    thread_local! {
+        /// This test thread's [`MirrorTurn`], taken at its first mirror. (Run
+        /// one at a time, on one thread, the tests share one turn.)
+        static TURN: std::cell::RefCell<Option<MirrorTurn>> = const { std::cell::RefCell::new(None) };
+    }
+
+    /// The mirror of test heap `heap`, made in this test's turn
+    /// ([`MIRROR_TESTS`]).
+    fn test_mirror_of(gpu: &Gpu, heap: This) -> Arc<VkHeap> {
+        TURN.with_borrow_mut(|turn| {
+            if turn.is_none() {
+                let (n, turns) = &MIRROR_GATE;
+                let mut n = turns.wait_while(n.lock().unwrap_or_else(|e| e.into_inner()), |n| *n >= MIRROR_TESTS).unwrap_or_else(|e| e.into_inner());
+                *n += 1;
+                *turn = Some(MirrorTurn { made: Vec::new() });
+            }
+            let m = mirror(gpu, heap).expect("a mirror");
+            turn.as_mut().expect("a turn").made.push(Arc::downgrade(&m));
+            m
+        })
+    }
+
+    /// Lets go of a test's mirror: its buffers are freed (test processes
+    /// make only so many).
+    fn let_go_mirror(m: Arc<VkHeap>) {
+        if let Some(all) = HEAPS.lock().unwrap().as_mut() {
+            all.retain(|_, h| !Arc::ptr_eq(h, &m));
+        }
+        drop(m);
     }
 
     /// Mirrors every slot that changed: read whole, as the first sync
@@ -2843,6 +3406,7 @@ mod tests {
             assert!(view.is_some(), "record {i} names a view");
             let (f, image, keep) = m.make(gpu, view.as_ref());
             assert!(keep);
+            let f_bytes = finished_bytes(gpu, &m, &f);
             let mut at = 0;
             for set in 1..HEAP_SETS {
                 if set_type(set as u32).is_none() {
@@ -2852,7 +3416,7 @@ mod tests {
                 assert_eq!(slot_bytes(gpu, &m, set, n + i), made, "record {i}, set {set}");
                 if f.sets & 1 << set != 0 {
                     let size = layouts(gpu).size[set] as usize;
-                    assert_eq!(made, f.bytes[at..at + size], "record {i}, set {set}: as made anew");
+                    assert_eq!(made, f_bytes[at..at + size], "record {i}, set {set}: as made anew");
                     at += size;
                 } else {
                     assert_eq!(made, layouts(gpu).null[set], "record {i}, set {set}: null");
@@ -2914,7 +3478,7 @@ mod tests {
         let held = m.slots.lock().unwrap().held[1].clone();
         assert!(held.is_some_and(|i| Arc::ptr_eq(&i, &now)), "the slot shows the image that stands for the memory now");
         let (f, _, _) = m.make(gpu, crate::descriptor::view(start + 32).as_ref());
-        assert_eq!(slot_bytes(gpu, &m, sets::SRV_IMAGE_HEAP as usize, 1), f.bytes[..], "its view's descriptor");
+        assert_eq!(slot_bytes(gpu, &m, sets::SRV_IMAGE_HEAP as usize, 1), finished_bytes(gpu, &m, &f), "its view's descriptor");
     }
 
     /// A slot showing a superseded image not looked up for a while is
@@ -3082,6 +3646,291 @@ mod tests {
     /// slots `0..n` of `m`.
     fn all_slots(gpu: &Gpu, m: &VkHeap, n: u32) -> Vec<((Vec<Vec<u8>>, (u32, u64)), Option<usize>)> {
         (0..n).map(|i| (slot_bytes_all(gpu, m, i), m.slots.lock().unwrap().held[i as usize].as_ref().map(|a| Arc::as_ptr(a) as usize))).collect()
+    }
+
+    /// A heap mirrored through a table of slot indices ([`slot_index_on`])
+    /// resolves every slot to the descriptors, stride and image the heap
+    /// mirrored in place gives it, through rounds of syncs of the same
+    /// writes (textures, buffers, constants of new addresses, null and
+    /// stale records), an image gone, slots let go of, multithreaded syncs
+    /// and sweeps of the ids (ids taken again hold the null descriptor in
+    /// the arrays of their last record's kinds that are not the new one's);
+    /// and no id a slot or a record made before names is free.
+    #[test]
+    fn a_heap_by_slot_index_resolves_every_slot_as_the_heap_by_descriptors() {
+        let name = "a_heap_by_slot_index_resolves_every_slot_as_the_heap_by_descriptors";
+        let gpu = match xl_vk::gpu() {
+            Ok(g) => g,
+            Err(e) => return xl_vk::skip_test(name, e),
+        };
+        let mut records = test_records(6, 8, 6);
+        records.push([0; 3]);
+        records.push([crate::descriptor::VIEW_TAG, 0xfff_fff0, 7]);
+        let n = 4096u32;
+        let mirrors: Vec<(Arc<VkHeap>, u64)> = [false, true]
+            .into_iter()
+            .map(|index| {
+                INDEX_HERE.set(Some(index));
+                test_mirror(gpu, n)
+            })
+            .collect();
+        INDEX_HERE.set(None);
+        assert!(mirrors[0].0.index.is_none() && mirrors[1].0.index.is_some());
+        let (_, scratch) = crate::descriptor::test_view_heap(1);
+        let mut x = 0x0bad_5eedu64;
+        let mut rand = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        for round in 0..24u32 {
+            if round == 9 {
+                // An image goes: its records are made anew.
+                let Some(View::Placed(_, _, d)) = crate::descriptor::view_of(records[0]) else { panic!("a placed view") };
+                for (m, _) in &mirrors {
+                    let mut s = m.slots.lock().unwrap();
+                    let Slots { held, sets, .. } = &mut *s;
+                    for i in 0..n as usize {
+                        if held[i].is_some() {
+                            m.null_slot(i as u32, &mut sets[i]);
+                            swap_held(&mut held[i], None);
+                        }
+                    }
+                }
+                super::super::images::let_go_placed(u64::from(d[10]) | u64::from(d[11]) << 32);
+            }
+            let these: Vec<[u32; 3]> = (0..n)
+                .map(|i| {
+                    // Most slots as they were (a sync rewrites some).
+                    if round > 0 && rand() % 3 != 0 {
+                        // SAFETY: slot `i` of the first heap.
+                        return unsafe { ((mirrors[0].1 + 32 * u64::from(i)) as *const [u32; 3]).read_unaligned() };
+                    }
+                    if rand() % 3 == 0 {
+                        crate::descriptor::create_cbv(std::ptr::null(), &[0x70_0000 + ((rand() % 0x1_0000) as u32) * 256, 0, 256, 0], scratch);
+                        // SAFETY: the slot just written.
+                        unsafe { (scratch as *const [u32; 3]).read_unaligned() }
+                    } else {
+                        records[(rand() % records.len() as u64) as usize]
+                    }
+                })
+                .collect();
+            let let_go: Vec<u32> = (0..32).map(|_| (rand() % u64::from(n)) as u32).collect();
+            if round == 14 {
+                // The free ids run out: the next sync's writes sweep first.
+                let ix = mirrors[1].0.index.as_ref().unwrap();
+                ix.free.lock().unwrap().clear();
+            }
+            for (m, start) in &mirrors {
+                {
+                    let mut s = m.slots.lock().unwrap();
+                    (s.forced, s.forced_puts, s.forced_threads) = (Some(Fast::On), Some(true), Some((1 + (round % 3) as usize * 2, 0)));
+                    let Slots { held, sets, .. } = &mut *s;
+                    for &i in &let_go {
+                        m.null_slot(i, &mut sets[i as usize]);
+                        swap_held(&mut held[i as usize], None);
+                    }
+                }
+                m.shadow.lock().unwrap().iter_mut().enumerate().filter(|(i, _)| let_go.contains(&(*i as u32))).for_each(|(_, w)| *w = [u32::MAX; 3]);
+                put_records(*start, 0, &these);
+                sync_all(gpu, m);
+            }
+            let (a, b) = (&mirrors[0].0, &mirrors[1].0);
+            if round == 14 {
+                assert!(b.index.as_ref().unwrap().free_now() > 1 << 20, "swept when the ids ran short");
+            }
+            if round % 4 == 3 {
+                b.sweep_ids(&b.slots.lock().unwrap());
+            }
+            for (i, (x, y)) in all_slots(gpu, a, n).iter().zip(&all_slots(gpu, b, n)).enumerate() {
+                assert_eq!(y, x, "round {round}: slot {i}'s descriptors, stride and image held");
+            }
+            // The ids: named by a slot or a record made before, or free.
+            let ix = b.index.as_ref().unwrap();
+            let s = b.slots.lock().unwrap();
+            let mut named: std::collections::HashSet<u32> = (0..n).map(|i| ix.id(i)).filter(|&id| id != NULL_SLOT).collect();
+            for m in [&s.made, &s.made_constants] {
+                named.extend(m.now.values().chain(m.before.values()).map(|f| f.id).filter(|&id| id != NULL_SLOT));
+            }
+            let free = ix.free.lock().unwrap();
+            assert!(named.iter().all(|id| *id < b.memory_base), "round {round}: ids below the host slots");
+            assert!(free.iter().all(|id| !named.contains(id)), "round {round}: no id named is free");
+        }
+        let [a, b]: [(Arc<VkHeap>, u64); 2] = mirrors.try_into().ok().unwrap();
+        let_go_mirror(a.0);
+        let_go_mirror(b.0);
+    }
+
+    /// What the table of slot indices costs the shaders, and that they
+    /// read through it what they read in place (`--nocapture` prints the
+    /// times): a compute program (HLSL, compiled by `dxc` when there is
+    /// one) picks 32 textures a thread from the view heap, the picks the
+    /// same in a wave or each lane's own, read in place from a heap
+    /// mirrored in place, and through the table (as the translator emits
+    /// it, `xl_shader::emit::set_slot_index`) from a heap mirrored by
+    /// index; each texture is filled with its own number.
+    #[test]
+    fn slot_index_shader_cost() {
+        let name = "slot_index_shader_cost";
+        let gpu = match xl_vk::gpu() {
+            Ok(g) => g,
+            Err(e) => return xl_vk::skip_test(name, e),
+        };
+        const SLOTS: u32 = 2048;
+        const OUT: u32 = 3000;
+        const GROUPS: u32 = 4096;
+        let dir = std::env::temp_dir().join(format!("slot-index-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let hlsl = dir.join("picks.hlsl");
+        std::fs::write(
+            &hlsl,
+            r#"
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID, uint3 g : SV_GroupID) {
+    RWByteAddressBuffer o = ResourceDescriptorHeap[OUT];
+    float acc = 0;
+    [loop] for (uint k = 0; k < 32; k++) {
+#if NONUNIFORM
+        uint slot = (id.x * 7 + k * 13) % SLOTS;
+#else
+        uint slot = (g.x * 7 + k * 13) % SLOTS;
+#endif
+#if INDEX
+        ByteAddressBuffer table = ResourceDescriptorHeap[TABLE];
+        slot = table.Load(min(slot, NULL_SLOT) * 4);
+#endif
+#if NONUNIFORM
+        Texture2D<float4> t = ResourceDescriptorHeap[NonUniformResourceIndex(slot)];
+#else
+        Texture2D<float4> t = ResourceDescriptorHeap[slot];
+#endif
+        acc += t.Load(int3(id.x & 63, k, 0)).x;
+    }
+    o.Store(id.x * 4, asuint(acc));
+}
+"#,
+        )
+        .unwrap();
+        let compile = |index: bool, nonuniform: bool| -> Option<xl_spirv::Spirv> {
+            let out = dir.join(format!("picks-{}-{}.dxil", u8::from(index), u8::from(nonuniform)));
+            let ok = std::process::Command::new("dxc")
+                .args(["-T", "cs_6_6", "-E", "main", "-O3"])
+                .arg(format!("-DINDEX={}", u8::from(index)))
+                .arg(format!("-DNONUNIFORM={}", u8::from(nonuniform)))
+                .arg(format!("-DSLOTS={SLOTS}"))
+                .arg(format!("-DOUT={OUT}"))
+                .arg(format!("-DTABLE={INDEX_SLOT}"))
+                .arg(format!("-DNULL_SLOT={NULL_SLOT}"))
+                .arg("-Fo")
+                .arg(&out)
+                .arg(&hlsl)
+                .status()
+                .ok()?
+                .success();
+            if !ok {
+                return None;
+            }
+            let dxil = std::fs::read(&out).ok()?;
+            Some(xl_spirv::translate(&dxil, &xl_spirv::Options::default(), &xl_spirv::HeapMapper::default()).expect("dxil-spirv"))
+        };
+        if compile(false, false).is_none() {
+            return xl_vk::skip_test(name, "no dxc");
+        }
+        // The textures, each filled with its number (in every byte: the
+        // texel read is that whatever the layout).
+        let textures = test_records(256, 0, 0);
+        for (t, r) in textures.iter().enumerate() {
+            let Some(View::Placed(_, _, d)) = crate::descriptor::view_of(*r) else { panic!("a placed view") };
+            let at = u64::from(d[10]) | u64::from(d[11]) << 32;
+            // SAFETY: the texture's 64 KiB of the test's mapping.
+            unsafe { std::ptr::write_bytes(at as *mut u8, (t % 250) as u8 + 1, 1 << 16) };
+        }
+        let records: Vec<[u32; 3]> = (0..SLOTS).map(|i| textures[(i as usize * 37) % textures.len()]).collect();
+        let l = layouts(gpu);
+        let out = gpu.host_buffer(u64::from(GROUPS) * 64 * 4, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS).unwrap();
+        // SAFETY: our buffer.
+        let out_address = unsafe { gpu.device.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(out.buffer)) };
+        let samplers = empty(gpu, true);
+        let mut results: Vec<(bool, bool, Vec<u32>, f64)> = Vec::new();
+        for index in [false, true] {
+            INDEX_HERE.set(Some(index));
+            let (m, start) = test_mirror(gpu, SLOTS);
+            INDEX_HERE.set(None);
+            put_records(start, 0, &records);
+            sync_all(gpu, &m);
+            // The textures' uploads, recorded ahead of the next submission.
+            super::super::record::flush_ahead(gpu).unwrap();
+            let mut b = vec![0u8; l.size[sets::SSBO_HEAP as usize] as usize];
+            get(gpu, vk::DescriptorType::STORAGE_BUFFER, Data::Buffer(out_address, out.size, vk::Format::UNDEFINED), &mut b);
+            m.put(sets::SSBO_HEAP, OUT, &b);
+            for nonuniform in [false, true] {
+                let spirv = compile(index, nonuniform).expect("dxc");
+                // SAFETY: plain object creation, use and destruction on our
+                // device; the heap and buffers outlive the work.
+                let (ns, words) = unsafe {
+                    let layout = gpu.device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&l.sets), None).unwrap();
+                    let module = gpu.device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&spirv.words), None).unwrap();
+                    let entry = std::ffi::CString::new(spirv.entry_point.clone()).unwrap();
+                    let st = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(&entry);
+                    let info = vk::ComputePipelineCreateInfo::default().stage(st).layout(layout).flags(vk::PipelineCreateFlags::DESCRIPTOR_BUFFER_EXT);
+                    let pipe = gpu.device.create_compute_pipelines(vk::PipelineCache::null(), &[info], None).map_err(|(_, e)| e).unwrap()[0];
+                    let queries = gpu.device.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(2), None).unwrap();
+                    let mut times = Vec::new();
+                    for _ in 0..7 {
+                        std::ptr::write_bytes(out.ptr, 0, out.size as usize);
+                        gpu.run_once(|cb| {
+                            let infos = [
+                                vk::DescriptorBufferBindingInfoEXT::default().address(m.address).usage(vk::BufferUsageFlags::RESOURCE_DESCRIPTOR_BUFFER_EXT | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS),
+                                vk::DescriptorBufferBindingInfoEXT::default().address(samplers.address).usage(vk::BufferUsageFlags::SAMPLER_DESCRIPTOR_BUFFER_EXT | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS),
+                            ];
+                            let buffers: Vec<u32> = (0..HEAP_SETS).map(|s| u32::from(s == 0)).collect();
+                            let offsets: Vec<u64> = (0..HEAP_SETS).map(|s| if s == 0 { samplers.offsets[0] } else { m.offsets[s] }).collect();
+                            gpu.device.cmd_reset_query_pool(cb, queries, 0, 2);
+                            gpu.descriptors.cmd_bind_descriptor_buffers(cb, &infos);
+                            gpu.descriptors.cmd_set_descriptor_buffer_offsets(cb, vk::PipelineBindPoint::COMPUTE, layout, 0, &buffers, &offsets);
+                            gpu.device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipe);
+                            gpu.device.cmd_write_timestamp(cb, vk::PipelineStageFlags::TOP_OF_PIPE, queries, 0);
+                            gpu.device.cmd_dispatch(cb, GROUPS, 1, 1);
+                            gpu.device.cmd_write_timestamp(cb, vk::PipelineStageFlags::BOTTOM_OF_PIPE, queries, 1);
+                        })
+                        .unwrap();
+                        let mut t = [0u64; 2];
+                        gpu.device.get_query_pool_results(queries, 0, &mut t, vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT).unwrap();
+                        times.push((t[1] - t[0]) as f64 * f64::from(gpu.properties.limits.timestamp_period));
+                    }
+                    times.sort_by(f64::total_cmp);
+                    let words = std::slice::from_raw_parts(out.ptr as *const u32, (GROUPS * 64) as usize).to_vec();
+                    gpu.device.destroy_query_pool(queries, None);
+                    gpu.device.destroy_pipeline(pipe, None);
+                    gpu.device.destroy_shader_module(module, None);
+                    gpu.device.destroy_pipeline_layout(layout, None);
+                    (times[times.len() / 2], words)
+                };
+                results.push((index, nonuniform, words, ns));
+            }
+            let_go_mirror(m);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        for nonuniform in [false, true] {
+            let [(_, _, a, before), (_, _, b, after)] = [false, true].map(|index| results.iter().find(|r| r.0 == index && r.1 == nonuniform).unwrap().clone());
+            // Every texel 1 to 250 over 255, 32 of them.
+            assert!(a.iter().all(|&w| f32::from_bits(w) >= 32.0 / 255.0 - 1e-3), "every pick read its texture (lanes the same in a wave: {})", !nonuniform);
+            assert_eq!(a, b, "the same texels through the table (lanes the same in a wave: {})", !nonuniform);
+            eprintln!(
+                "slot_index_shader_cost: {} picks, {} threads x 32: in place {:.1} us, through the table {:.1} us ({:+.1}%)",
+                if nonuniform { "each lane's own" } else { "wave-uniform" },
+                GROUPS * 64,
+                before / 1e3,
+                after / 1e3,
+                (after / before - 1.0) * 100.0
+            );
+        }
+        // SAFETY: no work uses it any more.
+        unsafe {
+            gpu.device.destroy_buffer(out.buffer, None);
+            gpu.device.free_memory(out.memory, None);
+        }
     }
 
     /// Slot writes of records made before, the same ones many times in a
@@ -3354,135 +4203,149 @@ mod tests {
             Ok(g) => g,
             Err(e) => return xl_vk::skip_test(name, e),
         };
-        let mut records = test_records(6, 8, 6);
-        records.push([0; 3]);
-        // A record no view answers to (a stale table entry).
-        records.push([crate::descriptor::VIEW_TAG, 0xfff_fff0, 7]);
-        let n = 4096u32;
-        let (m, start) = test_mirror(gpu, n);
-        {
-            let mut s = m.slots.lock().unwrap();
-            (s.forced, s.forced_puts) = (Some(Fast::On), Some(true));
-        }
-        let mut x = 0x9e37_79b9u64;
-        let mut rand = move || {
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            x
-        };
-        let state = |m: &VkHeap| {
-            let shadow = m.shadow.lock().unwrap().clone();
-            let (gone, sets) = {
-                let s = m.slots.lock().unwrap();
-                (s.gone.clone(), s.sets.clone())
-            };
-            (all_slots(gpu, m, n), shadow, (gone, sets))
-        };
-        let l = layouts(gpu);
-        let (_, scratch) = crate::descriptor::test_view_heap(1);
-        let mut shared_ran = 0;
-        for round in 0..14u32 {
-            if round == 7 {
-                // An image goes: its records are made anew.
-                let Some(View::Placed(_, _, d)) = crate::descriptor::view_of(records[0]) else { panic!("a placed view") };
+        // Both ways of mirroring: descriptors at the slots, and ids in a
+        // table of slot indices.
+        for index in [true, false] {
+            INDEX_HERE.set(Some(index));
+            let mut records = test_records(6, 8, 6);
+            records.push([0; 3]);
+            // A record no view answers to (a stale table entry).
+            records.push([crate::descriptor::VIEW_TAG, 0xfff_fff0, 7]);
+            let n = 4096u32;
+            let (m, start) = test_mirror(gpu, n);
+            {
                 let mut s = m.slots.lock().unwrap();
-                let Slots { held, sets, .. } = &mut *s;
-                for i in 0..n as usize {
-                    if held[i].is_some() {
-                        m.null_slot(i as u32, &mut sets[i]);
-                        swap_held(&mut held[i], None);
-                    }
-                }
-                drop(s);
-                super::super::images::let_go_placed(u64::from(d[10]) | u64::from(d[11]) << 32);
+                (s.forced, s.forced_puts) = (Some(Fast::On), Some(true));
             }
-            // Constants of new addresses this round (made anew, in the chunks).
-            let mut these = records.clone();
-            for c in 0..16 {
-                crate::descriptor::create_cbv(std::ptr::null(), &[0x40_0000 + (round * 64 + c) * 256, 0, 256, 0], scratch);
-                // SAFETY: the slot just written.
-                these.push(unsafe { (scratch as *const [u32; 3]).read_unaligned() });
-            }
-            let these = &these;
-            let writes: Vec<(u32, [u32; 3])> = (0..1500)
-                .flat_map(|_| {
-                    let a = (rand() % u64::from(n)) as u32;
-                    let len = 1 + (rand() % 24) as u32;
-                    let r = these[(rand() % these.len() as u64) as usize];
-                    let mixed = rand() % 3 == 0;
-                    let pick = rand();
-                    (a..(a + len).min(n)).map(move |i| (i, if mixed { these[((pick + u64::from(i)) % these.len() as u64) as usize] } else { r })).collect::<Vec<_>>()
-                })
-                .collect();
-            let mut ranges: Vec<(u32, u32)> = (0..300)
-                .map(|_| {
-                    let a = (rand() % u64::from(n)) as u32;
-                    (a, (a + 1 + (rand() % 64) as u32).min(n))
-                })
-                .collect();
-            ranges.push((n - 10, n));
-            let audit = (rand() % u64::from(n)) as u32;
-            let let_go: Vec<u32> = (0..64).map(|_| (rand() % u64::from(n)) as u32).collect();
-            for &(i, r) in &writes {
-                // SAFETY: slot `i` of the heap.
-                unsafe { ((start + 32 * u64::from(i)) as *mut [u32; 3]).write_unaligned(r) };
-            }
-            // The state both ways start from.
-            let bytes: Vec<_> = (0..n).map(|i| slot_bytes_all(gpu, &m, i)).collect();
-            let shadow0 = m.shadow.lock().unwrap().clone();
-            let (held0, sets0, gone0) = {
-                let s = m.slots.lock().unwrap();
-                (s.held.clone(), s.sets.clone(), s.gone.clone())
+            let mut x = 0x9e37_79b9u64;
+            let mut rand = move || {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x
             };
-            let ways: [usize; 2] = if round % 2 == 0 { [1, 4] } else { [4, 1] };
-            let mut after = Vec::new();
-            for (k, &threads) in ways.iter().enumerate() {
-                if k == 1 {
-                    for (i, (b, stride)) in bytes.iter().enumerate() {
-                        let sets = (1..HEAP_SETS).filter(|&s| set_type(s as u32).is_some());
-                        for (set, b) in sets.zip(b) {
-                            m.put_in(l, set as u32, i as u32, b);
-                        }
-                        m.put_stride_word(i as u32, *stride);
-                    }
-                    m.shadow.lock().unwrap().clone_from(&shadow0);
+            let state = |m: &VkHeap| {
+                let shadow = m.shadow.lock().unwrap().clone();
+                let (gone, sets) = {
+                    let s = m.slots.lock().unwrap();
+                    (s.gone.clone(), s.sets.clone())
+                };
+                (all_slots(gpu, m, n), shadow, (gone, sets))
+            };
+            let l = layouts(gpu);
+            let (_, scratch) = crate::descriptor::test_view_heap(1);
+            let mut shared_ran = 0;
+            for round in 0..14u32 {
+                if round == 7 {
+                    // An image goes: its records are made anew.
+                    let Some(View::Placed(_, _, d)) = crate::descriptor::view_of(records[0]) else { panic!("a placed view") };
                     let mut s = m.slots.lock().unwrap();
-                    (s.held, s.sets, s.gone) = (held0.clone(), sets0.clone(), gone0.clone());
+                    let Slots { held, sets, .. } = &mut *s;
+                    for i in 0..n as usize {
+                        if held[i].is_some() {
+                            m.null_slot(i as u32, &mut sets[i]);
+                            swap_held(&mut held[i], None);
+                        }
+                    }
+                    drop(s);
+                    super::super::images::let_go_placed(u64::from(d[10]) | u64::from(d[11]) << 32);
                 }
-                let mut shadow = m.shadow.lock().unwrap();
-                let mut s = m.slots.lock().unwrap();
-                s.forced_threads = Some((threads, 0));
-                // Slots let go of, as `let_go_stale_slots` leaves them.
-                for &i in &let_go {
-                    let Slots { held, sets, gone, .. } = &mut *s;
-                    m.null_slot(i, &mut sets[i as usize]);
-                    swap_held(&mut held[i as usize], None);
-                    set_bit(gone, i, true);
+                // Constants of new addresses this round (made anew, in the chunks).
+                let mut these = records.clone();
+                for c in 0..16 {
+                    crate::descriptor::create_cbv(std::ptr::null(), &[0x40_0000 + (round * 64 + c) * 256, 0, 256, 0], scratch);
+                    // SAFETY: the slot just written.
+                    these.push(unsafe { (scratch as *const [u32; 3]).read_unaligned() });
                 }
-                s.begin();
-                if round == 0 {
-                    m.sync_ranges(gpu, &mut shadow, &mut s, vec![(0, n)], true);
-                } else {
-                    m.sync_ranges(gpu, &mut shadow, &mut s, ranges.clone(), true);
-                    m.sync_ranges(gpu, &mut shadow, &mut s, vec![(audit, (audit + 1024).min(n))], false);
-                    // And the same ranges again, in the same sync.
-                    m.sync_ranges(gpu, &mut shadow, &mut s, ranges.iter().rev().copied().collect(), true);
+                let these = &these;
+                let writes: Vec<(u32, [u32; 3])> = (0..1500)
+                    .flat_map(|_| {
+                        let a = (rand() % u64::from(n)) as u32;
+                        let len = 1 + (rand() % 24) as u32;
+                        let r = these[(rand() % these.len() as u64) as usize];
+                        let mixed = rand() % 3 == 0;
+                        let pick = rand();
+                        (a..(a + len).min(n)).map(move |i| (i, if mixed { these[((pick + u64::from(i)) % these.len() as u64) as usize] } else { r })).collect::<Vec<_>>()
+                    })
+                    .collect();
+                let mut ranges: Vec<(u32, u32)> = (0..300)
+                    .map(|_| {
+                        let a = (rand() % u64::from(n)) as u32;
+                        (a, (a + 1 + (rand() % 64) as u32).min(n))
+                    })
+                    .collect();
+                ranges.push((n - 10, n));
+                let audit = (rand() % u64::from(n)) as u32;
+                let let_go: Vec<u32> = (0..64).map(|_| (rand() % u64::from(n)) as u32).collect();
+                for &(i, r) in &writes {
+                    // SAFETY: slot `i` of the heap.
+                    unsafe { ((start + 32 * u64::from(i)) as *mut [u32; 3]).write_unaligned(r) };
                 }
-                drop((shadow, s));
-                if threads > 1 {
-                    shared_ran += 1;
+                // The state both ways start from.
+                let bytes: Vec<_> = (0..n).map(|i| slot_bytes_all(gpu, &m, i)).collect();
+                let shadow0 = m.shadow.lock().unwrap().clone();
+                let ids0: Vec<u32> = (0..n).map(|i| m.index.as_ref().map_or(NULL_SLOT, |x| x.id(i))).collect();
+                let (held0, sets0, gone0) = {
+                    let s = m.slots.lock().unwrap();
+                    (s.held.clone(), s.sets.clone(), s.gone.clone())
+                };
+                let ways: [usize; 2] = if round % 2 == 0 { [1, 4] } else { [4, 1] };
+                let mut after = Vec::new();
+                for (k, &threads) in ways.iter().enumerate() {
+                    if k == 1 {
+                        for (i, (b, stride)) in bytes.iter().enumerate() {
+                            if let Some(x) = &m.index {
+                                // The ids named before (none let go of since:
+                                // no sweep in a heap this small).
+                                x.put(i as u32, ids0[i]);
+                            } else {
+                                let sets = (1..HEAP_SETS).filter(|&s| set_type(s as u32).is_some());
+                                for (set, b) in sets.zip(b) {
+                                    m.put_in(l, set as u32, i as u32, b);
+                                }
+                            }
+                            m.put_stride_word(i as u32, *stride);
+                        }
+                        m.shadow.lock().unwrap().clone_from(&shadow0);
+                        let mut s = m.slots.lock().unwrap();
+                        (s.held, s.sets, s.gone) = (held0.clone(), sets0.clone(), gone0.clone());
+                    }
+                    let mut shadow = m.shadow.lock().unwrap();
+                    let mut s = m.slots.lock().unwrap();
+                    s.forced_threads = Some((threads, 0));
+                    // Slots let go of, as `let_go_stale_slots` leaves them.
+                    for &i in &let_go {
+                        let Slots { held, sets, gone, .. } = &mut *s;
+                        m.null_slot(i, &mut sets[i as usize]);
+                        swap_held(&mut held[i as usize], None);
+                        set_bit(gone, i, true);
+                    }
+                    s.begin();
+                    if round == 0 {
+                        m.sync_ranges(gpu, &mut shadow, &mut s, vec![(0, n)], true);
+                    } else {
+                        m.sync_ranges(gpu, &mut shadow, &mut s, ranges.clone(), true);
+                        m.sync_ranges(gpu, &mut shadow, &mut s, vec![(audit, (audit + 1024).min(n))], false);
+                        // And the same ranges again, in the same sync.
+                        m.sync_ranges(gpu, &mut shadow, &mut s, ranges.iter().rev().copied().collect(), true);
+                    }
+                    drop((shadow, s));
+                    if threads > 1 {
+                        shared_ran += 1;
+                    }
+                    after.push(state(&m));
                 }
-                after.push(state(&m));
+                let (a, b) = (&after[0], &after[1]);
+                assert_eq!(a.1, b.1, "round {round}: the shadows");
+                assert_eq!(a.2, b.2, "round {round}: the slots let go of, the arrays each slot is not null in");
+                for (i, (x, y)) in a.0.iter().zip(&b.0).enumerate() {
+                    assert_eq!(x, y, "round {round}: slot {i}'s bytes, stride and image held");
+                }
             }
-            let (a, b) = (&after[0], &after[1]);
-            assert_eq!(a.1, b.1, "round {round}: the shadows");
-            assert_eq!(a.2, b.2, "round {round}: the slots let go of, the arrays each slot is not null in");
-            for (i, (x, y)) in a.0.iter().zip(&b.0).enumerate() {
-                assert_eq!(x, y, "round {round}: slot {i}'s bytes, stride and image held");
-            }
+            assert_eq!(shared_ran, 14);
+            let_go_mirror(m);
         }
-        assert_eq!(shared_ran, 14);
+        INDEX_HERE.set(None);
     }
 
     /// The cost of the slot writes of a frame of the world as the title's
@@ -3596,6 +4459,138 @@ mod tests {
                 nanos as f64 / changed.max(1) as f64,
                 changed / frames as u64,
                 read / frames as u64
+            );
+        }
+    }
+
+    /// Tables mirrored at their fill (`tablefill`) against by the sync
+    /// before each submission (`--nocapture` prints it): the frames of
+    /// [`slot_sync_cost`] (32 submissions of 5,200 slot writes in tables of
+    /// 8 to 64), lean, on 1 thread; the tables filled on 1, 4 or 8 threads at
+    /// once, each mirrored as it is filled unless the mirror is busy (then
+    /// by the submission's sync).
+    #[test]
+    #[ignore = "a benchmark: cargo test --release -- --ignored table_fill_cost --nocapture"]
+    fn table_fill_cost() {
+        let name = "table_fill_cost";
+        let gpu = match xl_vk::gpu() {
+            Ok(g) => g,
+            Err(e) => return xl_vk::skip_test(name, e),
+        };
+        let count = 1_245_184u32;
+        let (syncs, frames) = (32usize, 6usize);
+        let pool = test_records(512, 2048, 128);
+        let (m, start) = test_mirror(gpu, count);
+        let (_, scratch) = crate::descriptor::test_view_heap(1);
+        let mut x = 0x1234_5678u64;
+        let mut rand = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let put = |i: u32, r: [u32; 3]| {
+            // SAFETY: slot `i` of the heap.
+            unsafe { ((start + 32 * u64::from(i)) as *mut [u32; 3]).write_unaligned(r) };
+        };
+        for i in 0..count {
+            put(i, pool[(rand() % pool.len() as u64) as usize]);
+        }
+        {
+            let mut s = m.slots.lock().unwrap();
+            (s.forced, s.forced_puts, s.forced_threads, s.forced_lean) = (Some(Fast::On), Some(true), Some((1, 0)), Some(true));
+        }
+        sync_all(gpu, &m);
+        let mut cbv = 0u32;
+        // A submission's tables, each its writes.
+        let mut tables = |rand: &mut dyn FnMut() -> u64| -> Vec<(u32, Vec<[u32; 3]>)> {
+            let (mut out, mut n) = (Vec::new(), 0);
+            while n < 5200 {
+                let a = (rand() % u64::from(count - 64)) as u32;
+                let len = 8 + (rand() % 57) as usize;
+                let rs = (0..len)
+                    .map(|_| {
+                        let roll = rand() % 100;
+                        if roll < 20 {
+                            cbv += 1;
+                            crate::descriptor::create_cbv(std::ptr::null(), &[0x80_0000 + cbv * 256, 0, 256, 0], scratch);
+                            // SAFETY: the slot just written.
+                            unsafe { (scratch as *const [u32; 3]).read_unaligned() }
+                        } else if roll < 70 {
+                            pool[(rand() % 64) as usize]
+                        } else {
+                            pool[(rand() % pool.len() as u64) as usize]
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                n += len;
+                out.push((a, rs));
+            }
+            out
+        };
+        for fillers in [0usize, 1, 4, 8] {
+            // Every frame's submissions made first; the fill threads live
+            // through them all (as the title's: their id blocks and caches
+            // kept).
+            let work: Vec<Vec<(u32, Vec<[u32; 3]>)>> = (0..(frames + 1) * syncs).map(|_| tables(&mut rand)).collect();
+            let threads = fillers.max(1);
+            let gate = std::sync::Barrier::new(threads + 1);
+            let missed = std::sync::Mutex::new(Vec::new());
+            let busy = std::sync::atomic::AtomicU64::new(0);
+            let (mut submit, mut fill, mut left, mut all) = (0u128, 0u64, 0u64, 0u64);
+            std::thread::scope(|sc| {
+                for me in 0..threads {
+                    let (m, work, gate, missed, busy) = (&m, &work, &gate, &missed, &busy);
+                    sc.spawn(move || {
+                        for sub in work {
+                            gate.wait();
+                            let chunk = sub.len().div_ceil(threads);
+                            let mut mine = Vec::new();
+                            let mut t = std::time::Duration::ZERO;
+                            for (a, rs) in sub.chunks(chunk).nth(me).unwrap_or_default() {
+                                for (k, &r) in rs.iter().enumerate() {
+                                    put(a + k as u32, r);
+                                }
+                                let end = a + rs.len() as u32;
+                                let at = std::time::Instant::now();
+                                if fillers == 0 || !m.capture(gpu, *a, end) {
+                                    mine.push((*a, end));
+                                }
+                                t += at.elapsed();
+                            }
+                            busy.fetch_add(t.as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                            missed.lock().unwrap().extend(mine);
+                            gate.wait();
+                        }
+                    });
+                }
+                for (j, sub) in work.iter().enumerate() {
+                    gate.wait();
+                    gate.wait();
+                    let mut ranges = std::mem::take(&mut *missed.lock().unwrap());
+                    ranges.sort_unstable();
+                    let (n, k) = (sub.len() as u64, ranges.len() as u64);
+                    let b = busy.swap(0, std::sync::atomic::Ordering::Relaxed);
+                    let mut shadow = m.shadow.lock().unwrap();
+                    let mut s = m.slots.lock().unwrap();
+                    s.begin();
+                    let t = std::time::Instant::now();
+                    m.sync_ranges(gpu, &mut shadow, &mut s, ranges, true);
+                    let d = t.elapsed().as_nanos();
+                    if j >= syncs {
+                        submit += d;
+                        fill += b;
+                        left += k;
+                        all += n;
+                    }
+                }
+            });
+            let per = |n: u128| n as f64 / 1e6 / frames as f64;
+            eprintln!(
+                "table_fill_cost: tables filled on {fillers} threads: submitting thread {:.2} ms a frame, fill threads {:.2} ms (sum), {:.1}% of tables left to the sync",
+                per(submit),
+                per(u128::from(fill)),
+                100.0 * left as f64 / all.max(1) as f64
             );
         }
     }

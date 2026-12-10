@@ -27,10 +27,12 @@ pub(crate) mod lane;
 pub(crate) mod images;
 pub(crate) mod texahead;
 pub(crate) mod pipes;
+pub(crate) mod quad;
 pub(crate) mod present;
 pub(crate) mod record;
 pub(crate) mod profile;
 pub(crate) mod samplers;
+pub(crate) mod tablefill;
 
 use xl_vk::Gpu;
 

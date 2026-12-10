@@ -1,0 +1,69 @@
+// The console's packed index buffer (index format 53) as 16-bit indices,
+// in triangle order, one pair of triangles a thread (three whole dwords a
+// pair: no two threads write one dword). After LarpCity
+// crates/larp-gpu/src/rt.rs DECODE (larpcity/larp, GPL-3.0-or-later).
+// Layout: xl-gpu rt/inputs.rs. A triangle past the buffer's triangle
+// dwords is 0 0 0; the last pair of an odd count has a second triangle of
+// 0 0 0, past the build's index count.
+// Compiled with: glslc --target-env=vulkan1.3 -O packed.comp -o packed.spv
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(local_size_x = 64) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Words {
+    uint w[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer Out {
+    uint w[];
+};
+
+layout(push_constant) uniform Push {
+    uint64_t src;   // the packed buffer (on 4 bytes)
+    uint64_t dst;   // 12 bytes a pair of triangles
+    uint triangles;
+    uint swap;      // corners 0 and 2 change places
+} p;
+
+uint u16at(uint o) {
+    uint w = Words(p.src).w[o >> 2];
+    return (w >> ((o & 2u) * 8u)) & 0xffffu;
+}
+
+uvec3 corners(uint t, uint first, uint words) {
+    if (t >= p.triangles || t >= words) {
+        return uvec3(0u);
+    }
+    Words b = Words(p.src);
+    uint tri = b.w[(first >> 2) + t];
+    uint rec = (12u + 16u * (tri >> 21)) >> 2;
+    uint base = (((b.w[rec] >> 14) & 1u) << 16) | (b.w[rec + 1u] & 0xffffu);
+    uint at = first + 4u * words;
+    uint c0 = tri & 0x7fu;
+    uint c1 = (tri >> 7) & 0x7fu;
+    uint c2 = (tri >> 14) & 0x7fu;
+    if (p.swap != 0u) {
+        uint c = c0;
+        c0 = c2;
+        c2 = c;
+    }
+    return uvec3(u16at(at + 2u * (base + c0)), u16at(at + 2u * (base + c1)), u16at(at + 2u * (base + c2)));
+}
+
+void main() {
+    uint pair = gl_GlobalInvocationID.x;
+    if (2u * pair >= p.triangles) {
+        return;
+    }
+    Words b = Words(p.src);
+    uint blocks = b.w[0] & 0x1ffffu;
+    uint words = b.w[1];
+    uint first = 12u + 16u * blocks;
+    uvec3 x = corners(2u * pair, first, words);
+    uvec3 y = corners(2u * pair + 1u, first, words);
+    Out o = Out(p.dst);
+    o.w[3u * pair] = x.x | (x.y << 16);
+    o.w[3u * pair + 1u] = x.z | (y.x << 16);
+    o.w[3u * pair + 2u] = y.y | (y.z << 16);
+}

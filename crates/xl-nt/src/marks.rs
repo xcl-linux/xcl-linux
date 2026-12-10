@@ -232,6 +232,23 @@ pub fn take(start: u64) -> Option<Vec<(u32, u32)>> {
     Some(runs)
 }
 
+/// Clears the marks of slots `first..end` of the heap at `start` (their
+/// chunks' stay set), for a caller about to read those slots itself (a
+/// descriptor table mirrored as it is filled): a write after the clear
+/// marks its slot again. Runs noted whole are left. How many were marked.
+pub fn unmark(start: u64, first: u32, end: u32) -> u32 {
+    let adopted = ADOPTED.read().unwrap_or_else(|e| e.into_inner());
+    let Some(a) = adopted.as_ref().filter(|a| a.start == start) else { return 0 };
+    let end = (end as usize).min(a.count);
+    let mut n = 0;
+    for slot in a.slots.get(first as usize..end).unwrap_or_default() {
+        if slot.load(Relaxed) != 0 && slot.swap(0, AcqRel) != 0 {
+            n += 1;
+        }
+    }
+    n
+}
+
 /// The marked heap: its start and slots.
 pub fn heap() -> Option<(u64, u32)> {
     ADOPTED.read().unwrap_or_else(|e| e.into_inner()).as_ref().map(|a| (a.start, a.count as u32))

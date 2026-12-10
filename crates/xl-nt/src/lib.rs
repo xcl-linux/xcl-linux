@@ -9,6 +9,7 @@
 
 pub mod abi;
 pub mod calltimes;
+pub mod detour;
 pub mod except;
 pub mod exports;
 pub mod handles;

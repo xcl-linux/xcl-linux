@@ -108,6 +108,10 @@ fn listen(events: &[Event]) {
         })
         .collect();
     crate::vk::cache::rebound(&rebound);
+    // What was final there is final no more (`crate::texevents`).
+    for &(va, len, _) in &rebound {
+        crate::texevents::unmapped(va, len);
+    }
 }
 
 /// Tells the translator what the host card is, as VIctoria does from its
@@ -145,6 +149,10 @@ pub fn install() -> bool {
 fn install_once() -> bool {
     // Before any shader is translated: heap indices clamp to the null slot.
     xl_shader::emit::set_view_heap_limit(crate::vk::heaps::NULL_SLOT);
+    // And view picks go through the heaps' tables of slot indices (or not).
+    xl_shader::emit::set_slot_index(crate::vk::heaps::slot_index_setting());
+    // The title's descriptor table fills, detoured once it is loaded.
+    crate::vk::tablefill::register();
     let gpu = match xl_vk::gpu() {
         Ok(g) => g,
         Err(e) => {

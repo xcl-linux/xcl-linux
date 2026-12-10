@@ -14,7 +14,8 @@ pub fn register() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         modules::wasapi::register();
-        let _ = xl_nt::image::TITLE_IMPORT.set(modules::bink::wrap);
+        let _ = xl_nt::image::TITLE_IMPORT.set(|dll, name, address| xl_gpu::rt::import(dll, name, modules::bink::wrap(dll, name, address)));
+        xl_gpu::rt::register();
         for m in registry() {
             for dll in m.dlls {
                 let name = dll.trim_end_matches('*').trim_end_matches('-');
@@ -32,6 +33,7 @@ pub fn install_gpu() -> bool {
         return false;
     }
     xl_vk::want_instance_extensions(xl_window::vulkan_extensions());
+    xl_gpu::streamed::install();
     xl_gpu::vk_memory::install()
 }
 

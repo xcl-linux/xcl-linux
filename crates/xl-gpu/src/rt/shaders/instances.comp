@@ -1,0 +1,81 @@
+// The title's instance descriptions (64 bytes, D3D12's layout, which is
+// Vulkan's) with each bottom level's title address (+56) replaced by its
+// host structure's device address, found in a table of (title, host)
+// pairs sorted by title address; the flags byte (+55) cut to the four
+// instance flags (the title can set 0xC0 there). An instance whose
+// structure is not there gets mask 0 and no structure (it keeps its
+// place: instance indices do not move), and is counted. After LarpCity
+// crates/larp-gpu/src/rt.rs INSTANCES (larpcity/larp, GPL-3.0-or-later).
+// Compiled with: glslc --target-env=vulkan1.3 -O instances.comp -o instances.spv
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(local_size_x = 64) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Words {
+    uint w[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer Out {
+    uvec4 q[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer Counts {
+    uint misses;
+    uint named;
+};
+
+layout(push_constant) uniform Push {
+    uint64_t src;     // the title's instances (on 4 bytes)
+    uint64_t dst;     // ours (on 16 bytes)
+    uint64_t table;   // (title, host) qword pairs, by title address
+    uint64_t counts;  // misses, instances that name a structure
+    uint count;
+    uint entries;
+} p;
+
+bool before(uvec2 a, uvec2 b) {
+    return a.y < b.y || (a.y == b.y && a.x < b.x);
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= p.count) {
+        return;
+    }
+    Words s = Words(p.src);
+    uint at = 16u * i;
+    uvec4 d0 = uvec4(s.w[at], s.w[at + 1u], s.w[at + 2u], s.w[at + 3u]);
+    uvec4 d1 = uvec4(s.w[at + 4u], s.w[at + 5u], s.w[at + 6u], s.w[at + 7u]);
+    uvec4 d2 = uvec4(s.w[at + 8u], s.w[at + 9u], s.w[at + 10u], s.w[at + 11u]);
+    uvec4 d3 = uvec4(s.w[at + 12u], s.w[at + 13u], s.w[at + 14u], s.w[at + 15u]);
+    d3.y &= 0x0fffffffu;
+    uvec2 blas = d3.zw;
+    if (blas != uvec2(0u)) {
+        Words t = Words(p.table);
+        uint lo = 0u;
+        uint hi = p.entries;
+        while (lo < hi) {
+            uint mid = (lo + hi) / 2u;
+            if (before(uvec2(t.w[4u * mid], t.w[4u * mid + 1u]), blas)) {
+                lo = mid + 1u;
+            } else {
+                hi = mid;
+            }
+        }
+        bool found = lo < p.entries && t.w[4u * lo] == blas.x && t.w[4u * lo + 1u] == blas.y;
+        Counts c = Counts(p.counts);
+        if (found) {
+            d3.zw = uvec2(t.w[4u * lo + 2u], t.w[4u * lo + 3u]);
+            atomicAdd(c.named, 1u);
+        } else {
+            d3.x &= 0x00ffffffu;
+            d3.zw = uvec2(0u);
+            atomicAdd(c.misses, 1u);
+        }
+    }
+    Out o = Out(p.dst);
+    o.q[4u * i] = d0;
+    o.q[4u * i + 1u] = d1;
+    o.q[4u * i + 2u] = d2;
+    o.q[4u * i + 3u] = d3;
+}

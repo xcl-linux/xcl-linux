@@ -366,6 +366,9 @@ pub(crate) struct Pipe {
     pub fixed: Fixed,
     /// The vertex buffer slots its input layout reads (bit per slot).
     pub slots: u32,
+    /// A quad mask variant's: where the mask's two words go in the push
+    /// constants (bytes; within [`Pipe::push_bytes`]).
+    pub quad_at: Option<u32>,
 }
 
 // SAFETY: plain handles and immutable data.
@@ -543,7 +546,7 @@ pub(crate) fn compute(gpu: &Gpu, shader: &Arc<HostShader>, name: &str) -> Result
             let _ = std::fs::write(std::path::Path::new(&dir).join(format!("{name}.spv")), bytes);
         }
     }
-    Ok(Pipe { pipeline, layout, bind: vk::PipelineBindPoint::COMPUTE, roots, user: vec![(shader.clone(), 0)], push_bytes: push, statics_offset, name: name.to_owned(), fixed: Fixed::default(), slots: 0 })
+    Ok(Pipe { pipeline, layout, bind: vk::PipelineBindPoint::COMPUTE, roots, user: vec![(shader.clone(), 0)], push_bytes: push, statics_offset, name: name.to_owned(), fixed: Fixed::default(), slots: 0, quad_at: None })
 }
 
 /// What a graphics pipeline is built for, beside its shaders: the render
@@ -555,6 +558,10 @@ pub(crate) struct Targets {
     /// Drawn as the console's rectangle lists (topology 17): a geometry
     /// stage completes each rectangle.
     pub rects: bool,
+    /// The quad sample mask variant (`super::quad`): its pixel stage keeps
+    /// the pixels the mask enables, read from the push constants at
+    /// [`Pipe::quad_at`].
+    pub quad: bool,
 }
 
 fn blend_factor(f: u32) -> vk::BlendFactor {
@@ -1125,7 +1132,15 @@ pub(crate) fn graphics(
     }
     let vw = vertex.user_data_dwords();
     let pw = pixel.map_or(0, |p| p.user_data_dwords());
-    let push = push_bytes(gpu, roots.len(), vw + pw)?;
+    let mut push = push_bytes(gpu, roots.len(), vw + pw)?;
+    // A quad mask variant: the mask's two words after the rest.
+    let quad_at = targets.quad.then_some(push);
+    if targets.quad {
+        push += 8;
+        if push > gpu.properties.limits.max_push_constants_size {
+            bail!("no room in the push constants for the quad mask");
+        }
+    }
     // Both stages number their samplers from 0: when they agree they share
     // set 9's bindings, else the pixel stage's follow the vertex stage's.
     let mut samplers = vertex.static_samplers.clone();
@@ -1163,15 +1178,18 @@ pub(crate) fn graphics(
     // `XEL_VK_MAGENTA`: every pixel shader replaced by one writing magenta
     // (diagnostics: geometry and targets without the title's shading).
     let magenta = std::env::var_os("XEL_VK_MAGENTA").is_some();
-    let pm = if magenta {
-        let bytes = include_bytes!("debug/magenta.spv");
-        let words: Vec<u32> = bytes.chunks(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
-        Some(module(gpu, &words)?)
-    } else {
-        ps.as_ref().map(|p| module(gpu, &p.spirv.words)).transpose()?
+    let magenta_words: Option<Vec<u32>> = magenta.then(|| spv(include_bytes!("debug/magenta.spv")));
+    let pixel_words: Option<&[u32]> = match &magenta_words {
+        Some(w) => Some(w),
+        None => ps.as_ref().map(|p| &p.spirv.words[..]),
+    };
+    // A quad mask variant has a pixel stage even when the pipeline has none.
+    let pm = match quad_at {
+        Some(at) => Some(module(gpu, &super::quad::variant(pixel_words, at)?)?),
+        None => pixel_words.map(|w| module(gpu, w)).transpose()?,
     };
     let ventry = std::ffi::CString::new(if fullscreen { "main".into() } else { vs.spirv.entry_point.clone() })?;
-    let pentry = std::ffi::CString::new(if magenta { "main".into() } else { ps.as_ref().map_or("main".into(), |p| p.spirv.entry_point.clone()) })?;
+    let pentry = std::ffi::CString::new(if magenta || ps.is_none() { "main".into() } else { ps.as_ref().map_or("main".into(), |p| p.spirv.entry_point.clone()) })?;
     let vstage = match vs.spirv.stage {
         xl_spirv::Stage::Mesh => vk::ShaderStageFlags::MESH_EXT,
         _ => vk::ShaderStageFlags::VERTEX,
@@ -1303,7 +1321,7 @@ pub(crate) fn graphics(
     let pipeline = made.map_err(|(_, e)| anyhow!("vkCreateGraphicsPipelines: {e}"))?[0];
     let mut user = vec![(vertex.clone(), 0)];
     user.extend(pixel.map(|p| (p.clone(), vw)));
-    Ok(Pipe { pipeline, layout, bind: vk::PipelineBindPoint::GRAPHICS, roots, user, push_bytes: push, statics_offset, name: name.to_owned(), fixed: *state, slots })
+    Ok(Pipe { pipeline, layout, bind: vk::PipelineBindPoint::GRAPHICS, roots, user, push_bytes: push, statics_offset, name: name.to_owned(), fixed: *state, slots, quad_at })
 }
 
 /// Root descriptor of `class` in `space`: what kind of value fills it.

@@ -1380,6 +1380,8 @@ pub(crate) extern "win64" fn create_placed_srv(
 ) {
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
         record(handle, View::Placed(false, resource, desc));
+        // Its texture prepared from now (`crate::texevents`).
+        crate::texevents::placed_view(&resource, &desc);
     }
 }
 
@@ -1514,9 +1516,15 @@ fn tagged_record(handle: u64, tag: u32) -> Option<RtvRecord> {
 /// first slot's address.
 #[cfg(test)]
 pub(crate) fn test_view_heap(count: u32) -> (This, u64) {
-    let desc = HeapDesc { kind: VIEWS_KIND, count, flags: SHADER_VISIBLE, nodes: 0 };
+    // The description as newer titles pass it, with no placement:
+    // `create_heap` reads a placement after it, which from the plain one
+    // was whatever the stack held there (an address of 1 and the heap's
+    // size made a 1-slot heap "placed" at address 1).
+    #[repr(C)]
+    struct Extended(HeapDesc, Placement);
+    let desc = Extended(HeapDesc { kind: VIEWS_KIND, count, flags: SHADER_VISIBLE, nodes: 0 }, Placement { address: 0, size: 0 });
     let mut out = std::ptr::null();
-    assert_eq!(create_heap(std::ptr::null(), &desc, &HEAP_IIDS[0], &mut out), crate::object::S_OK);
+    assert_eq!(create_heap(std::ptr::null(), &desc.0, &HEAP_IIDS[0], &mut out), crate::object::S_OK);
     (out, heap(out).start)
 }
 
