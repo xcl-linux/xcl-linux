@@ -398,3 +398,107 @@ fn a_refused_build_ends_the_structure_standing_there() {
     host::collect_idle(gpu);
     mem.buffer.destroy(gpu);
 }
+
+/// The probe program of the shader side (`xl_shader::emit::sites::query_probe`,
+/// the query a listed site becomes) through dxil-spirv, bound as the replay
+/// binds a trace program: its structure root SRV gets what
+/// [`super::bind::bound`] gives for the view the user data names. Each ray:
+/// (hit, t, valid).
+fn probe(gpu: &Gpu, view: Option<u64>, rays: &[([f32; 3], f32, [f32; 3], f32)]) -> Vec<(bool, f32, bool)> {
+    use xl_shader::emit::{ROOT_CBV_SPACE, USER_DATA_SPACE, UserData};
+    use xl_shader::emit::sites::{SLOT_RTAS, USER_RTAS};
+    use xl_spirv::{HeapMapper, Options, ResourceClass};
+    let shader = xl_shader::emit::sites::query_probe(0x1);
+    let roots = vec![(ResourceClass::Srv, ROOT_CBV_SPACE, u32::from(SLOT_RTAS)), (ResourceClass::Uav, ROOT_CBV_SPACE, 0)];
+    let opts = Options { root_constant_words: shader.user_data_dwords(), root_descriptors: roots.len() as u32, ..Options::default() };
+    let mapper = HeapMapper { root_descriptors: roots, push_constants: vec![(USER_DATA_SPACE, 0, 0)], ..HeapMapper::default() };
+    let spirv = xl_spirv::translate(&shader.dxil, &opts, &mapper).expect("dxil-spirv");
+    if let Some(Err(text)) = xl_spirv::validate(&spirv.words, &opts).expect("running spirv-val") {
+        panic!("spirv-val refused the probe:\n{text}");
+    }
+    let bytes: Vec<u8> = spirv.words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let pass = Pass::new(gpu, &bytes).expect("the probe's pipeline");
+    let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
+    let output = gpu.host_buffer(16 * rays.len() as u64, usage).unwrap();
+    // SAFETY: a plain query of our buffer.
+    let out_at = unsafe { gpu.device.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(output.buffer)) };
+    // The view at dword 8 of the table at root slot 3, as the program's user data names it.
+    let user = [UserData { index: 9, slot: 3, root: xl_shader::RootType::Other(USER_RTAS), dword: 8 }];
+    let structure = super::bind::bound(u32::from(SLOT_RTAS), &user, |slot, dword| {
+        assert_eq!((slot, dword), (3, 8));
+        view
+    });
+    gpu.run_once(|cb| {
+        for (k, (o, tmin, d, tmax)) in rays.iter().enumerate() {
+            let words: Vec<u32> = [o[0], o[1], o[2], *tmin, d[0], d[1], d[2], *tmax].iter().map(|f| f.to_bits()).collect();
+            pass.run(gpu, cb, &push(&[structure, out_at + 16 * k as u64], &words), 1);
+        }
+    })
+    .unwrap();
+    let out = output
+        .bytes()
+        .chunks_exact(16)
+        .map(|c| {
+            let w = |i: usize| u32::from_le_bytes([c[4 * i], c[4 * i + 1], c[4 * i + 2], c[4 * i + 3]]);
+            assert_eq!(w(3), 0x5254_4851, "the probe ran");
+            (w(0) == 1, f32::from_bits(w(1)), w(2) == 1)
+        })
+        .collect();
+    output.destroy(gpu);
+    out
+}
+
+#[test]
+fn a_trace_programs_query_sees_the_top_level_its_view_names() {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(gpu) = device("a_trace_programs_query_sees_the_top_level_its_view_names") else { return };
+    let t = 0x30_0000_0000u64;
+    let mem = Mem::new(gpu, t, 1 << 20);
+    mem.put(t + 0x1000, &floats(&QUAD.concat()));
+    mem.put(t + 0x1100, &[0u16, 1, 2, 0, 2, 3].iter().flat_map(|i| i.to_le_bytes()).collect::<Vec<u8>>());
+    mem.put(t + 0x2000, &geometry(1, 0, 57, 6, 6, 4, t + 0x1100, t + 0x1000, 12));
+    let a = t + 0x1_0000;
+    mem.put(t + 0x6000, &build_desc(a, 1, 0, 1, t + 0x2000, 0, (0, 0)));
+    builds(gpu, &mem, 1, t + 0x6000);
+    // The quad at z 5 and at z 9 (behind it).
+    let mut inst = instance([0.0, 0.0, 5.0], 1, a);
+    inst.extend(instance([0.0, 0.0, 9.0], 2, a));
+    mem.put(t + 0x7000, &inst);
+    let top = t + 0x3_0000;
+    mem.put(t + 0x8000, &build_desc(top, 0, 0, 2, t + 0x7000, 0, (0, 0)));
+    builds(gpu, &mem, 1, t + 0x8000);
+    let z = [0.0, 0.0, 1.0];
+    let rays = [
+        // the nearer quad
+        ([0.5, 0.5, 0.0], 0.0, z, 100.0),
+        // t max short of it
+        ([0.5, 0.5, 0.0], 0.0, z, 4.0),
+        // t min past the first: the second
+        ([0.5, 0.5, 0.0], 6.0, z, 100.0),
+        // beside both
+        ([3.0, 0.5, 0.0], 0.0, z, 100.0),
+        // a negative t min is taken as 0
+        ([0.5, 0.5, 0.0], -2.0, z, 100.0),
+        // NaN in the direction: not traced
+        ([0.5, 0.5, 0.0], 0.0, [0.0, f32::NAN, 1.0], 100.0),
+    ];
+    let hits = probe(gpu, Some(top), &rays);
+    assert!(hits[0].0 && (hits[0].1 - 5.0).abs() < 1e-4 && hits[0].2, "{hits:?}");
+    assert!(!hits[1].0 && hits[1].2, "{hits:?}");
+    assert!(hits[2].0 && (hits[2].1 - 9.0).abs() < 1e-4, "{hits:?}");
+    assert!(!hits[3].0, "{hits:?}");
+    assert!(hits[4].0 && (hits[4].1 - 5.0).abs() < 1e-4 && hits[4].2, "{hits:?}");
+    assert!(!hits[5].0 && !hits[5].2, "{hits:?}");
+    // A view naming no host structure, or none at all: the empty top level, every ray misses.
+    for view in [Some(t + 0x4_0000), None] {
+        let hits = probe(gpu, view, &rays[..1]);
+        assert!(!hits[0].0 && hits[0].2, "{view:?}: {hits:?}");
+    }
+    // Freed by the title: from then on the empty one.
+    host::freed(top, 0);
+    let hits = probe(gpu, Some(top), &rays[..1]);
+    assert!(!hits[0].0, "{hits:?}");
+    host::freed(t, 0x10_0000);
+    host::collect_idle(gpu);
+    mem.buffer.destroy(gpu);
+}

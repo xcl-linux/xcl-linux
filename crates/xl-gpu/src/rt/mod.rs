@@ -11,8 +11,12 @@
 //! - [`inputs`]: what each call asks, read from title memory at the call;
 //! - [`host`]: at the replay of the list, host structures built with
 //!   `VK_KHR_acceleration_structure`, named by the title's addresses, for
-//!   programs that query them (`VK_KHR_ray_query`).
+//!   programs that query them (`VK_KHR_ray_query`);
+//! - [`bind`]: the trace programs whose walks are host ray queries
+//!   (`xl_shader::emit::sites`, the same switch) get the host top level
+//!   their structure view names.
 
+pub(crate) mod bind;
 pub(crate) mod hooks;
 pub(crate) mod host;
 pub(crate) mod inputs;

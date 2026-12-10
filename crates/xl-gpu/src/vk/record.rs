@@ -1682,6 +1682,13 @@ impl Replay<'_> {
                 (ResourceClass::Uav, s) if s == ROOT_CBV_SPACE && r.2 == u32::from(xl_shader::emit::write_pages::SLOT) => pages_sink(self.gpu),
                 (ResourceClass::Srv, s) if s == ROOT_CBV_SPACE && r.2 == u32::from(xl_shader::emit::SLOT_MEMORY) => heaps::memory_directory(self.gpu),
                 (ResourceClass::Uav, s) if s == ROOT_CBV_SPACE && r.2 == u32::from(xl_shader::emit::SLOT_FAULTS) => faults_sink(self.gpu),
+                // A host ray-tracing structure a trace program queries (`crate::rt::bind`).
+                (ResourceClass::Srv, s) if s == ROOT_CBV_SPACE && crate::rt::bind::is_structure(r.2) => {
+                    crate::rt::bind::bound(r.2, pipe.user.iter().flat_map(|(s, _)| s.user_data.iter()), |slot, dword| {
+                        let table = roots.tables.get(&slot).copied().filter(|&t| t != 0)?;
+                        crate::descriptor::view(heaps::table_view_handle(table, dword)).as_ref().and_then(heaps::structure_address)
+                    })
+                }
                 (class, s) if s == ROOT_CBV_SPACE => {
                     let va = roots.views.get(&r.2).copied().unwrap_or(0);
                     if class == ResourceClass::Uav {
@@ -1780,6 +1787,8 @@ impl Replay<'_> {
                 };
                 if c == k::USER_VIEW_ADDRESS { a as u32 } else { (a >> 32) as u32 }
             }
+            // (named for the host's binding of a structure; never read)
+            c if crate::rt::bind::is_user_code(c) => 0,
             _ => {
                 super::once(&format!("host word {code:#x}"), format_args!("a shader asks for host word {code:#x} (slot {slot}, dword {dword}); given 0"));
                 0
