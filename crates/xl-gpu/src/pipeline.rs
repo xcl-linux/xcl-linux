@@ -60,6 +60,9 @@ pub(crate) struct Shader {
     pub(crate) stage: &'static str,
     /// The first 8 bytes of its BLAKE3, as logged.
     pub(crate) hash: String,
+    /// Its whole BLAKE3 (`created`'s records name containers by it).
+    #[cfg_attr(windows, allow(dead_code))]
+    pub(crate) full: [u8; 32],
     #[cfg(windows)]
     pub(crate) material_fields: Option<&'static [u32]>,
     container: Vec<u8>,
@@ -124,6 +127,7 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
             Arc::new(Shader {
                 stage,
                 hash: full.to_hex()[..16].to_owned(),
+                full: *full.as_bytes(),
                 #[cfg(windows)]
                 material_fields: (stage == "pixel")
                     .then(|| crate::material_demand::fields(&full.to_hex()[..16]))
@@ -185,12 +189,29 @@ type VkPipes = Mutex<Vec<(Option<crate::vk::pipes::Targets>, Made)>>;
 /// A Vulkan pipeline of a title pipeline, for some targets.
 #[cfg(not(windows))]
 enum Made {
-    /// On a builder thread ([`build_later`]); whether a caller already
-    /// waited for it in vain (the next ones do not wait again: a dispatch
-    /// after dispatch of it waiting would hold the submissions for seconds).
-    Building(bool),
+    /// Queued for a builder thread ([`build_later`]) or being made.
+    Building {
+        /// A builder or a caller that waits ([`Wait::Made`]) makes it now;
+        /// not yet, a caller that must have it makes it itself.
+        taken: bool,
+        /// A caller already waited for it in vain (the next ones do not
+        /// wait again: a dispatch after dispatch of it waiting would hold
+        /// the submissions for seconds), unless they must ([`Wait::Made`]).
+        waited: bool,
+    },
     /// Made, or `None`: it cannot be.
     Done(Option<Arc<crate::vk::pipes::Pipe>>),
+}
+
+/// How long a caller of [`vk_pipe`] waits for a pipeline not made yet.
+#[cfg(not(windows))]
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Wait {
+    /// Up to this long (zero: not at all), once per pipeline.
+    Up(std::time::Duration),
+    /// Until it is made, however long (made here if no builder has taken
+    /// it): the title's work with it would be lost for good (`wait`).
+    Made,
 }
 
 /// Wakes those waiting for a build ([`vk_pipe`] with a wait).
@@ -204,26 +225,63 @@ static BUILT: std::sync::Condvar = std::sync::Condvar::new();
 /// seconds (a few take tens), and doing it while submitting held up the
 /// title until its watchdog ended it. A draw whose pipeline is not made
 /// yet is left out; a caller that cannot leave its work out (a dispatch:
-/// titles wait for what compute writes) waits up to `wait` for it.
+/// titles wait for what compute writes) waits up to `wait` for it, and one
+/// whose work would be lost for good ([`wait`]) waits until it is made,
+/// with the title's watchdog fed.
 /// `XEL_VK_PIPES=sync` makes them on first use instead, as before.
 #[cfg(not(windows))]
-pub(crate) fn vk_pipe(this: This, targets: Option<&crate::vk::pipes::Targets>, wait: std::time::Duration) -> Option<Arc<crate::vk::pipes::Pipe>> {
+pub(crate) fn vk_pipe(this: This, targets: Option<&crate::vk::pipes::Targets>, wait: Wait) -> Option<Arc<crate::vk::pipes::Pipe>> {
     let p = pipeline(this);
     let mut made = p.vk.lock().unwrap_or_else(|e| e.into_inner());
+    let must = matches!(wait, Wait::Made);
     match made.iter().find(|(t, _)| t.as_ref() == targets) {
         Some((_, Made::Done(pipe))) => return pipe.clone(),
-        Some((_, Made::Building(true))) => return None,
-        Some((_, Made::Building(false))) => {}
+        Some((_, Made::Building { waited: true, .. })) if !must => return None,
+        Some(_) => {}
         None if sync_builds() => {
             let pipe = build(p, targets);
             made.push((targets.cloned(), Made::Done(pipe.clone())));
             return pipe;
         }
+        None if must => made.push((targets.cloned(), Made::Building { taken: false, waited: false })),
         None => {
-            made.push((targets.cloned(), Made::Building(false)));
+            made.push((targets.cloned(), Made::Building { taken: false, waited: false }));
             build_later(this, targets.cloned());
         }
     }
+    let wait = match wait {
+        Wait::Up(d) => d,
+        Wait::Made => {
+            let _scope = wait::scope();
+            // Not taken by a builder yet: made here, not behind the queue.
+            if let Some((_, Made::Building { taken, .. })) = made.iter_mut().find(|(t, _)| t.as_ref() == targets)
+                && !*taken
+            {
+                *taken = true;
+                drop(made);
+                let pipe = build(p, targets);
+                let mut made = p.vk.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(slot) = made.iter_mut().find(|(t, _)| t.as_ref() == targets) {
+                    slot.1 = Made::Done(pipe.clone());
+                }
+                drop(made);
+                BUILT.notify_all();
+                return pipe;
+            }
+            let started = std::time::Instant::now();
+            let mut say = std::time::Duration::from_secs(60);
+            loop {
+                if let Some((_, Made::Done(pipe))) = made.iter().find(|(t, _)| t.as_ref() == targets) {
+                    return pipe.clone();
+                }
+                made = BUILT.wait_timeout(made, std::time::Duration::from_secs(1)).unwrap_or_else(|e| e.into_inner()).0;
+                if started.elapsed() >= say {
+                    say *= 2;
+                    tracing::warn!(s = started.elapsed().as_secs(), name = %describe(this), "pipelines: a draw or dispatch is still waiting for its pipeline");
+                }
+            }
+        }
+    };
     let deadline = std::time::Instant::now() + wait;
     loop {
         if let Some((_, Made::Done(pipe))) = made.iter().find(|(t, _)| t.as_ref() == targets) {
@@ -232,14 +290,27 @@ pub(crate) fn vk_pipe(this: This, targets: Option<&crate::vk::pipes::Targets>, w
         let now = std::time::Instant::now();
         if now >= deadline {
             if !wait.is_zero()
-                && let Some((_, m)) = made.iter_mut().find(|(t, _)| t.as_ref() == targets)
+                && let Some((_, Made::Building { waited, .. })) = made.iter_mut().find(|(t, _)| t.as_ref() == targets)
             {
-                *m = Made::Building(true);
+                *waited = true;
             }
             return None;
         }
         made = BUILT.wait_timeout(made, deadline - now).unwrap_or_else(|e| e.into_inner()).0;
     }
+}
+
+/// Whether the Vulkan pipeline of `this` for `targets` is made (or cannot be).
+#[cfg(not(windows))]
+pub(crate) fn vk_pipe_made(this: This, targets: Option<&crate::vk::pipes::Targets>) -> bool {
+    let made = pipeline(this).vk.lock().unwrap_or_else(|e| e.into_inner());
+    matches!(made.iter().find(|(t, _)| t.as_ref() == targets), Some((_, Made::Done(_))))
+}
+
+/// Whether the title pipeline `this` draws a one-time pass (`wait`).
+#[cfg(not(windows))]
+pub(crate) fn is_once(this: This) -> bool {
+    !this.is_null() && pipeline(this).shaders.iter().any(|s| wait::is_once(&s.hash))
 }
 
 #[cfg(not(windows))]
@@ -252,8 +323,8 @@ fn sync_builds() -> bool {
 #[cfg(not(windows))]
 pub(crate) static BUILDING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Makes the pipeline on a builder thread; the title's pipeline is kept
-/// alive until it is done.
+/// Makes the pipeline on a builder thread, unless a caller that must have
+/// it took it first; the title's pipeline is kept alive until then.
 #[cfg(not(windows))]
 fn build_later(this: This, targets: Option<crate::vk::pipes::Targets>) {
     type Job = (usize, Option<crate::vk::pipes::Targets>);
@@ -271,14 +342,26 @@ fn build_later(this: This, targets: Option<crate::vk::pipes::Targets>) {
                         let Ok((this, targets)) = rx.lock().unwrap_or_else(|e| e.into_inner()).recv() else { return };
                         let this = this as This;
                         let p = pipeline(this);
-                        let pipe = build(p, targets.as_ref());
-                        {
+                        let mine = {
                             let mut made = p.vk.lock().unwrap_or_else(|e| e.into_inner());
-                            if let Some(slot) = made.iter_mut().find(|(t, _)| *t == targets) {
-                                slot.1 = Made::Done(pipe);
+                            match made.iter_mut().find(|(t, _)| *t == targets) {
+                                Some((_, Made::Building { taken, .. })) if !*taken => {
+                                    *taken = true;
+                                    true
+                                }
+                                _ => false,
                             }
+                        };
+                        if mine {
+                            let pipe = build(p, targets.as_ref());
+                            {
+                                let mut made = p.vk.lock().unwrap_or_else(|e| e.into_inner());
+                                if let Some(slot) = made.iter_mut().find(|(t, _)| *t == targets) {
+                                    slot.1 = Made::Done(pipe);
+                                }
+                            }
+                            BUILT.notify_all();
                         }
-                        BUILT.notify_all();
                         BUILDING.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
                         release(this);
                     }
@@ -313,7 +396,12 @@ pub(crate) mod used {
     /// The key of a pipeline across runs: its shaders, state and inputs.
     pub(crate) fn key(p: &super::Pipeline) -> u64 {
         let shaders: Vec<(&str, &str)> = p.shaders.iter().map(|s| (s.stage, s.hash.as_str())).collect();
-        let text = format!("{shaders:?}|{:?}|{:?}", p.vk_state, p.vk_inputs);
+        key_of(&shaders, p.vk_state.as_ref(), &p.vk_inputs)
+    }
+
+    /// [`key`] from the parts (a recorded creation, `created`).
+    pub(crate) fn key_of(shaders: &[(&str, &str)], state: Option<&crate::vk::pipes::Fixed>, inputs: &[crate::vk::pipes::Input]) -> u64 {
+        let text = format!("{shaders:?}|{:?}|{:?}", state.copied(), inputs);
         u64::from_le_bytes(blake3::hash(text.as_bytes()).as_bytes()[..8].try_into().expect("8 bytes"))
     }
 
@@ -407,21 +495,32 @@ pub(crate) mod used {
     }
 }
 
-/// A pipeline the title just created: those earlier runs built are built
-/// now, on the builder threads, for the targets they were built for.
+/// A pipeline the title just created: it is recorded for later runs
+/// (`created`), takes the Vulkan pipelines made for it at startup from that
+/// record, and those earlier runs built are built now, on the builder
+/// threads, for the targets they were built for.
 #[cfg(not(windows))]
-fn prebuild(this: This) {
+fn prebuild(this: This, source: created::Source) {
+    wait::created_one();
     let p = pipeline(this);
-    let want = used::of(used::key(p));
-    if want.is_empty() {
+    let key = used::key(p);
+    created::note(key, p, &source);
+    let premade = created::take(key);
+    let want = used::of(key);
+    if want.is_empty() && premade.is_empty() {
         return;
     }
     let mut made = p.vk.lock().unwrap_or_else(|e| e.into_inner());
+    for (t, pipe) in premade {
+        if !made.iter().any(|(m, _)| *m == t) {
+            made.push((t, Made::Done(Some(pipe))));
+        }
+    }
     for t in want {
         if made.iter().any(|(m, _)| *m == t) {
             continue;
         }
-        made.push((t.clone(), Made::Building(false)));
+        made.push((t.clone(), Made::Building { taken: false, waited: false }));
         build_later(this, t);
     }
 }
@@ -734,7 +833,7 @@ pub(crate) fn builder_runs() -> bool {
         let missing = b
             .pipelines
             .iter()
-            .filter(|&&p| vk_pipe(p as This, None, std::time::Duration::from_secs(20)).is_none())
+            .filter(|&&p| vk_pipe(p as This, None, Wait::Up(std::time::Duration::from_secs(20))).is_none())
             .count();
         if start.elapsed() > std::time::Duration::from_millis(50) {
             tracing::info!(ms = start.elapsed().as_millis() as u64, "the ray-tracing structure builder waited for its pipelines");
@@ -1248,7 +1347,7 @@ fn hand_out(
         drop(b);
         // Made from now (the title makes them long before its first build):
         // no build may be left out, not even the first.
-        let _ = vk_pipe(this as This, None, std::time::Duration::ZERO);
+        let _ = vk_pipe(this as This, None, Wait::Up(std::time::Duration::ZERO));
     }
     hr
 }
@@ -1304,7 +1403,7 @@ pub(crate) fn create_native_graphics(
     let hr = object::hand_out(PIPELINE, pipeline, iid, &PIPELINE_IIDS, out);
     if hr >= 0 && !out.is_null() {
         // SAFETY: just handed out.
-        prebuild(unsafe { *out });
+        prebuild(unsafe { *out }, created::Source::Console(state));
     }
     hr
 }
@@ -1330,8 +1429,10 @@ pub(crate) extern "win64" fn create_graphics(
             let words: Vec<String> = bytes.chunks(8).map(|c| format!("{:x}", u64::from_le_bytes(c.try_into().unwrap_or_default()))).collect();
             tracing::info!("vulkan: a PC graphics description (u64s): {}", words.join(" "));
         }
-        ok.then(|| crate::vk::pipes::Fixed::from_pc(&bytes))
+        ok.then_some(bytes)
     };
+    #[cfg(not(windows))]
+    let (fixed, desc_bytes) = (fixed.map(|b| crate::vk::pipes::Fixed::from_pc(&b)), fixed);
     #[cfg(not(windows))]
     let inputs = crate::vk::pipes::Input::read_layout((desc as *const GraphicsHead).cast::<u8>().wrapping_add(560));
     let hr = hand_out(
@@ -1349,8 +1450,9 @@ pub(crate) extern "win64" fn create_graphics(
             p.vk_state = fixed;
             p.vk_inputs = inputs;
         }
+        let source = desc_bytes.map_or(created::Source::Plain, |b| created::Source::Pc(Box::new(b)));
         // SAFETY: as above.
-        prebuild(unsafe { *out });
+        prebuild(unsafe { *out }, source);
     }
     hr
 }
@@ -1376,7 +1478,7 @@ pub(crate) extern "win64" fn create_compute(
     #[cfg(not(windows))]
     if hr >= 0 && !out.is_null() {
         // SAFETY: just handed out.
-        prebuild(unsafe { *out });
+        prebuild(unsafe { *out }, created::Source::Compute);
     }
     hr
 }
@@ -1397,7 +1499,7 @@ pub(crate) fn create_compute_from(container: &[u8], iid: *const Iid, out: *mut T
     #[cfg(not(windows))]
     if hr >= 0 && !out.is_null() {
         // SAFETY: just handed out.
-        prebuild(unsafe { *out });
+        prebuild(unsafe { *out }, created::Source::Compute);
     }
     hr
 }
@@ -1591,6 +1693,14 @@ pub(crate) extern "win64" fn create_stream(
                 11 => pc[504..504 + 52].copy_from_slice(&sub[4..56]),
                 21 => pc[504..504 + 52].copy_from_slice(&sub[4..56]),
                 12 => layout_at = sub[8..24].try_into().ok(),
+                // The declared target formats, where a description has
+                // them (`created` builds for them before the first draw).
+                15 => {
+                    // D3D12_RT_FORMAT_ARRAY: the formats, then their count.
+                    pc[588..620].copy_from_slice(&sub[4..36]);
+                    pc[584..588].copy_from_slice(&sub[36..40]);
+                }
+                16 => pc[620..624].copy_from_slice(&sub[4..8]),
                 _ => {}
             }
         }
@@ -1614,7 +1724,7 @@ pub(crate) extern "win64" fn create_stream(
             p.vk_inputs = inputs;
         }
         // SAFETY: as above.
-        prebuild(unsafe { *out });
+        prebuild(unsafe { *out }, created::Source::Pc(Box::new(pc)));
     }
     hr
 }
@@ -1653,6 +1763,10 @@ static FUNCTIONS: Table<24> = {
 
 #[cfg(any(windows, test))]
 mod flush;
+#[cfg(not(windows))]
+pub(crate) mod created;
+#[cfg(not(windows))]
+pub(crate) mod wait;
 #[cfg(windows)]
 pub(crate) mod host;
 #[cfg(windows)]

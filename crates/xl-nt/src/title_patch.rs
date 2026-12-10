@@ -503,7 +503,47 @@ fn wanted() -> Vec<(&'static Site, Vec<u8>, String)> {
 }
 
 /// Applies the patches to the title's exe mapped at `base` (`size` bytes).
+/// The title's watchdog heartbeat (+0x71b6338 in the tested build): a time
+/// three of the title's functions store as it advances. Its watchdog
+/// thread looks once a second and ends the process (`mov dword ptr [0],
+/// 0x4d8bd421` at +0x23cf683, the address of our watchdog crashes) when it
+/// has not changed for 30 looks. Only the watchdog reads it, and only to
+/// see whether it changed, so a write from outside counts as the title
+/// advancing. Found and documented by LarpCity (GPL-3.0,
+/// `larp-loader/src/hooks.rs`); used here the same way, while a draw waits
+/// for its pipeline (`xl_gpu::pipeline::wait`).
+const HEARTBEAT: usize = 0x71b6338;
+/// Where the watchdog ends the title, and its bytes there: the build check
+/// for [`HEARTBEAT`] (LarpCity's `WATCHDOG_TRAP`).
+const WATCHDOG_TRAP: usize = 0x23cf683;
+const WATCHDOG_TRAP_BYTES: [u8; 11] = [0xc7, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00, 0x21, 0xd4, 0x8b, 0x4d];
+
+static HEARTBEAT_AT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The address of the title's watchdog heartbeat ([`HEARTBEAT`]), when the
+/// loaded title is the build it was found in (its watchdog's trap is where
+/// it was found); `None` otherwise or before the title is loaded.
+pub fn watchdog_heartbeat() -> Option<usize> {
+    let at = HEARTBEAT_AT.load(std::sync::atomic::Ordering::Relaxed);
+    (at != 0).then_some(at)
+}
+
+fn find_heartbeat(base: usize, size: usize) {
+    if WATCHDOG_TRAP + WATCHDOG_TRAP_BYTES.len() > size || HEARTBEAT + 8 > size {
+        return;
+    }
+    // SAFETY: inside the mapped image (checked above); code is readable.
+    let trap = unsafe { std::slice::from_raw_parts((base + WATCHDOG_TRAP) as *const u8, WATCHDOG_TRAP_BYTES.len()) };
+    if trap == WATCHDOG_TRAP_BYTES {
+        HEARTBEAT_AT.store(base + HEARTBEAT, std::sync::atomic::Ordering::Relaxed);
+        eprintln!("xel-linux: title's watchdog heartbeat at +{HEARTBEAT:#x} (fed while draws wait for pipelines)");
+    } else {
+        eprintln!("xel-linux: title's watchdog trap not at +{WATCHDOG_TRAP:#x} (another build?): its heartbeat is not fed");
+    }
+}
+
 pub fn apply(base: usize, size: usize) {
+    find_heartbeat(base, size);
     if marks_wanted() {
         let n = hook_descriptor_writers(base, size);
         crate::marks::hooked(n);
