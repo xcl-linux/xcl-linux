@@ -464,9 +464,10 @@ fn hook_call(base: usize, size: usize, memcpy: usize, hook: usize, site: &CallSi
     Hooked::Done
 }
 
-/// `XEL_DESC_MARKS=0`: the descriptor writers are left alone.
+/// `XEL_DESC_MARKS=0` (or `XEL_TITLE_HOOKS=0`): the descriptor writers
+/// are left alone.
 pub(crate) fn marks_wanted() -> bool {
-    std::env::var("XEL_DESC_MARKS").map_or(true, |v| v.trim() != "0")
+    crate::detour::hooks_wanted() && std::env::var("XEL_DESC_MARKS").map_or(true, |v| v.trim() != "0")
 }
 
 /// Hooks the title's descriptor writers; how many were.
@@ -544,6 +545,7 @@ fn find_heartbeat(base: usize, size: usize) {
 
 pub fn apply(base: usize, size: usize) {
     find_heartbeat(base, size);
+    crate::detour::apply(base, size);
     if marks_wanted() {
         let n = hook_descriptor_writers(base, size);
         crate::marks::hooked(n);
