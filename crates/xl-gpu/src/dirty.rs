@@ -144,8 +144,9 @@ fn protect(start: u64, end: u64) -> bool {
 }
 
 /// The written ranges of `[start, end)` since its last scan, protected
-/// again; `Err` if part of it is no longer tracked (mapped again).
-fn scan(start: u64, end: u64) -> Result<Vec<(u64, u64)>, ()> {
+/// again (`wp`; else only read: they stay written, [`Watch::arm`] protects
+/// them); `Err` if part of it is no longer tracked (mapped again).
+fn scan(start: u64, end: u64, wp: bool) -> Result<Vec<(u64, u64)>, ()> {
     let Ok(k) = kernel() else { return Err(()) };
     let mut out: Vec<(u64, u64)> = Vec::new();
     let mut regions = [Region::default(); 256];
@@ -153,7 +154,7 @@ fn scan(start: u64, end: u64) -> Result<Vec<(u64, u64)>, ()> {
     while at < end {
         let mut arg = ScanArg {
             size: size_of::<ScanArg>() as u64,
-            flags: PM_SCAN_WP_MATCHING | PM_SCAN_CHECK_WPASYNC,
+            flags: if wp { PM_SCAN_WP_MATCHING | PM_SCAN_CHECK_WPASYNC } else { PM_SCAN_CHECK_WPASYNC },
             start: at,
             end,
             walk_end: 0,
@@ -195,6 +196,12 @@ pub(crate) struct Watch {
     queued: std::sync::atomic::AtomicBool,
     /// Made by [`watch_eager`] (descriptor heaps): left out of [`written`].
     eager: std::sync::atomic::AtomicBool,
+    /// Made by [`watch_lazy`] (textures): its pages are protected again by
+    /// the reader of its bytes ([`Watch::arm`]), not by every poll.
+    lazy: bool,
+    /// Lazy, noted written and not armed since: its pages are left out of
+    /// the polls (their writes need not be seen again before it is read).
+    pending: std::sync::atomic::AtomicBool,
 }
 
 /// Watches written to since the last [`changed`]: what to look at, rather
@@ -206,7 +213,7 @@ static CHANGED: Mutex<Vec<Weak<Watch>>> = Mutex::new(Vec::new());
 /// except the [`watch_eager`] ones (descriptor heaps: scanned before each
 /// submission and swept on their own; only textures need these).
 pub(crate) fn written(ranges: &[(u64, u64)]) {
-    REGISTRY.lock().unwrap_or_else(|e| e.into_inner()).hand_out_to(ranges, false);
+    REGISTRY.lock().unwrap_or_else(|e| e.into_inner()).hand_out_to(ranges, false, 0);
 }
 
 /// The watches noted written since the last call, each once.
@@ -235,6 +242,28 @@ impl Watch {
         std::ptr::from_ref(self) as usize
     }
 
+    /// Before its bytes are read (an upload): a lazy watch noted written has
+    /// its pages protected again (the writes found on them handed to the
+    /// other watches over them, not to this one: the read sees them), so
+    /// the writes from now on are seen by the next poll. A poll only reads
+    /// the marks of a lazy watch's pages: re-protecting every page written
+    /// in a frame there (a TLB flush for each 64 KiB mapping) was most of
+    /// its cost while a scene streams in, on the way of the lane's first
+    /// submission after a present. Nothing to do for a watch not noted.
+    pub(crate) fn arm(&self) {
+        if !self.lazy || !self.pending.load(Ordering::Acquire) {
+            return;
+        }
+        let mut r = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.pending.load(Ordering::Acquire) {
+            return;
+        }
+        let (first, last) = (self.start & !(PAGE - 1), self.end.next_multiple_of(PAGE));
+        r.scan_or_split(first, last, true, self.id());
+        self.pending.store(false, Ordering::Release);
+        add_span(&mut r.lazy_spans, first, last);
+    }
+
     /// Notes a write in `[a, b)`; whether it touched the watch's range.
     fn note(&self, a: u64, b: u64) -> bool {
         let (a, b) = (a.max(self.start), b.min(self.end));
@@ -258,92 +287,131 @@ impl Watch {
 /// they touch): one scan of each span hands its writes to all the watches
 /// over it.
 struct Registry {
+    /// Under the watches not [`watch_lazy`]: scanned and protected again.
     spans: BTreeMap<u64, u64>,
+    /// Under the lazy watches not pending ([`Watch::arm`]): their marks
+    /// only read.
+    lazy_spans: BTreeMap<u64, u64>,
+    /// A lazy watch went pending since `lazy_spans` were last worked out.
+    stale: std::sync::atomic::AtomicBool,
     /// Ranges [`poll_eager`] scans (start → end, pages).
     eager: BTreeMap<u64, u64>,
     watches: BTreeMap<(u64, usize), (u64, Weak<Watch>)>,
     longest: u64,
 }
 
-static REGISTRY: Mutex<Registry> = Mutex::new(Registry { spans: BTreeMap::new(), eager: BTreeMap::new(), watches: BTreeMap::new(), longest: 0 });
+static REGISTRY: Mutex<Registry> = Mutex::new(Registry { spans: BTreeMap::new(), lazy_spans: BTreeMap::new(), stale: std::sync::atomic::AtomicBool::new(false), eager: BTreeMap::new(), watches: BTreeMap::new(), longest: 0 });
 
 impl Registry {
-    fn hand_out(&self, written: &[(u64, u64)]) {
-        self.hand_out_to(written, true);
-    }
-
-    /// [`hand_out`](Self::hand_out), to the [`watch_eager`] ones too or not.
-    fn hand_out_to(&self, written: &[(u64, u64)], eager: bool) {
+    /// [`hand_out`](Self::hand_out), to the [`watch_eager`] ones too or not,
+    /// to all but the watch `skip` (an id; 0: none).
+    fn hand_out_to(&self, written: &[(u64, u64)], eager: bool, skip: usize) {
         for &(a, b) in written {
             let from = (a.saturating_sub(self.longest), 0);
-            for (_, (end, w)) in self.watches.range(from..(b, 0)) {
+            for (&(_, id), (end, w)) in self.watches.range(from..(b, 0)) {
                 if *end > a
+                    && id != skip
                     && let Some(w) = w.upgrade()
                     && (eager || !w.eager.load(Ordering::Relaxed))
                     && w.note(a, b)
-                    && !w.queued.swap(true, Ordering::AcqRel)
                 {
-                    CHANGED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&w));
+                    if w.lazy && !w.pending.swap(true, Ordering::AcqRel) {
+                        self.stale.store(true, Ordering::Release);
+                    }
+                    if !w.queued.swap(true, Ordering::AcqRel) {
+                        CHANGED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&w));
+                    }
                 }
             }
         }
+    }
+
+    /// The lazy spans again, without the pending watches'
+    /// ([`Watch::pending`]), if any went pending.
+    fn restale(&mut self) {
+        if self.stale.swap(false, Ordering::AcqRel) {
+            self.lazy_spans = self.lazy_spans_now();
+        }
+    }
+
+    fn lazy_spans_now(&self) -> BTreeMap<u64, u64> {
+        spans_of(self.watches.iter().filter_map(|(&(start, _), (end, w))| w.upgrade().filter(|w| w.lazy && !w.pending.load(Ordering::Acquire)).map(|_| (start, *end))))
     }
 
     /// Hands out the writes in `[a, b)`. A part mapped again since (no
     /// longer tracked) is found by halves, down to [`LEAF`], tracked again
     /// and handed out whole, so a decommit costs its own pages, not the
     /// span's.
-    fn scan_or_split(&self, a: u64, b: u64) {
-        match scan(a, b) {
-            Ok(w) => self.hand_out(&w),
+    /// (Protected again if `wp`; handed to all watches but `skip`.)
+    fn scan_or_split(&self, a: u64, b: u64, wp: bool, skip: usize) {
+        match scan(a, b, wp) {
+            Ok(w) => self.hand_out_to(&w, true, skip),
             Err(()) if b - a <= LEAF => {
                 protect(a, b);
-                self.hand_out(&[(a, b)]);
+                self.hand_out_to(&[(a, b)], true, skip);
             }
             Err(()) => {
                 let mid = (a + (b - a) / 2).next_multiple_of(LEAF).clamp(a + PAGE, b - PAGE);
-                self.scan_or_split(a, mid);
-                self.scan_or_split(mid, b);
+                self.scan_or_split(a, mid, wp, skip);
+                self.scan_or_split(mid, b, wp, skip);
             }
         }
     }
 
-    /// The spans' parts in `[a, b)`.
+    /// The spans' parts in `[a, b)` (the lazy ones too).
     fn spans_in(&self, a: u64, b: u64) -> Vec<(u64, u64)> {
-        let mut out = Vec::new();
-        if let Some((_, &e)) = self.spans.range(..a).next_back()
-            && e > a
-        {
-            out.push((a, e.min(b)));
-        }
-        for (&s, &e) in self.spans.range(a..b) {
-            out.push((s, e.min(b)));
-        }
+        let mut out = spans_in(&self.spans, a, b);
+        out.extend(spans_in(&self.lazy_spans, a, b));
         out
     }
+}
 
-    fn add_span(&mut self, mut a: u64, mut b: u64) {
-        // Merge with every span touching it.
-        let touching: Vec<u64> = self
-            .spans
-            .range(..=b)
-            .rev()
-            .take_while(|(_, e)| **e >= a)
-            .map(|(s, _)| *s)
-            .collect();
-        for s in touching {
-            let e = self.spans.remove(&s).unwrap_or(s);
-            a = a.min(s);
-            b = b.max(e);
-        }
-        self.spans.insert(a, b);
+/// The parts of `spans` in `[a, b)`.
+fn spans_in(spans: &BTreeMap<u64, u64>, a: u64, b: u64) -> Vec<(u64, u64)> {
+    let mut out = Vec::new();
+    if let Some((_, &e)) = spans.range(..a).next_back()
+        && e > a
+    {
+        out.push((a, e.min(b)));
     }
+    for (&s, &e) in spans.range(a..b) {
+        out.push((s, e.min(b)));
+    }
+    out
+}
+
+fn add_span(spans: &mut BTreeMap<u64, u64>, mut a: u64, mut b: u64) {
+    // Merge with every span touching it.
+    let touching: Vec<u64> = spans.range(..=b).rev().take_while(|(_, e)| **e >= a).map(|(s, _)| *s).collect();
+    for s in touching {
+        let e = spans.remove(&s).unwrap_or(s);
+        a = a.min(s);
+        b = b.max(e);
+    }
+    spans.insert(a, b);
+}
+
+/// `XEL_DIRTY_LAZY=0`: texture watches are protected again by every poll
+/// that finds them written, as before ([`Watch::arm`]).
+pub(crate) fn lazy_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("XEL_DIRTY_LAZY").map_or(true, |v| v.trim() != "0"))
 }
 
 /// Starts watching `[start, start + len)`: writes to it from now on are
 /// noted at the next [`poll`] (with those of the watch's pages already
 /// written for other watches). `None` if the kernel will not track it.
 pub(crate) fn watch(start: u64, len: u64) -> Option<Arc<Watch>> {
+    watch_as(start, len, false)
+}
+
+/// [`watch`] of a texture's memory, armed ([`Watch::arm`]) by the reader of
+/// its bytes when [`lazy_on`]: a poll only reads the marks of its pages.
+pub(crate) fn watch_lazy(start: u64, len: u64) -> Option<Arc<Watch>> {
+    watch_as(start, len, lazy_on())
+}
+
+fn watch_as(start: u64, len: u64, lazy: bool) -> Option<Arc<Watch>> {
     kernel().ok()?;
     if len == 0 {
         return None;
@@ -352,18 +420,18 @@ pub(crate) fn watch(start: u64, len: u64) -> Option<Arc<Watch>> {
     let mut r = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
     // Protecting pages already tracked clears their marks: hand those out.
     for (a, b) in r.spans_in(first, last) {
-        r.scan_or_split(a, b);
+        r.scan_or_split(a, b, true, 0);
     }
     if !protect(first, last) {
         return None;
     }
-    r.add_span(first, last);
+    add_span(if lazy { &mut r.lazy_spans } else { &mut r.spans }, first, last);
     // Each watch counts from its own base: one made again over a range
     // (its old one let go of, [`prune`]) never gives a generation an image
     // loaded under the old one, so that image is loaded again.
     static BASE: AtomicU64 = AtomicU64::new(0);
     let base = BASE.fetch_add(1 << 32, Ordering::Relaxed);
-    let w = Arc::new(Watch { start, end: start + len, written: Mutex::new(Vec::new()), generation: AtomicU64::new(1 + base), queued: false.into(), eager: false.into() });
+    let w = Arc::new(Watch { start, end: start + len, written: Mutex::new(Vec::new()), generation: AtomicU64::new(1 + base), queued: false.into(), eager: false.into(), lazy, pending: false.into() });
     r.watches.insert((start, Arc::as_ptr(&w) as usize), (start + len, Arc::downgrade(&w)));
     r.longest = r.longest.max(len);
     Some(w)
@@ -393,7 +461,7 @@ pub(crate) fn poll_eager() {
     let r = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
     for (&a, &b) in &r.eager {
         for (a, b) in r.spans_in(a, b) {
-            r.scan_or_split(a, b);
+            r.scan_or_split(a, b, true, 0);
         }
     }
 }
@@ -408,27 +476,30 @@ pub(crate) fn poll() {
     // In pieces, on a few threads when there is much (the kernel walks
     // every page of a span: ~28 ms a frame for the world's textures on one
     // thread).
-    let pieces: Vec<(u64, u64)> = r
-        .spans
-        .iter()
-        .flat_map(|(&a, &b)| (a..b).step_by(SCAN_PIECE as usize).map(move |at| (at, (at + SCAN_PIECE).min(b))))
-        .collect();
+    // (The lazy spans' marks only read: [`Watch::arm`].)
+    let pieces_of = |spans: &BTreeMap<u64, u64>, wp: bool| -> Vec<(u64, u64, bool)> {
+        spans.iter().flat_map(|(&a, &b)| (a..b).step_by(SCAN_PIECE as usize).map(move |at| (at, (at + SCAN_PIECE).min(b), wp))).collect()
+    };
+    let mut pieces = pieces_of(&r.spans, true);
+    pieces.extend(pieces_of(&r.lazy_spans, false));
     if pieces.len() < 2 * SCAN_THREADS {
-        for &(a, b) in &pieces {
-            r.scan_or_split(a, b);
+        for &(a, b, wp) in &pieces {
+            r.scan_or_split(a, b, wp, 0);
         }
     } else {
         let (registry, pieces) = (&*r, &pieces);
         std::thread::scope(|s| {
             for k in 0..SCAN_THREADS {
                 s.spawn(move || {
-                    for &(a, b) in pieces.iter().skip(k).step_by(SCAN_THREADS) {
-                        registry.scan_or_split(a, b);
+                    for &(a, b, wp) in pieces.iter().skip(k).step_by(SCAN_THREADS) {
+                        registry.scan_or_split(a, b, wp, 0);
                     }
                 });
             }
         });
     }
+    // Pending watches' pages out of the next polls.
+    r.restale();
     // Watches gone: let go of them now and then.
     static POLLS: AtomicU64 = AtomicU64::new(0);
     if POLLS.fetch_add(1, Ordering::Relaxed) % 1024 == 0 {
@@ -445,10 +516,12 @@ pub(crate) fn poll() {
 pub(crate) fn prune() -> (u64, u64) {
     let mut r = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
     let pages = |spans: &BTreeMap<u64, u64>| spans.iter().map(|(a, b)| (b - a) / PAGE).sum::<u64>();
-    let before = pages(&r.spans);
+    let before = pages(&r.spans) + pages(&r.lazy_spans);
     r.watches.retain(|_, (_, w)| w.strong_count() > 0);
-    r.spans = spans_of(r.watches.iter().map(|(&(start, _), &(end, _))| (start, end)));
-    (before, pages(&r.spans))
+    r.spans = spans_of(r.watches.iter().filter(|(_, (_, w))| w.upgrade().is_some_and(|w| !w.lazy)).map(|(&(start, _), &(end, _))| (start, end)));
+    r.stale.store(false, Ordering::Release);
+    r.lazy_spans = r.lazy_spans_now();
+    (before, pages(&r.spans) + pages(&r.lazy_spans))
 }
 
 /// The spans (pages, merged where they touch) under ranges given in order
@@ -517,7 +590,8 @@ pub(crate) fn settle() {
 
 /// Tracked spans (diagnostics).
 pub(crate) fn spans() -> usize {
-    REGISTRY.lock().unwrap_or_else(|e| e.into_inner()).spans.len()
+    let r = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+    r.spans.len() + r.lazy_spans.len()
 }
 
 #[cfg(test)]
@@ -738,6 +812,76 @@ mod tests {
         assert_eq!(mine(changed()), [b.id()]);
     }
 
+    /// A lazy watch (a texture's) is seen written once; its pages are left
+    /// alone by the polls until it is armed (before its bytes are read);
+    /// writes from then on are seen again. Writes found by the arming go
+    /// to the other watches over those pages, not to it.
+    #[test]
+    fn a_lazy_watch_is_armed_by_its_reader() {
+        let base = shared(16);
+        if let Err(why) = available() {
+            return eprintln!("SKIPPED a_lazy_watch_is_armed_by_its_reader: {why}");
+        }
+        let t = watch_as(base, 8 * PAGE, true).expect("watched");
+        let other = watch_as(base + 4 * PAGE, 8 * PAGE, true).expect("watched");
+        let g = t.generation();
+        poke(base + PAGE);
+        poll();
+        let g1 = t.generation();
+        assert!(g1 > g, "seen written");
+        assert!(t.pending.load(Ordering::Relaxed));
+        poke(base + 2 * PAGE);
+        poll();
+        assert_eq!(t.generation(), g1, "not looked at until armed (it is read after)");
+        t.arm();
+        assert_eq!(t.generation(), g1, "what the arming found is not its own");
+        assert!(!t.pending.load(Ordering::Relaxed));
+        poke(base + 3 * PAGE);
+        poll();
+        assert!(t.generation() > g1, "armed: seen again");
+        assert_eq!(runs(t.take()).last(), Some(&(base + 3 * PAGE, base + 4 * PAGE)));
+        // A shared page written while one is pending: the arming hands it
+        // to the other, armed, one (if no poll did first).
+        let _ = runs(other.take());
+        poll();
+        let _ = other.take();
+        let o = other.generation();
+        poke(base + 5 * PAGE);
+        poll();
+        assert!(t.generation() > g1 && other.generation() > o, "both noted");
+        other.arm();
+        // (Its arming handed page 5, written again since, to `t`: pending.)
+        // (Whether `t` is handed page 6 depends on the polls of the tests
+        // running at once: one between the write and the arming hands it
+        // to both.)
+        let go = other.generation();
+        let _ = other.take();
+        poke(base + 6 * PAGE);
+        t.arm();
+        assert!(!t.pending.load(Ordering::Relaxed) || t.generation() > g1);
+        assert!(other.generation() > go, "to the other one, armed before that write");
+        assert_eq!(runs(other.take()), [(base + 6 * PAGE, base + 7 * PAGE)]);
+    }
+
+    /// A lazy watch's pages left written while it is pending are not lost
+    /// for an armed (strict) watch over them: a poll protects those again.
+    #[test]
+    fn a_strict_watch_over_a_lazy_ones_pages_sees_every_write() {
+        let base = shared(8);
+        if let Err(why) = available() {
+            return eprintln!("SKIPPED a_strict_watch_over_a_lazy_ones_pages_sees_every_write: {why}");
+        }
+        let lazy = watch_as(base, 4 * PAGE, true).expect("watched");
+        let strict = watch(base, 4 * PAGE).expect("watched");
+        for k in 0..3 {
+            let g = strict.generation();
+            poke(base + PAGE + k);
+            poll();
+            assert!(strict.generation() > g, "write {k} seen");
+        }
+        assert!(lazy.pending.load(Ordering::Relaxed));
+    }
+
     /// The kernel's own writes count (a file read into the memory, and
     /// `process_vm_writev` as the texture write-back uses), and they work.
     #[test]
@@ -783,5 +927,94 @@ mod tests {
         poke(base + 3 * PAGE);
         poll();
         assert_eq!(runs(t.take()), [(base + 3 * PAGE, base + 4 * PAGE)]);
+    }
+}
+
+#[cfg(test)]
+mod bench {
+    use super::*;
+
+    /// What a frame's poll of texture memory costs while a scene streams
+    /// in (`--nocapture` prints it): ~1 GiB watched as textures of the
+    /// world's sizes, each 64 KiB mapped apart (as the title's physical
+    /// pages are), some of them written whole before each poll; strict (as
+    /// before, `XEL_DIRTY_LAZY=0`) and lazy (armed by the uploads reading
+    /// them, on their threads).
+    #[test]
+    #[ignore = "a benchmark: cargo test --release -p xl-gpu --lib -- --ignored write_scan_frame_cost --nocapture"]
+    fn write_scan_frame_cost() {
+        let name = "write_scan_frame_cost";
+        if let Err(why) = available() {
+            return eprintln!("SKIPPED {name}: {why}");
+        }
+        let len: u64 = 1 << 30;
+        let sizes = {
+            let mut v = vec![64u64 << 10; 30];
+            v.extend([16 << 10, 32 << 10, 128 << 10, 128 << 10, 256 << 10, 256 << 10, 352 << 10, 1400 << 10, 5600 << 10]);
+            v
+        };
+        let mut results = Vec::new();
+        for lazy in [false, true] {
+            // SAFETY: a fresh shared mapping of our own, never unmapped (the
+            // test process ends).
+            let base = unsafe {
+                let fd = libc::memfd_create(c"bench".as_ptr(), libc::MFD_CLOEXEC);
+                assert_eq!(libc::ftruncate(fd, len as i64), 0);
+                let p = libc::mmap(std::ptr::null_mut(), len as usize, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, fd, 0);
+                libc::close(fd);
+                std::ptr::write_bytes(p.cast::<u8>(), 0, len as usize);
+                // Every 64 KiB a mapping of its own.
+                let mut at = p as u64;
+                let mut flip = false;
+                while at < p as u64 + len {
+                    libc::madvise(at as *mut _, LEAF as usize, if flip { libc::MADV_RANDOM } else { libc::MADV_SEQUENTIAL });
+                    flip = !flip;
+                    at += LEAF;
+                }
+                p as u64
+            };
+            let mut ws = Vec::new();
+            let mut at = base;
+            let mut k = 0usize;
+            while at < base + len {
+                let n = sizes[(k * 7919) % sizes.len()].min(base + len - at);
+                ws.push((at, n, watch_as(at, n, lazy).expect("watched")));
+                at += n;
+                k += 1;
+            }
+            poll();
+            let _ = changed();
+            for share in [0u64, 5, 20] {
+                let (mut polls, mut arms, frames) = (0.0f64, 0.0f64, 4);
+                for f in 0..frames {
+                    // `share`% of the memory written, whole textures.
+                    let mut bytes = 0;
+                    let mut j = 1 + f as usize * 7;
+                    while bytes * 100 < len * share {
+                        let (a, n, _) = &ws[(j * 2654435761) % ws.len()];
+                        // SAFETY: our mapping.
+                        unsafe { std::ptr::write_bytes(*a as *mut u8, j as u8, *n as usize) };
+                        bytes += n;
+                        j += 1;
+                    }
+                    let t = std::time::Instant::now();
+                    poll();
+                    polls += t.elapsed().as_secs_f64() * 1e3;
+                    // The uploads of those written: armed before the read.
+                    let written = changed();
+                    let t = std::time::Instant::now();
+                    for w in &written {
+                        w.arm();
+                    }
+                    arms += t.elapsed().as_secs_f64() * 1e3;
+                }
+                let f = f64::from(frames);
+                eprintln!("{name}: {} {share:>2}% written: poll {:.2} ms a frame (the lane waits for it), arming {:.2} ms (upload threads)", if lazy { "lazy  " } else { "strict" }, polls / f, arms / f);
+                results.push(polls / f);
+            }
+            drop(ws);
+            prune();
+        }
+        assert!(results[5] < results[2], "lazy: the poll costs less while much is written");
     }
 }

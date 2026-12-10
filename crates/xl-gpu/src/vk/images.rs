@@ -1551,6 +1551,9 @@ fn load_ahead(gpu: &Gpu, p: &mut super::texahead::Prepared, desc: &ResourceDesc)
     let texture = crate::resource::texture_layout(desc)?;
     let layout = &texture.planes.first()?.layout;
     settle_gpu_writes(gpu, at, at + size);
+    if let Some(w) = watch_of(&p.image) {
+        w.arm();
+    }
     // Taken before the read: a write between the two makes the lane load
     // it again (never the reverse: bytes newer than the print are only
     // loaded once more).
@@ -2202,11 +2205,23 @@ fn written_generation(va: u64, size: u64) -> Option<(u64, usize)> {
             return Some((w.generation() | 1 << 63, w.id()));
         }
         // Tracked from before the first read of it.
-        let w = crate::dirty::watch(va, size)?;
+        let w = crate::dirty::watch_lazy(va, size)?;
         let g = w.generation();
         let id = w.id();
         all.insert((va, va + size), w);
         Some((g | 1 << 63, id))
+    }
+}
+
+/// The kernel's watch of `image`'s memory, if it has one: armed
+/// ([`crate::dirty::Watch::arm`]) before its bytes are read for an upload.
+fn watch_of(image: &Image) -> Option<std::sync::Arc<crate::dirty::Watch>> {
+    #[cfg(windows)]
+    return None;
+    #[cfg(not(windows))]
+    {
+        let (at, size, _) = range_of(image)?;
+        TRACKED.lock().unwrap_or_else(|e| e.into_inner()).get(&(at, at + size)).cloned()
     }
 }
 
@@ -2804,6 +2819,9 @@ fn upload_timed(gpu: &Gpu, image: &Image, va: u64, layout: &xl_formats::texture:
         return Ok(());
     }
     let copy_of = |p: &Part| part_copy(image, layout, p);
+    // Its pages protected again before they are read (by whichever
+    // thread reads them).
+    let watch = watch_of(image);
     let record = |cb: vk::CommandBuffer, buffer: vk::Buffer, base: u64, copies: Vec<vk::BufferImageCopy>| record_copies(gpu, cb, image.image, buffer, base, copies);
     if later() {
         // What detiles is known without the bytes (a detile fails before
@@ -2820,7 +2838,12 @@ fn upload_timed(gpu: &Gpu, image: &Image, va: u64, layout: &xl_formats::texture:
             |cb, buffer, base| record(cb, buffer, base, copies),
             move |staging| {
                 with_scratch(layout.size as usize, |tiled| {
-                    super::timing::part(super::timing::Part::UploadRead, || read_title(va, tiled));
+                    super::timing::part(super::timing::Part::UploadRead, || {
+                        if let Some(w) = &watch {
+                            w.arm();
+                        }
+                        read_title(va, tiled);
+                    });
                     for p in &parts {
                         let out = &mut staging[p.offset..p.offset + p.bytes];
                         if layout.detile(tiled, p.mip, p.slice, out, p.row, p.row * p.height as usize).is_err() {
@@ -2833,7 +2856,12 @@ fn upload_timed(gpu: &Gpu, image: &Image, va: u64, layout: &xl_formats::texture:
         );
     }
     with_scratch(layout.size as usize, |tiled| {
-        super::timing::part(super::timing::Part::UploadRead, || read_title(va, tiled));
+        super::timing::part(super::timing::Part::UploadRead, || {
+            if let Some(w) = &watch {
+                w.arm();
+            }
+            read_title(va, tiled);
+        });
         let tiled = &*tiled;
         // Detiled straight into staging, ahead of the next submission (the
         // one that reads it, or before it).
