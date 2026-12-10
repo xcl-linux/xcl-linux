@@ -653,7 +653,7 @@ fn budget_for(heap: u64, percent: u64, free: Option<u64>) -> u64 {
 
 /// What the driver says this process may still take of memory heap
 /// `index` (budget less usage, `VK_EXT_memory_budget`), if it says.
-fn heap_free(gpu: &Gpu, index: usize) -> Option<u64> {
+pub(crate) fn heap_free(gpu: &Gpu, index: usize) -> Option<u64> {
     if index >= vk::MAX_MEMORY_HEAPS {
         return None;
     }
