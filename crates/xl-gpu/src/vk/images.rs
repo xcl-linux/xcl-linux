@@ -83,6 +83,10 @@ pub(crate) struct Image {
     /// address): images not used for a while go when memory is short
     /// ([`evict`]).
     used: AtomicU64,
+    /// An image made later stands for some of its memory and it was not
+    /// looked up since ([`supersede_under`]): not loaded again in the
+    /// background, and it may go as soon as only our maps hold it.
+    superseded: AtomicBool,
 }
 
 /// Frames an image counts as young.
@@ -95,6 +99,15 @@ unsafe impl Sync for Image {}
 impl Image {
     /// The title memory this image stands for, the GPU's writes to it, and
     /// whether it is fingerprinted as GPU-fed (diagnostics).
+    /// Looked up (made, found by resource or address, shown by a slot):
+    /// used now, and no longer superseded ([`supersede_under`]).
+    fn touch(&self) {
+        self.used.store(crate::queue::frames_now(), Ordering::Relaxed);
+        if self.superseded.load(Ordering::Relaxed) {
+            self.superseded.store(false, Ordering::Relaxed);
+        }
+    }
+
     pub(crate) fn where_from(&self) -> (Option<u64>, bool, bool) {
         (self.source.map(|(va, _)| va), self.written.load(Ordering::Relaxed), self.gpu_fed.load(Ordering::Relaxed))
     }
@@ -359,7 +372,8 @@ fn image_format(dxgi: u32, flags: u32) -> vk::Format {
 /// Images' memory is handed out of blocks this big (one bigger than a
 /// quarter of it gets its own): an allocation per image (thousands) made
 /// the driver's address allocator the cost of every new image (4 ms) and
-/// of every other allocation. Images are not freed (nor were they before).
+/// of every other allocation. A block no image uses is given back
+/// ([`free_memory`]), but for one of each memory type.
 const BLOCK: u64 = 256 << 20;
 
 /// An image's memory: a range of a block, or an allocation of its own.
@@ -446,8 +460,36 @@ fn image_memory(gpu: &Gpu, ty: u32, size: u64, align: u64) -> Result<Place> {
     let memory = allocate(BLOCK)?;
     let mut free = vec![(0, BLOCK)];
     let at = fit(&mut free, size, align).expect("a fresh block fits");
-    blocks.push(Block { ty, memory, free });
-    Ok(Place { memory, offset: at, size, block: blocks.len() - 1 })
+    // In the place of one given back, if any (a place's index stays its block's).
+    let block = Block { ty, memory, free };
+    let i = match blocks.iter().position(|b| b.ty == GIVEN_BACK) {
+        Some(i) => {
+            blocks[i] = block;
+            i
+        }
+        None => {
+            blocks.push(block);
+            blocks.len() - 1
+        }
+    };
+    Ok(Place { memory, offset: at, size, block: i })
+}
+
+/// The memory type of a block whose memory was given back to the driver.
+const GIVEN_BACK: u32 = u32::MAX;
+
+/// `XCL_VK_FREE_BLOCKS=0`: a block no image uses any more is kept, as
+/// before (image memory then only grew: 21.7 GB of blocks on a 24 GB card
+/// with 10 GB of images live in run play4, the card's memory full and
+/// 18 GB in GTT).
+fn free_blocks() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("XCL_VK_FREE_BLOCKS").map_or(true, |v| v.trim() != "0"))
+}
+
+/// Whether a block with these free ranges holds no image.
+fn block_empty(free: &[(u64, u64)]) -> bool {
+    free == [(0, BLOCK)]
 }
 
 fn free_memory(gpu: &Gpu, p: Place) {
@@ -459,19 +501,40 @@ fn free_memory(gpu: &Gpu, p: Place) {
         return;
     }
     let mut blocks = BLOCKS.lock().unwrap_or_else(|e| e.into_inner());
-    unfit(&mut blocks[p.block].free, p.offset, p.size);
+    let b = &mut blocks[p.block];
+    unfit(&mut b.free, p.offset, p.size);
+    // Empty: back to the driver, unless it is the only empty block of its
+    // type (kept for the next images, so a block is not allocated and
+    // freed over and over at the edge).
+    if free_blocks() && block_empty(&b.free) {
+        let ty = b.ty;
+        let empty = blocks.iter().filter(|o| o.ty == ty && block_empty(&o.free)).count();
+        if empty > 1 {
+            let b = &mut blocks[p.block];
+            ALLOCATED.fetch_sub(BLOCK, Ordering::Relaxed);
+            // SAFETY: no image is in it (all their places were given back,
+            // each once the GPU had run what used it: `collect`).
+            unsafe { gpu.device.free_memory(b.memory, None) };
+            b.memory = vk::DeviceMemory::null();
+            b.ty = GIVEN_BACK;
+            b.free.clear();
+        }
+    }
 }
 
 /// Images let go of, waiting for the GPU: (frame let go, timeline value
 /// once fixed, image, views, memory).
 type Gone = (u64, Option<u64>, vk::Image, Vec<vk::ImageView>, Place);
 static GONE: Mutex<Vec<Gone>> = Mutex::new(Vec::new());
+/// Bytes of the images in [`GONE`] (counted live until destroyed).
+static GONE_BYTES: AtomicU64 = AtomicU64::new(0);
 
 impl Drop for Image {
     /// Not destroyed now: work recorded with it may not have been
     /// submitted yet, nor run ([`collect`]).
     fn drop(&mut self) {
         let views: Vec<vk::ImageView> = self.views.get_mut().unwrap_or_else(|e| e.into_inner()).drain().map(|(_, v)| v).collect();
+        GONE_BYTES.fetch_add(self.place.size, Ordering::Relaxed);
         GONE.lock().unwrap_or_else(|e| e.into_inner()).push((crate::queue::frames_now(), None, self.image, views, self.place));
     }
 }
@@ -521,6 +584,7 @@ fn collect_at(gpu: &Gpu, now: u64) {
                     }
                     gpu.device.destroy_image(g.2, None);
                 }
+                GONE_BYTES.fetch_sub(g.4.size, Ordering::Relaxed);
                 free_memory(gpu, g.4);
             }
             _ => keep.push(g),
@@ -609,6 +673,21 @@ pub(crate) fn evict(gpu: &Gpu) {
         return;
     }
     let now = crate::queue::frames_now();
+    // Over the budget: now and then, the slots showing superseded images
+    // let go of them (before the maps are locked: a slot write looks
+    // images up with its heap's slots locked).
+    static SLOTS_AT: AtomicU64 = AtomicU64::new(0);
+    if now >= SLOTS_AT.load(Ordering::Relaxed) {
+        SLOTS_AT.store(now + 32, Ordering::Relaxed);
+        let (slots, bytes) = super::heaps::let_go_stale_slots(now);
+        if slots > 0 {
+            static SAID: AtomicU64 = AtomicU64::new(0);
+            let n = SAID.fetch_add(1, Ordering::Relaxed);
+            if n < 4 || n.is_power_of_two() {
+                tracing::info!(slots, mb = bytes >> 20, times = n + 1, "vulkan: slots showing superseded images given the null descriptor (XCL_VK_SLOT_LETGO=0: as before)");
+            }
+        }
+    }
     let mut by_resource = BY_RESOURCE.lock().unwrap_or_else(|e| e.into_inner());
     let mut by_address = BY_ADDRESS.lock().unwrap_or_else(|e| e.into_inner());
     // How many map entries hold each image (and one of them).
@@ -616,6 +695,10 @@ pub(crate) fn evict(gpu: &Gpu) {
     for i in by_resource.iter().flat_map(|m| m.values().map(|(_, i)| i)).chain(by_address.iter().flat_map(|m| m.values())) {
         held.entry(Arc::as_ptr(i)).or_insert((0, i)).0 += 1;
     }
+    // Why the others stay (MB each): held besides our maps (descriptor
+    // slots, work recorded), used within IDLE frames, written by the GPU;
+    // and how many of them are superseded; all in our maps.
+    let mut why = [0u64; 5];
     let mut old: Vec<(u64, *const Image, u64)> = held
         .iter()
         .filter_map(|(&p, &(n, i))| {
@@ -623,7 +706,23 @@ pub(crate) fn evict(gpu: &Gpu) {
             // Our maps' references are all there is: no descriptor slot
             // and no work being recorded holds it.
             let only_ours = Arc::strong_count(i) == n;
-            (only_ours && now.saturating_sub(used) >= IDLE && !i.written.load(Ordering::Relaxed)).then_some((used, p, i.place.size))
+            let size = i.place.size;
+            why[4] += size;
+            if !only_ours {
+                why[0] += size;
+            } else if i.written.load(Ordering::Relaxed) {
+                why[2] += size;
+            } else if now.saturating_sub(used) < IDLE && !superseded(i) {
+                why[1] += size;
+            }
+            if superseded(i) {
+                why[3] += size;
+            }
+            // A superseded image need not wait (`supersede_under`).
+            let idle = now.saturating_sub(used) >= IDLE || superseded(i);
+            // (Those first: oldest first after them.)
+            let order = if superseded(i) { 0 } else { used };
+            (only_ours && idle && !i.written.load(Ordering::Relaxed)).then_some((order, p, i.place.size))
         })
         .collect();
     let images = held.len();
@@ -643,7 +742,7 @@ pub(crate) fn evict(gpu: &Gpu) {
         static SAID: std::sync::atomic::AtomicU64 = AtomicU64::new(0);
         if now >= SAID.load(Ordering::Relaxed) {
             SAID.store(now + 600, Ordering::Relaxed);
-            tracing::warn!(live_mb = live >> 20, budget_mb = budget >> 20, images, "vulkan: images hold more than their budget and none can go");
+            tracing::warn!(live_mb = live >> 20, budget_mb = budget >> 20, images, mapped_mb = why[4] >> 20, held_mb = why[0] >> 20, recent_mb = why[1] >> 20, written_mb = why[2] >> 20, superseded_mb = why[3] >> 20, gone_mb = GONE_BYTES.load(Ordering::Relaxed) >> 20, "vulkan: images hold more than their budget and none can go");
         }
         return;
     }
@@ -656,7 +755,7 @@ pub(crate) fn evict(gpu: &Gpu) {
     static TIMES: AtomicU64 = AtomicU64::new(0);
     let n = TIMES.fetch_add(1, Ordering::Relaxed);
     if n < 8 || n.is_power_of_two() {
-        tracing::info!(times = n + 1, images = going.len(), freed_mb = freed >> 20, live_mb = live >> 20, budget_mb = budget >> 20, allocated_mb = ALLOCATED.load(Ordering::Relaxed) >> 20, "vulkan: images not used for a while let go of");
+        tracing::info!(times = n + 1, images = going.len(), freed_mb = freed >> 20, live_mb = live >> 20, budget_mb = budget >> 20, allocated_mb = ALLOCATED.load(Ordering::Relaxed) >> 20, mapped_mb = why[4] >> 20, held_mb = why[0] >> 20, recent_mb = why[1] >> 20, written_mb = why[2] >> 20, superseded_mb = why[3] >> 20, gone_mb = GONE_BYTES.load(Ordering::Relaxed) >> 20, "vulkan: images not used for a while let go of");
     }
 }
 
@@ -786,6 +885,7 @@ fn make_timed(gpu: &Gpu, desc: &ResourceDesc, source: u64) -> Result<Image> {
             due: 0.into(),
             born: u64::MAX.into(),
             used: crate::queue::frames_now().into(),
+            superseded: false.into(),
         };
         super::ahead::record(gpu, |cb| ready(gpu, cb, &i), None)?;
         Ok(i)
@@ -1026,11 +1126,11 @@ pub(crate) fn of_resource(gpu: &Gpu, resource: This) -> Option<Arc<Image>> {
     if let Some((k, i)) = all.get(&(resource as usize))
         && *k == key
     {
-        i.used.store(crate::queue::frames_now(), Ordering::Relaxed);
+        i.touch();
         return Some(i.clone());
     }
     if let Some(i) = same_memory(data as u64, &desc) {
-        i.used.store(crate::queue::frames_now(), Ordering::Relaxed);
+        i.touch();
         all.insert(resource as usize, (key, i.clone()));
         return Some(i);
     }
@@ -1064,11 +1164,11 @@ pub(crate) fn of_placed(gpu: &Gpu, address: u64, desc: &ResourceDesc) -> Option<
     let mut all = BY_ADDRESS.lock().unwrap_or_else(|e| e.into_inner());
     let all = all.get_or_insert_with(HashMap::new);
     if let Some(i) = all.get(&key) {
-        i.used.store(crate::queue::frames_now(), Ordering::Relaxed);
+        i.touch();
         return Some(i.clone());
     }
     if let Some(i) = same_memory(address, desc) {
-        i.used.store(crate::queue::frames_now(), Ordering::Relaxed);
+        i.touch();
         all.insert(key, i.clone());
         return Some(i);
     }
@@ -1131,7 +1231,126 @@ fn remember(i: &Arc<Image>) {
     if i.source.is_some() && i.aspect() == vk::ImageAspectFlags::COLOR {
         LOADED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(i));
         NEW.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(i));
+        supersede_under(i);
     }
+}
+
+/// `XCL_VK_SUPERSEDE=0`: images over memory a later image stands for are
+/// loaded again on every write to it and stay until unused for [`IDLE`]
+/// frames, as before.
+fn supersede_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("XCL_VK_SUPERSEDE").map_or(true, |v| v.trim() != "0"))
+}
+
+/// The title memory of the images loaded from it, by where it begins:
+/// (end, image) each. With the longest range in it, so the ranges over a
+/// span are found from a bounded start.
+struct Spans<T> {
+    at: std::collections::BTreeMap<u64, Vec<(u64, std::sync::Weak<T>)>>,
+    longest: u64,
+}
+
+impl<T> Default for Spans<T> {
+    fn default() -> Self {
+        Spans { at: std::collections::BTreeMap::new(), longest: 0 }
+    }
+}
+
+impl<T> Spans<T> {
+    /// Adds `[start, end)` of `image`, and returns the other images over
+    /// any of it (those gone are forgotten on the way).
+    fn add(&mut self, start: u64, end: u64, image: &Arc<T>) -> Vec<Arc<T>> {
+        let mut over = Vec::new();
+        let from = start.saturating_sub(self.longest);
+        let mut empty = Vec::new();
+        for (&s, list) in self.at.range_mut(from..end) {
+            list.retain(|(e, w)| match w.upgrade() {
+                None => false,
+                Some(i) => {
+                    if *e > start && !Arc::ptr_eq(&i, image) {
+                        over.push(i);
+                    }
+                    true
+                }
+            });
+            if list.is_empty() {
+                empty.push(s);
+            }
+        }
+        for s in empty {
+            self.at.remove(&s);
+        }
+        self.longest = self.longest.max(end - start);
+        self.at.entry(start).or_default().push((end, Arc::downgrade(image)));
+        over
+    }
+}
+
+static SPANS: Mutex<Option<Spans<Image>>> = Mutex::new(None);
+
+/// A new image loaded from title memory: the images made before over any
+/// of that memory, not written by the GPU, are superseded. The title
+/// reuses its streaming pool's memory for other textures (BC7 at an
+/// address, then BC1 of the same size there, or smaller ones inside a
+/// larger one's pages: "viewed with another texel size" in the play
+/// runs), and D3D12 holds one placed resource over memory at a time. Each
+/// image left over its memory was loaded again at every write the kernel
+/// saw there (the other texture's bytes, read in a format not theirs)
+/// and, held by stale slots and our maps, kept images over their budget
+/// (run play4: 39,000 images, 1 GB uploaded a frame at 4 fps). A
+/// superseded image is not loaded in the background ([`recheck`]) and may
+/// go at once when only our maps hold it ([`evict`]); looked up again it
+/// is an image like any other ([`Image::touch`]), loaded at that use if
+/// its memory changed meanwhile ([`load`]).
+fn supersede_under(i: &Arc<Image>) {
+    if !supersede_on() {
+        return;
+    }
+    let Some((at, size, _)) = range_of(i) else { return };
+    if size == 0 {
+        return;
+    }
+    let over = SPANS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Spans::default).add(at, at + size, i);
+    let mut n = 0u64;
+    for o in over {
+        if !o.written.load(Ordering::Relaxed) && !o.superseded.swap(true, Ordering::Relaxed) {
+            n += 1;
+        }
+    }
+    if n > 0 {
+        static SUPERSEDED: AtomicU64 = AtomicU64::new(0);
+        let total = SUPERSEDED.fetch_add(n, Ordering::Relaxed) + n;
+        if (total - n).leading_zeros() != total.leading_zeros() {
+            tracing::info!(total, "vulkan: images over memory a later image stands for: superseded (XCL_VK_SUPERSEDE=0: as before)");
+        }
+    }
+}
+
+/// Whether a descriptor slot showing `image` may be given the null
+/// descriptor (`heaps::let_go_stale_slots`): superseded, and not looked up
+/// for [`IDLE`] frames.
+/// At frame `now`.
+pub(crate) fn stale_shown(image: &Image, now: u64) -> bool {
+    superseded(image) && now.saturating_sub(image.used.load(Ordering::Relaxed)) >= IDLE && !image.written.load(Ordering::Relaxed)
+}
+
+/// Marks `image` superseded (tests of other modules); returns the first
+/// frame it counts as stale in ([`stale_shown`]).
+#[cfg(test)]
+pub(crate) fn supersede_for_test(image: &Image) -> u64 {
+    image.superseded.store(true, Ordering::Relaxed);
+    image.used.load(Ordering::Relaxed) + IDLE
+}
+
+/// The bytes of device memory `image` holds.
+pub(crate) fn bytes_of(image: &Image) -> u64 {
+    image.place.size
+}
+
+/// Whether `image` is left to its next use ([`supersede_under`]).
+fn superseded(image: &Image) -> bool {
+    image.superseded.load(Ordering::Relaxed)
 }
 
 /// Loads images whose title memory changed since the last call: those
@@ -1215,7 +1434,7 @@ pub(crate) fn recheck(gpu: &Gpu, budget: usize) {
     gpu_writes_done(gpu);
     let kernel = super::timing::part_guard(super::timing::Part::KernelCheck);
     let check = |i: &Arc<Image>| {
-        if i.written.load(Ordering::Relaxed) {
+        if i.written.load(Ordering::Relaxed) || superseded(i) {
             return;
         }
         // (Also those the GPU writes: a write the kernel saw is loaded at
@@ -1294,7 +1513,7 @@ pub(crate) fn recheck(gpu: &Gpu, budget: usize) {
     let mut chosen: Vec<Arc<Image>> = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for i in &fed {
-        if !fed_due(i, frame) {
+        if !fed_due(i, frame) || superseded(i) {
             continue;
         }
         if used_within.is_some_and(|n| i.used.load(Ordering::Relaxed) + n < frame) {
@@ -1318,6 +1537,7 @@ pub(crate) fn recheck(gpu: &Gpu, budget: usize) {
         if frame % 64 == 0 {
             all.retain(|w| w.strong_count() > 0);
         }
+
         let n = all.len();
         let start = NEXT.fetch_add(budget as u64, Ordering::Relaxed) as usize;
         let some: Vec<Arc<Image>> = if n == 0 { Vec::new() } else { (0..budget.min(n)).filter_map(|k| all[(start + k) % n].upgrade()).collect() };
@@ -1326,7 +1546,7 @@ pub(crate) fn recheck(gpu: &Gpu, budget: usize) {
     let mut bytes = 0u64;
     let mut chosen: Vec<(Arc<Image>, bool)> = Vec::new();
     for i in &some {
-        if i.written.load(Ordering::Relaxed) {
+        if i.written.load(Ordering::Relaxed) || superseded(i) {
             continue;
         }
         bytes += i.range.get().copied().flatten().map_or(0, |(_, n)| n.min(WHOLE));
@@ -1341,7 +1561,71 @@ pub(crate) fn recheck(gpu: &Gpu, budget: usize) {
             FED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(i));
         }
     }
+    #[cfg(not(windows))]
+    if frame % 64 == 32 {
+        prune_watches();
+    }
     count_tracking(counts, fed.len());
+}
+
+/// `XCL_VK_PRUNE_WATCHES=0`: the kernel's watches of texture memory, and
+/// what they scan, stay for the run once made, as before.
+#[cfg(not(windows))]
+fn prune_watches_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("XCL_VK_PRUNE_WATCHES").map_or(true, |v| v.trim() != "0"))
+}
+
+/// Watches over which no image was listed at the last [`prune_watches`].
+#[cfg(not(windows))]
+static UNWATCHED: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);
+
+/// Lets go of what watched the memory of images gone: their entries in
+/// [`WATCHERS`], the watches no image is over any more ([`TRACKED`] held
+/// them for the run: 400,000 listed after 15 minutes of play, run play4),
+/// and the spans the kernel scanned for them ([`crate::dirty::prune`]).
+/// A watch goes at the second call to find no image over it in a row:
+/// an image whose watch was just made is listed over it a moment later
+/// ([`recheck`]). An image looked up after its watch went gets a new one,
+/// of another generation: loaded again ([`check_kernel`]).
+#[cfg(not(windows))]
+fn prune_watches() {
+    if !prune_watches_on() {
+        return;
+    }
+    let mut watchers = WATCHERS.lock().unwrap_or_else(|e| e.into_inner());
+    let map = watchers.get_or_insert_default();
+    map.retain(|_, images| {
+        images.retain(|w| w.strong_count() > 0);
+        !images.is_empty()
+    });
+    let mut unwatched = UNWATCHED.lock().unwrap_or_else(|e| e.into_inner());
+    let before = unwatched.take().unwrap_or_default();
+    let mut now = std::collections::HashSet::new();
+    let mut tracked = TRACKED.lock().unwrap_or_else(|e| e.into_inner());
+    let had = tracked.len();
+    tracked.retain(|_, w| {
+        let id = w.id();
+        if map.contains_key(&id) {
+            return true;
+        }
+        if before.contains(&id) {
+            return false;
+        }
+        now.insert(id);
+        true
+    });
+    let gone = had - tracked.len();
+    *unwatched = Some(now);
+    drop((tracked, unwatched, watchers));
+    if gone > 0 {
+        let (before, after) = crate::dirty::prune();
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        let n = SAID.fetch_add(1, Ordering::Relaxed);
+        if n < 4 || n.is_power_of_two() {
+            tracing::info!(watches_gone = gone, pages_scanned_before = before, pages_scanned_now = after, "vulkan: watches of texture memory no image is over let go of (XCL_VK_PRUNE_WATCHES=0: as before)");
+        }
+    }
 }
 
 /// Says once a minute how many loaded textures the kernel tracks and how
@@ -1570,7 +1854,7 @@ fn print_of(va: u64, size: u64, whole: bool) -> u64 {
 /// as used; unordered access is the GPU's writing, else it is loaded if
 /// its memory changed).
 pub(crate) fn shown(gpu: &Gpu, image: &Image, unordered: bool) {
-    image.used.store(crate::queue::frames_now(), Ordering::Relaxed);
+    image.touch();
     if unordered {
         image.mark_written();
     } else {
@@ -2126,6 +2410,87 @@ mod tests {
         assert_eq!(gone_after(40, true, true), 42);
     }
 
+    /// The images over a span of title memory are found whatever their
+    /// start (inside, before, the same), not those beside it nor gone ones.
+    #[test]
+    fn images_over_the_same_memory_are_found() {
+        let mut spans: Spans<u32> = Spans::default();
+        let big = Arc::new(1);
+        assert!(spans.add(0x10_0000, 0x18_0000, &big).is_empty(), "the first");
+        let inside = Arc::new(2);
+        {
+            let over = spans.add(0x10_8000, 0x10_a000, &inside);
+            assert!(over.len() == 1 && Arc::ptr_eq(&over[0], &big), "inside the big one");
+        }
+        let beside = Arc::new(3);
+        assert!(spans.add(0x18_0000, 0x18_1000, &beside).is_empty(), "begins where it ends");
+        let same = Arc::new(4);
+        let mut over: Vec<u32> = spans.add(0x10_0000, 0x18_0000, &same).iter().map(|i| **i).collect();
+        over.sort();
+        assert_eq!(over, [1, 2], "the same memory: both before it");
+        drop(big);
+        let again = Arc::new(5);
+        let mut over: Vec<u32> = spans.add(0x10_9000, 0x10_9100, &again).iter().map(|i| **i).collect();
+        over.sort();
+        assert_eq!(over, [2, 4], "the one gone is forgotten");
+        assert_eq!(spans.at.values().flatten().count(), 4, "and no longer listed");
+        let early = Arc::new(6);
+        assert!(spans.add(0x0f_0000, 0x10_0000, &early).is_empty(), "ends where they begin");
+    }
+
+    /// A texture placed over memory an earlier one stands for (the title's
+    /// streaming pool: BC7 there, then BC1 of the same size) supersedes it:
+    /// it is no longer loaded in the background and may go at once; looked
+    /// up again it is not superseded.
+    #[test]
+    fn a_later_texture_over_the_same_memory_supersedes_an_earlier_one() {
+        let name = "a_later_texture_over_the_same_memory_supersedes_an_earlier_one";
+        let gpu = match xl_vk::gpu() {
+            Ok(g) => g,
+            Err(e) => return xl_vk::skip_test(name, e),
+        };
+        if !supersede_on() {
+            return;
+        }
+        let desc_of = |format: u32| {
+            let mut w = [0u32; 14];
+            w[0] = 3;
+            w[4] = 256;
+            w[6] = 256;
+            w[7] = 1 | 1 << 16;
+            w[8] = format;
+            w[9] = 1;
+            crate::resource::ResourceDesc::from_words(&w)
+        };
+        let at = 0x7_4560_0000u64;
+        // BC7 (16 bytes a block), then BC1 (8) at the same address.
+        let first = of_placed(gpu, at, &desc_of(98)).expect("the BC7 image");
+        if range_of(&first).is_none() {
+            let_go_placed(at);
+            return xl_vk::skip_test(name, "no console layout for BC7");
+        }
+        assert!(!superseded(&first), "alone over its memory");
+        let second = of_placed(gpu, at, &desc_of(71)).expect("the BC1 image");
+        assert!(!Arc::ptr_eq(&first, &second), "another texel size: another image");
+        assert!(superseded(&first), "the later one stands for the memory");
+        assert!(!superseded(&second));
+        // A texture of another address is left alone.
+        let elsewhere = of_placed(gpu, at + (16 << 20), &desc_of(98)).expect("another image");
+        assert!(!superseded(&elsewhere) && !superseded(&second));
+        // Looked up again: used, and loaded like any other.
+        let again = of_placed(gpu, at, &desc_of(98)).expect("the BC7 image again");
+        assert!(Arc::ptr_eq(&again, &first), "still in the map");
+        assert!(!superseded(&first), "looked up: no longer superseded");
+        // A GPU-written image is never superseded (it is not loaded).
+        let third = of_placed(gpu, at + (32 << 20), &desc_of(98)).expect("a third");
+        third.mark_written();
+        let _fourth = of_placed(gpu, at + (32 << 20), &desc_of(71)).expect("a fourth");
+        assert!(!superseded(&third), "the GPU's own");
+        let_go_placed(at);
+        let_go_placed(at + (16 << 20));
+        let_go_placed(at + (32 << 20));
+    }
+
     fn shared(pages: u64) -> u64 {
         // On its own 64 KiB pieces with a free one each side, so tests at
         // once never share the pieces write tracking splits by.
@@ -2203,6 +2568,21 @@ mod tests {
 
     /// Image memory given back is handed out again: first fit, aligned,
     /// ranges merged with their neighbours.
+    /// A block is empty only when its whole range is free again.
+    #[test]
+    fn a_block_is_empty_when_all_of_it_is_free() {
+        let mut free = vec![(0u64, BLOCK)];
+        assert!(block_empty(&free));
+        let a = fit(&mut free, 1 << 20, 256).expect("room");
+        let b = fit(&mut free, 4 << 20, 256).expect("room");
+        assert!(!block_empty(&free));
+        unfit(&mut free, a, 1 << 20);
+        assert!(!block_empty(&free), "one image still in it");
+        unfit(&mut free, b, 4 << 20);
+        assert!(block_empty(&free), "all of it back");
+        assert!(!block_empty(&[]), "a block given back is not an empty one");
+    }
+
     #[test]
     fn image_memory_given_back_is_used_again() {
         let mut free = vec![(0u64, 1000u64)];
