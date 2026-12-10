@@ -247,9 +247,9 @@ fn chunk_buffer(s: &mut State, chunk: usize) -> Option<vk::Buffer> {
     let gpu = xl_vk::gpu().ok()?;
     let space = crate::vk_memory::space()?;
     let memory = space.memory(chunk)?;
-    let mut external = vk::ExternalMemoryBufferCreateInfo::default().handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+    let mut external = vk::ExternalMemoryBufferCreateInfo::default().handle_types(space.mode().handle_type());
     let info = vk::BufferCreateInfo::default()
-        .size(um::CHUNK as u64)
+        .size(um::chunk_bytes() as u64)
         .usage(vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST)
         .push_next(&mut external);
     // SAFETY: a buffer of ours over memory the space imported (whole chunks).

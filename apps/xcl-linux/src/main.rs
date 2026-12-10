@@ -37,6 +37,14 @@ enum Command {
     Shaders(shaders::Args),
     /// Translates every shader of a title into the cache runs read.
     Warm(warm::Args),
+    /// Says the GPU, its driver and how the title's memory would be shared
+    /// with it (`XCL_HOST_MEMORY`), without running a title.
+    GpuCheck {
+        /// Also a small round trip through the GPU that way (binds pages
+        /// as a run does).
+        #[arg(long)]
+        round_trip: bool,
+    },
 }
 
 fn pe_files(paths: &[PathBuf]) -> Vec<PathBuf> {
@@ -115,6 +123,13 @@ fn main() -> Result<()> {
     match Cli::parse().command {
         Command::Run { exe, args } => {
             xl_hle::install_gpu();
+            // A GPU but no way to share the title's memory with it: stop
+            // here, not later in the title with no memory on the GPU.
+            if let Some(e) = xl_hle::gpu_fatal() {
+                eprintln!("xcl-linux: error: {e}");
+                eprintln!("xcl-linux: XCL_HOST_MEMORY=udmabuf|host_pointer|auto chooses the way (see README)");
+                std::process::exit(2);
+            }
             // The title's saves and storage live in its data folder (the
             // same one `run` gives the VFS): without it the game's saves
             // fail and nothing it sets up (first-start settings, accepted
@@ -131,5 +146,6 @@ fn main() -> Result<()> {
         Command::Census { paths, missing } => census(&paths, missing),
         Command::Shaders(args) => shaders::run(args),
         Command::Warm(args) => warm::run(args),
+        Command::GpuCheck { round_trip } => xl_hle::gpu_check(round_trip).map_err(anyhow::Error::msg),
     }
 }

@@ -129,9 +129,14 @@ regression can be bisected without rebuilding.
   (proprietary driver 610.57, 32 GB RAM): shader warm-up worked, but the machine froze about a
   second after the title started using the GPU, with nothing in the kernel log. It was not out of
   memory. The suspect is how the title's memory is shared with the GPU (`/dev/udmabuf` dma-bufs
-  imported into Vulkan), which has only been tested on AMD; a fallback that does not use udmabuf is
-  in progress. If it happens to you, please report your GPU and driver, and the kernel log of the
-  frozen session (`journalctl -k -b -1 | tail -200`).
+  imported into Vulkan), which has only been tested on AMD. `XCL_HOST_MEMORY` chooses how it is
+  shared: `udmabuf`, `host_pointer` (`VK_EXT_external_memory_host`: our own mapping of the memory
+  imported, no udmabuf) or `auto` (the default: udmabuf on RADV when it works, host pointers on
+  every other driver). Each is used automatically only where the driver says it can import that
+  memory into sparse buffers; when neither way can be used, xcl-linux stops at startup and says why.
+  `xcl-linux gpu-check` prints the GPU, its driver and the way chosen without starting a title
+  (`--round-trip` also binds a few pages and copies through them). If it happens to you, please
+  report that output and the kernel log of the frozen session (`journalctl -k -b -1 | tail -200`).
 - **`/dev/udmabuf` limits.** Some distributions (Ubuntu among them) limit udmabuf buffers to 64 MB
   (`/sys/module/udmabuf/parameters/size_limit_mb`), and xcl-linux currently uses 1 GB buffers, so
   starting fails there. Until this is handled automatically, raise the limit (for example

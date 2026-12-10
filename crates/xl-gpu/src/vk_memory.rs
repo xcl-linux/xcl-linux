@@ -1,5 +1,6 @@
 //! The title's memory on the Vulkan device: pool chunks are sealed memfds
-//! imported into the space ([`xl_vk::space::Space`]), and every page the
+//! imported into the space ([`xl_vk::space::Space`]; by udmabuf or as host
+//! pointers, `XCL_HOST_MEMORY`), and every page the
 //! title maps is bound there at `va - SPACE.0`, so a GPU address of the
 //! console is the space's address plus that offset.
 
@@ -123,6 +124,16 @@ fn host_forms(gpu: &xl_vk::Gpu) {
     tracing::info!(lo, hi, rdna = on, "host wave lanes");
 }
 
+/// Why the title's memory cannot be on the GPU though there is one: no way
+/// to share it ([`xl_vk::space::host_memory`]). The title must not run.
+static FATAL: OnceLock<String> = OnceLock::new();
+
+/// Set when [`install`] found a GPU but no way to share the title's memory
+/// with it: the run is to stop with this message.
+pub fn fatal() -> Option<&'static str> {
+    FATAL.get().map(String::as_str)
+}
+
 /// Puts the title's memory on the GPU, if there is one: call before the
 /// title runs (before any pool memory exists).
 pub fn install() -> bool {
@@ -142,6 +153,12 @@ fn install_once() -> bool {
         }
     };
     host_forms(gpu);
+    // How chunks are shared (udmabuf or host pointers): before the budgets,
+    // which size chunks to udmabuf's limit only when it is used.
+    if let Err(e) = xl_vk::space::host_memory(gpu) {
+        let _ = FATAL.set(e);
+        return false;
+    }
     // Budgets by the PC's memory, the pool's limit and chunk size: before
     // the first chunk.
     crate::lowmem::check(gpu);

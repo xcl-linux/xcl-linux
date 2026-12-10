@@ -34,3 +34,25 @@ pub fn install_gpu() -> bool {
     xl_vk::want_instance_extensions(xl_window::vulkan_extensions());
     xl_gpu::vk_memory::install()
 }
+
+/// Why the title cannot run on the GPU found ([`install_gpu`] found no way
+/// to share the title's memory with it), if so.
+pub fn gpu_fatal() -> Option<&'static str> {
+    xl_gpu::vk_memory::fatal()
+}
+
+/// `xcl-linux gpu-check`: the device, its driver and the way the title's
+/// memory would be shared with it (`XCL_HOST_MEMORY`), without a title;
+/// `round_trip`: also a small sparse-bound round trip through it.
+pub fn gpu_check(round_trip: bool) -> Result<(), String> {
+    xl_vk::want_instance_extensions(xl_window::vulkan_extensions());
+    let gpu = xl_vk::gpu().map_err(|e| format!("no Vulkan device: {e}"))?;
+    let mode = xl_vk::space::host_memory(gpu)?;
+    if round_trip {
+        eprintln!("xcl-linux: gpu-check: a round trip through a 64 GiB sparse space by {}", mode.name());
+        let space = xl_vk::space::Space::with(gpu, 1 << 36, mode).map_err(|e| format!("{e:#}"))?;
+        space.self_check(gpu).map_err(|e| format!("{e:#}"))?;
+        eprintln!("xcl-linux: gpu-check: the round trip by {} worked", mode.name());
+    }
+    Ok(())
+}
