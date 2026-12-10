@@ -88,6 +88,11 @@ pub(crate) fn vk(dxgi: u32) -> F {
         83 => F::BC5_UNORM_BLOCK,
         84 => F::BC5_SNORM_BLOCK,
         82 => F::BC5_UNORM_BLOCK,
+        // DXGI names packed channels from the lowest bit up, Vulkan from
+        // the highest down ([`pack16`]).
+        85 if pack16() => F::R5G6B5_UNORM_PACK16,
+        86 if pack16() => F::A1R5G5B5_UNORM_PACK16,
+        115 if pack16() => F::A4R4G4B4_UNORM_PACK16,
         85 => F::B5G6R5_UNORM_PACK16,
         86 => F::B5G5R5A1_UNORM_PACK16,
         87 => F::B8G8R8A8_UNORM,
@@ -109,6 +114,24 @@ pub(crate) fn vk(dxgi: u32) -> F {
         120 => F::R8_UINT,
         _ => F::UNDEFINED,
     }
+}
+
+/// `XCL_VK_PACK16=0`: the 16-bit packed DXGI formats B5G6R5 (85),
+/// B5G5R5A1 (86) and B4G4R4A4 (115) are made as Vulkan's B5G6R5,
+/// B5G5R5A1 and B4G4R4A4, as before.
+///
+/// DXGI names a packed format's channels from bit 0 up (B5G5R5A1: blue in
+/// bits 0-4, alpha in bit 15), Vulkan its `PACK16` formats from the top
+/// bit down (B5G5R5A1_UNORM_PACK16: blue in bits 11-15, alpha in bit 0).
+/// The same bits are Vulkan's R5G6B5, A1R5G5B5 and A4R4G4B4 (as DXVK and
+/// vkd3d-proton map them). The old mapping read the title's texels with
+/// red and blue swapped, and B5G5R5A1's alpha from blue's lowest bit; the
+/// title has full-screen targets in 86 and 115 (`resource::target_format`),
+/// so any texel that crosses between such an image and the title's bytes
+/// (uploads, copies to buffers, R16 views of it) was scrambled.
+pub(crate) fn pack16() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("XCL_VK_PACK16").map_or(true, |v| v.trim() != "0"))
 }
 
 /// Bytes of one element of an uncompressed format (texel buffers).
@@ -152,6 +175,29 @@ mod tests {
         assert_eq!(super::element_bytes(77), Some(16), "BC3");
         assert_eq!(super::element_bytes(98), Some(16), "BC7");
         assert_eq!(super::element_bytes(10), Some(8));
+    }
+
+    /// The 16-bit packed formats keep the title's bits: DXGI B5G5R5A1 has
+    /// blue in bits 0-4 and alpha in bit 15, which is Vulkan's A1R5G5B5
+    /// (Vulkan names from the top bit down).
+    #[test]
+    fn packed_16_bit_formats_keep_the_titles_bits() {
+        use xl_vk::ash::vk::Format as F;
+        if !super::pack16() {
+            return; // XCL_VK_PACK16=0 in the test's environment.
+        }
+        assert_eq!(super::vk(85), F::R5G6B5_UNORM_PACK16, "B5G6R5: red in bits 11-15");
+        assert_eq!(super::vk(86), F::A1R5G5B5_UNORM_PACK16, "B5G5R5A1: alpha in bit 15");
+        assert_eq!(super::vk(115), F::A4R4G4B4_UNORM_PACK16, "B4G4R4A4: alpha in bits 12-15");
+        // A texel of DXGI B5G5R5A1, opaque pure blue: blue's bits are 0-4.
+        let texel: u16 = 1 << 15 | 0x1f;
+        // Vulkan A1R5G5B5_UNORM_PACK16: A bit 15, R 10-14, G 5-9, B 0-4.
+        let (a, r, g, b) = (texel >> 15, (texel >> 10) & 31, (texel >> 5) & 31, texel & 31);
+        assert_eq!((a, r, g, b), (1, 0, 0, 31));
+        // The old B5G5R5A1_UNORM_PACK16 (B 11-15, G 6-10, R 1-5, A 0) read it
+        // as half red, half blue, its alpha from blue's lowest bit.
+        let (b, g, r, a) = (texel >> 11, (texel >> 6) & 31, (texel >> 1) & 31, texel & 1);
+        assert_eq!((a, r, g, b), (1, 15, 0, 16), "scrambled, not blue");
     }
 }
 
