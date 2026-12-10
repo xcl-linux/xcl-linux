@@ -206,8 +206,8 @@ extern "win64" fn execute(this: This, count: u32, lists: *const This) {
         let mut seen: Vec<This> = lists.to_vec();
         seen.sort_unstable();
         seen.dedup();
-        // `XCL_VK_GROUP=0`: one submission a list, as before.
-        static GROUP: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("XCL_VK_GROUP").map_or(true, |v| v.trim() != "0"));
+        // `XEL_VK_GROUP=0`: one submission a list, as before.
+        static GROUP: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("XEL_VK_GROUP").map_or(true, |v| v.trim() != "0"));
         if seen.len() == lists.len() && *GROUP {
             // Locked in address order (`seen`), so two threads submitting
             // the same lists in different orders cannot hold one each;
@@ -473,7 +473,7 @@ pub(crate) fn frames_now() -> u64 {
     FRAMES.load(Ordering::Relaxed)
 }
 
-/// `XCL_STALL_STACKS=<file>`: when no frame is presented for 6 s, every
+/// `XEL_STALL_STACKS=<file>`: when no frame is presented for 6 s, every
 /// thread's stack (`eu-stack` on ourselves, allowed to trace us) goes to
 /// the file, once a stall (appended: the first stall of a run is seldom
 /// the one that ends it; the title's watchdog ends it after 30 s of one):
@@ -481,12 +481,12 @@ pub(crate) fn frames_now() -> u64 {
 #[cfg(not(windows))]
 fn watch_for_stalls() {
     static STARTED: std::sync::Once = std::sync::Once::new();
-    let Some(file) = std::env::var_os("XCL_STALL_STACKS") else { return };
+    let Some(file) = std::env::var_os("XEL_STALL_STACKS") else { return };
     STARTED.call_once(move || {
         // SAFETY: a plain prctl on ourselves.
         unsafe { libc::prctl(libc::PR_SET_PTRACER, libc::PR_SET_PTRACER_ANY, 0, 0, 0) };
         std::thread::Builder::new()
-            .name("xcl-stalls".into())
+            .name("xel-stalls".into())
             .spawn(move || {
                 let mut last = (frames_now(), std::time::Instant::now());
                 // The frame whose stall was written (one dump a stall).
@@ -548,7 +548,7 @@ extern "win64" fn present(
     let _timed = Defer(move || {
         crate::vk::timing::event("title: Present returns, frame", frame, 0);
     });
-    // `XCL_CALL_TIMES=1`: this thread's imports are the frame's; the table.
+    // `XEL_CALL_TIMES=1`: this thread's imports are the frame's; the table.
     #[cfg(not(windows))]
     if xl_nt::calltimes::on() {
         for line in xl_nt::calltimes::presented() {
@@ -688,7 +688,7 @@ extern "win64" fn present(
                         crate::vk::images::evict(gpu);
                         crate::vk::profile::presented();
                     }
-                    // `XCL_VK_SYNC_ON=frame` (diagnostics).
+                    // `XEL_VK_SYNC_ON=frame` (diagnostics).
                     crate::vk::timing::event("present: its work begins", 0, 0);
                     crate::vk::record::sync_frame(gpu);
                     crate::vk::bench::presented(gpu, resource);

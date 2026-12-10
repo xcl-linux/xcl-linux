@@ -37,16 +37,16 @@ pub enum Object {
 pub struct WaitObj {
     pub state: Mutex<()>,
     pub kind: std::cell::UnsafeCell<Waitable>,
-    /// With `XCL_CALL_TIMES=1`: who signalled it last ([`Source`] in the
+    /// With `XEL_CALL_TIMES=1`: who signalled it last ([`Source`] in the
     /// top byte, the thread id below; 0: nobody yet), for the breakdown
     /// of the title's waits ([`crate::calltimes::waits`]).
     pub signalled_by: std::sync::atomic::AtomicU64,
-    /// With `XCL_CALL_TIMES=1`: an event the title asked a GPU fence to set
+    /// With `XEL_CALL_TIMES=1`: an event the title asked a GPU fence to set
     /// (`SetEventOnCompletion`).
     pub fence_event: std::sync::atomic::AtomicBool,
 }
 
-/// Who signals a waitable (`XCL_CALL_TIMES=1`): the title's own call, or
+/// Who signals a waitable (`XEL_CALL_TIMES=1`): the title's own call, or
 /// one of ours on its behalf.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 #[repr(u8)]
@@ -201,7 +201,7 @@ pub fn wait(objs: &[Arc<WaitObj>], all: bool, ms: u32) -> u32 {
     let me = crate::thread::current_tid();
     let deadline = (ms != INFINITE).then(|| Instant::now() + Duration::from_millis(ms as u64));
     let mut g = lock();
-    // Listed for `XCL_WAIT_DUMP` from the first time it blocks until it
+    // Listed for `XEL_WAIT_DUMP` from the first time it blocks until it
     // returns (dropped with the dispatcher lock still held).
     let mut blocked: Option<dump::Blocked> = None;
     loop {
@@ -255,17 +255,17 @@ pub fn find_thread(tid: u64) -> Option<usize> {
     Some(n)
 }
 
-// --- Who waits on what (`XCL_WAIT_DUMP`) ------------------------------------------
+// --- Who waits on what (`XEL_WAIT_DUMP`) ------------------------------------------
 
-/// `XCL_WAIT_DUMP=<file>`: whenever `<file>.req` appears (touch it when the
+/// `XEL_WAIT_DUMP=<file>`: whenever `<file>.req` appears (touch it when the
 /// title hangs), every thread blocked in a handle wait is appended to
 /// `<file>`: what it waits on (handles, kinds, states), for how long, and
 /// the return addresses into loaded images found on its stack, innermost
 /// first (the title's frames, which `eu-stack` cannot walk: no DWARF).
-/// `XCL_WAIT_DUMP_PEEK=<addr>:<len>,*<addr>:<len>,...` (hex) adds dumps of
+/// `XEL_WAIT_DUMP_PEEK=<addr>:<len>,*<addr>:<len>,...` (hex) adds dumps of
 /// title memory; `*` follows the pointer stored at the address first.
 /// The dump also writes itself, once per wait, when the title's first thread
-/// has been in one endless wait for `XCL_WAIT_DUMP_STUCK` seconds (30 when
+/// has been in one endless wait for `XEL_WAIT_DUMP_STUCK` seconds (30 when
 /// not given, 0 for never): a hang that nobody watches is still caught.
 /// With the variable set, every event, mutex and semaphore also remembers
 /// who made it and who signalled it last (thread, return address into the
@@ -302,9 +302,9 @@ pub mod dump {
     /// Whether dumps were asked for; the first call starts the watcher.
     pub fn on() -> bool {
         FILE.get_or_init(|| {
-            let file = std::env::var_os("XCL_WAIT_DUMP").map(PathBuf::from)?;
+            let file = std::env::var_os("XEL_WAIT_DUMP").map(PathBuf::from)?;
             let watched = file.clone();
-            let _ = std::thread::Builder::new().name("xcl-wait-dump".into()).spawn(move || watch(watched));
+            let _ = std::thread::Builder::new().name("xel-wait-dump".into()).spawn(move || watch(watched));
             Some(file)
         })
         .is_some()
@@ -314,7 +314,7 @@ pub mod dump {
         let mut req = file.clone().into_os_string();
         req.push(".req");
         let req = PathBuf::from(req);
-        let stuck_after = Duration::from_secs(std::env::var("XCL_WAIT_DUMP_STUCK").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(30));
+        let stuck_after = Duration::from_secs(std::env::var("XEL_WAIT_DUMP_STUCK").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(30));
         // SAFETY: plain syscall. The title's first thread is the process's.
         let first = unsafe { libc::getpid() } as u64;
         let mut told = 0u64;
@@ -337,7 +337,7 @@ pub mod dump {
                 let _ = writeln!(out, "(written by itself: the title's first thread, tid {first}, has been in one wait for {} s)", stuck_after.as_secs());
             }
             out.push_str(&text(&in_images));
-            out.push_str(&peeks(std::env::var("XCL_WAIT_DUMP_PEEK").unwrap_or_default().as_str()));
+            out.push_str(&peeks(std::env::var("XEL_WAIT_DUMP_PEEK").unwrap_or_default().as_str()));
             use std::io::Write;
             let _ = std::fs::OpenOptions::new().create(true).append(true).open(&file).and_then(|mut f| f.write_all(out.as_bytes()));
         }
@@ -550,7 +550,7 @@ pub mod dump {
         out
     }
 
-    /// The memory asked for with `XCL_WAIT_DUMP_PEEK`, as text.
+    /// The memory asked for with `XEL_WAIT_DUMP_PEEK`, as text.
     pub fn peeks(spec: &str) -> String {
         let mut out = String::new();
         for item in spec.split(',').map(str::trim).filter(|i| !i.is_empty()) {
@@ -614,7 +614,7 @@ mod dump_tests {
     fn a_blocked_waiter_is_listed_with_what_it_waits_on_until_it_returns() {
         // SAFETY: only ever set here, before the first `dump::on()`; the
         // file is never written (no `.req` is made).
-        unsafe { std::env::set_var("XCL_WAIT_DUMP", std::env::temp_dir().join("xcl-wait-dump-test-never-written")) };
+        unsafe { std::env::set_var("XEL_WAIT_DUMP", std::env::temp_dir().join("xel-wait-dump-test-never-written")) };
         let event = WaitObj::new(Waitable::Event { manual: false, set: false });
         let h = insert(Object::Wait(event.clone()));
         let waiter = {

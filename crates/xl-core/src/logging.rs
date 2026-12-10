@@ -18,7 +18,7 @@ const CAP: LevelFilter = if cfg!(feature = "diagnostics") {
 };
 
 pub fn init(default_level: &str) {
-    let filter = std::env::var("XCL_LOG")
+    let filter = std::env::var("XEL_LOG")
         .or_else(|_| std::env::var("VICTORY_LOG"))
         .or_else(|_| std::env::var("RUST_LOG"))
         .ok()

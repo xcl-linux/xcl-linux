@@ -59,7 +59,7 @@ pub(crate) fn once(key: &str, what: std::fmt::Arguments) {
     let text = what.to_string();
     if text.contains("device has been lost") || text.contains("DEVICE_LOST") {
         // Nothing runs on a lost device: stop rather than limp on.
-        eprintln!("xcl-linux: vulkan: the device was lost ({text}) at frame {}; XCL_VK_EACH=<frame> names the draw", crate::queue::frames_now());
+        eprintln!("xel-linux: vulkan: the device was lost ({text}) at frame {}; XEL_VK_EACH=<frame> names the draw", crate::queue::frames_now());
         std::process::exit(3);
     }
     static SEEN: std::sync::Mutex<Option<std::collections::HashSet<String>>> = std::sync::Mutex::new(None);

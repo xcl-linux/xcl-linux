@@ -1,5 +1,5 @@
 [package]
-name = "xcl-linux"
+name = "xel-linux"
 description = "Runs Xbox Series (GDK) titles natively on Linux."
 version.workspace = true
 edition.workspace = true
@@ -11,6 +11,7 @@ publish.workspace = true
 xl-core.workspace = true
 xl-pe.workspace = true
 xl-nt.workspace = true
+tracing.workspace = true
 xl-crt.workspace = true
 xl-hle.workspace = true
 xl-net.workspace = true

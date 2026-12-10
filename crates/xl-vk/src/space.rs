@@ -9,7 +9,7 @@
 //! behind it is the title's own: each pool chunk (a sealed memfd) is
 //! imported, and pages are bound where the title maps them, many to one
 //! `vkQueueBindSparse`. A chunk is imported one of two ways
-//! ([`HostMemory`], `XCL_HOST_MEMORY`):
+//! ([`HostMemory`], `XEL_HOST_MEMORY`):
 //!
 //! - `udmabuf`: made a dma-buf by `/dev/udmabuf`
 //!   (`VK_EXT_external_memory_dma_buf`); the only way tried on RADV for
@@ -83,20 +83,20 @@ impl HostMemory {
     }
 }
 
-/// What `XCL_HOST_MEMORY` asks for.
+/// What `XEL_HOST_MEMORY` asks for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Want {
     Auto,
     Force(HostMemory),
 }
 
-/// `XCL_HOST_MEMORY`'s value (unset or empty: `auto`).
+/// `XEL_HOST_MEMORY`'s value (unset or empty: `auto`).
 pub fn parse_want(v: Option<&str>) -> std::result::Result<Want, String> {
     match v.map(str::trim).unwrap_or("") {
         "" | "auto" => Ok(Want::Auto),
         "udmabuf" | "dmabuf" | "dma_buf" => Ok(Want::Force(HostMemory::Udmabuf)),
         "host_pointer" | "host" | "hostptr" => Ok(Want::Force(HostMemory::HostPointer)),
-        other => Err(format!("XCL_HOST_MEMORY={other}: expected udmabuf, host_pointer or auto")),
+        other => Err(format!("XEL_HOST_MEMORY={other}: expected udmabuf, host_pointer or auto")),
     }
 }
 
@@ -114,8 +114,8 @@ pub fn decide(
         Want::Force(m) => {
             let probe = if m == HostMemory::Udmabuf { udmabuf } else { host };
             match probe {
-                Ok(()) => Ok((m, "asked for by XCL_HOST_MEMORY".into())),
-                Err(e) => Err(format!("XCL_HOST_MEMORY={} asked for, but it cannot be used: {e}", m.name())),
+                Ok(()) => Ok((m, "asked for by XEL_HOST_MEMORY".into())),
+                Err(e) => Err(format!("XEL_HOST_MEMORY={} asked for, but it cannot be used: {e}", m.name())),
             }
         }
         Want::Auto => match (radv, udmabuf, host) {
@@ -124,7 +124,7 @@ pub fn decide(
             (false, _, Ok(())) => Ok((HostMemory::HostPointer, "auto: not RADV (udmabuf is only tried on RADV)".into())),
             (false, Ok(()), Err(h)) => Err(format!(
                 "host pointer import cannot be used ({h}), and udmabuf is not taken automatically on drivers other than RADV \
-                 (XCL_HOST_MEMORY=udmabuf forces it)"
+                 (XEL_HOST_MEMORY=udmabuf forces it)"
             )),
             (_, Err(u), Err(h)) => Err(format!("udmabuf cannot be used ({u}); host pointer import cannot be used ({h})")),
         },
@@ -160,7 +160,7 @@ pub fn probe_udmabuf(gpu: &Gpu) -> std::result::Result<(), String> {
         return Err("no VK_EXT_external_memory_dma_buf / VK_KHR_external_memory_fd".into());
     }
     let len = 1u64 << 20;
-    let memfd = sealed_memfd("xcl-probe-udmabuf", len as usize).map_err(|e| format!("{e:#}"))?;
+    let memfd = sealed_memfd("xel-probe-udmabuf", len as usize).map_err(|e| format!("{e:#}"))?;
     let r = dma_buf(memfd, 0, len).map_err(|e| format!("{e:#}")).and_then(|fd| {
         let mut props = vk::MemoryFdPropertiesKHR::default();
         // SAFETY: a dma-buf of ours, only asked about.
@@ -186,7 +186,7 @@ pub fn probe_host_pointer(gpu: &Gpu) -> std::result::Result<(), String> {
         return Err("no VK_EXT_external_memory_host".into());
     };
     let len = (1u64 << 20).next_multiple_of(*align);
-    let memfd = sealed_memfd("xcl-probe-host", len as usize).map_err(|e| format!("{e:#}"))?;
+    let memfd = sealed_memfd("xel-probe-host", len as usize).map_err(|e| format!("{e:#}"))?;
     let r = map_aligned(memfd, len as usize, *align as usize).map_err(|e| format!("{e:#}")).and_then(|ptr| {
         let r = match host_pointer_types(gpu, ptr) {
             Ok(0) => Err("no memory type for a host pointer of a memfd".to_string()),
@@ -258,13 +258,13 @@ fn map_aligned(memfd: i32, len: usize, align: usize) -> Result<*mut u8> {
 }
 
 /// The way pool chunks are shared with the GPU in this process: chosen once
-/// (`XCL_HOST_MEMORY`, the driver, the probes) and said on stderr with the
+/// (`XEL_HOST_MEMORY`, the driver, the probes) and said on stderr with the
 /// driver. `Err`: none can be used, and why.
 pub fn host_memory(gpu: &Gpu) -> std::result::Result<HostMemory, String> {
     static CHOSEN: std::sync::OnceLock<std::result::Result<HostMemory, String>> = std::sync::OnceLock::new();
     CHOSEN
         .get_or_init(|| {
-            let env = std::env::var("XCL_HOST_MEMORY").ok();
+            let env = std::env::var("XEL_HOST_MEMORY").ok();
             let want = parse_want(env.as_deref())?;
             // Each way: whether it works at all, and whether the spec allows
             // it for sparse buffers.
@@ -280,11 +280,11 @@ pub fn host_memory(gpu: &Gpu) -> std::result::Result<HostMemory, String> {
                 Ok((m, why)) => {
                     let i = (m == HostMemory::HostPointer) as usize;
                     if let Err(e) = &spec[i] {
-                        eprintln!("xcl-linux: warning: XCL_HOST_MEMORY={} forced although {e}: outside the Vulkan spec, the driver may misbehave", m.name());
+                        eprintln!("xel-linux: warning: XEL_HOST_MEMORY={} forced although {e}: outside the Vulkan spec, the driver may misbehave", m.name());
                     }
                     let (udmabuf, host) = (both(0), both(1));
                     eprintln!(
-                        "xcl-linux: title memory on the GPU: {} ({why}); driver {driver}; udmabuf: {}; host pointer: {}",
+                        "xel-linux: title memory on the GPU: {} ({why}); driver {driver}; udmabuf: {}; host pointer: {}",
                         m.name(),
                         udmabuf.as_ref().map_or_else(|e| e.as_str(), |_| "usable"),
                         host.as_ref().map_or_else(|e| e.as_str(), |_| "usable"),
@@ -633,12 +633,12 @@ impl Space {
     /// sealed memfd chunk imported the space's way, a page of it bound at
     /// two places, the CPU writing through another mapping of the file and
     /// the GPU reading it at both, the GPU writing and the CPU reading, a
-    /// page zeroed through the file reading zero. For `xcl-linux gpu-check`
+    /// page zeroed through the file reading zero. For `xel-linux gpu-check`
     /// and the tests. The memfd chunk is not freed (nor its import).
     pub fn self_check(&self, gpu: &Gpu) -> Result<()> {
         let block = self.block;
         let len = (16 * block).next_multiple_of(gpu.host_pointer.as_ref().map_or(1, |h| h.1)).next_multiple_of(1 << 16);
-        let fd = sealed_memfd("xcl-gpu-check", len as usize)?;
+        let fd = sealed_memfd("xel-gpu-check", len as usize)?;
         let chunk = self.import(gpu, fd, len).context("importing a chunk")?;
         // SAFETY: a shared view of the chunk (as the title's).
         let cpu = unsafe { libc::mmap(std::ptr::null_mut(), len as usize, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, fd, 0) };
@@ -723,9 +723,9 @@ mod tests {
             if let Err(e) = probe {
                 return skip_test(test, &e);
             }
-            // Outside the spec only when asked (`XCL_TEST_OUT_OF_SPEC=1`).
+            // Outside the spec only when asked (`XEL_TEST_OUT_OF_SPEC=1`).
             if let Err(e) = sparse_importable(gpu, m.handle_type()) {
-                if std::env::var("XCL_TEST_OUT_OF_SPEC").as_deref() != Ok("1") {
+                if std::env::var("XEL_TEST_OUT_OF_SPEC").as_deref() != Ok("1") {
                     return skip_test(test, &e);
                 }
                 eprintln!("{test}: out of the spec: {e}");
@@ -883,7 +883,7 @@ mod tests {
         out.destroy(gpu);
     }
 
-    /// The round trip `xcl-linux gpu-check` makes, the way chosen.
+    /// The round trip `xel-linux gpu-check` makes, the way chosen.
     #[test]
     fn the_self_check_passes() {
         let gpu = match gpu() {
@@ -919,7 +919,7 @@ mod tests {
         // Forced: taken if it works, else a clear failure.
         assert_eq!(way(Want::Force(Udmabuf), false, &ok, &ok), Ok(Udmabuf));
         assert_eq!(way(Want::Force(HostPointer), true, &ok, &ok), Ok(HostPointer));
-        assert!(way(Want::Force(HostPointer), true, &ok, &no).unwrap_err().contains("XCL_HOST_MEMORY=host_pointer"));
+        assert!(way(Want::Force(HostPointer), true, &ok, &no).unwrap_err().contains("XEL_HOST_MEMORY=host_pointer"));
         assert!(way(Want::Force(Udmabuf), true, &no, &ok).is_err());
     }
 }

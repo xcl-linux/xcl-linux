@@ -30,8 +30,8 @@ unsafe impl Send for Chain {}
 static CHAIN: Mutex<Option<Chain>> = Mutex::new(None);
 
 fn present_mode(chain_modes: &[vk::PresentModeKHR]) -> vk::PresentModeKHR {
-    // `XCL_VSYNC=1`: FIFO; else the lowest latency the surface has.
-    if std::env::var_os("XCL_VSYNC").is_some() {
+    // `XEL_VSYNC=1`: FIFO; else the lowest latency the surface has.
+    if std::env::var_os("XEL_VSYNC").is_some() {
         return vk::PresentModeKHR::FIFO;
     }
     for m in [vk::PresentModeKHR::MAILBOX, vk::PresentModeKHR::IMMEDIATE] {
@@ -143,7 +143,7 @@ fn image_barrier(gpu: &Gpu, cb: vk::CommandBuffer, image: vk::Image, from: vk::I
 
 /// Shows texture resource `resource` in the window.
 /// Whether a present's copy is waited for at the next present, not in its
-/// own: only with `XCL_VK_PRESENT_WAIT=later` (not yet compared on screen;
+/// own: only with `XEL_VK_PRESENT_WAIT=later` (not yet compared on screen;
 /// by default it is waited for in its own present, as before).
 ///
 /// The copy runs behind whatever the GPU still has of the frame: the
@@ -154,7 +154,7 @@ fn image_barrier(gpu: &Gpu, cb: vk::CommandBuffer, image: vk::Image, from: vk::I
 /// of the same image is shown.
 fn wait_later() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("XCL_VK_PRESENT_WAIT").is_ok_and(|v| v.trim() == "later"))
+    *ON.get_or_init(|| std::env::var("XEL_VK_PRESENT_WAIT").is_ok_and(|v| v.trim() == "later"))
 }
 
 /// A present's copy was submitted and not waited for yet ([`wait_later`]).
@@ -258,13 +258,13 @@ pub(crate) fn show(gpu: &Gpu, resource: This) -> Result<()> {
     Ok(())
 }
 
-/// `XCL_VK_SHOT=<dir>`: the presented image of frames 64, 256, 1024 and
+/// `XEL_VK_SHOT=<dir>`: the presented image of frames 64, 256, 1024 and
 /// 2048 written as `<dir>/frame-<n>.ppm` (scaled to 1280 wide), for checking
 /// the picture without a screen.
 pub(crate) fn shot(gpu: &Gpu, resource: This, frame: u64) {
-    // `XCL_CONTROL=<dir>`: a file `<dir>/shot` asks for the next presented
+    // `XEL_CONTROL=<dir>`: a file `<dir>/shot` asks for the next presented
     // image, written as `<dir>/screen.ppm` (1280 wide), then the file goes.
-    if let Some(dir) = std::env::var_os("XCL_CONTROL") {
+    if let Some(dir) = std::env::var_os("XEL_CONTROL") {
         let ask = std::path::Path::new(&dir).join("shot");
         if ask.exists()
             && let Some(source) = super::images::of_resource(gpu, resource)
@@ -280,10 +280,10 @@ pub(crate) fn shot(gpu: &Gpu, resource: This, frame: u64) {
             tracing::info!(frame, "control: the screen written");
         }
     }
-    let Some(dir) = std::env::var_os("XCL_VK_SHOT") else { return };
-    let every: u64 = std::env::var("XCL_VK_SHOT_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
-    // `XCL_VK_SHOT_RANGE=<first>-<last>`: every frame of that range too.
-    let ranged = std::env::var("XCL_VK_SHOT_RANGE").ok().and_then(|v| {
+    let Some(dir) = std::env::var_os("XEL_VK_SHOT") else { return };
+    let every: u64 = std::env::var("XEL_VK_SHOT_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    // `XEL_VK_SHOT_RANGE=<first>-<last>`: every frame of that range too.
+    let ranged = std::env::var("XEL_VK_SHOT_RANGE").ok().and_then(|v| {
         let (a, b) = v.split_once('-')?;
         Some((a.trim().parse::<u64>().ok()?, b.trim().parse::<u64>().ok()?))
     });
@@ -296,7 +296,7 @@ pub(crate) fn shot(gpu: &Gpu, resource: This, frame: u64) {
         return;
     }
     let (w, h) = (1280u32, (1280 * source.extent.height / source.extent.width.max(1)).max(1));
-    if std::env::var("XCL_VK_SHOT_ALL").is_ok_and(|v| v.split(',').any(|f| f.trim().parse::<u64>() == Ok(frame))) {
+    if std::env::var("XEL_VK_SHOT_ALL").is_ok_and(|v| v.split(',').any(|f| f.trim().parse::<u64>() == Ok(frame))) {
         let passes = super::record::PASSES.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_default();
         for i in super::images::all_of_resources() {
             if i.aspect() != vk::ImageAspectFlags::COLOR || i.kind != vk::ImageType::TYPE_2D {
@@ -312,9 +312,9 @@ pub(crate) fn shot(gpu: &Gpu, resource: This, frame: u64) {
             }
         }
     }
-    // `XCL_VK_RAW=<W>x<H>`: each image of that size's texels as they are
+    // `XEL_VK_RAW=<W>x<H>`: each image of that size's texels as they are
     // (mip 0, layer 0, four bytes a texel), in `f<frame>-raw-<image>-<format>.bin`.
-    if let Some((rw, rh)) = std::env::var("XCL_VK_RAW").ok().and_then(|v| {
+    if let Some((rw, rh)) = std::env::var("XEL_VK_RAW").ok().and_then(|v| {
         let (a, b) = v.split_once('x')?;
         Some((a.trim().parse::<u32>().ok()?, b.trim().parse::<u32>().ok()?))
     }) {
@@ -356,7 +356,7 @@ fn write_shot(gpu: &Gpu, source: &super::images::Image, w: u32, h: u32, path: &s
 }
 
 /// A checksum of `source` (mip 0, layer 0) read back at 160 pixels wide,
-/// and that picture as a PPM (`XCL_VK_WRITER`).
+/// and that picture as a PPM (`XEL_VK_WRITER`).
 pub(crate) fn image_sum(gpu: &Gpu, source: &super::images::Image) -> Option<(u64, Vec<u8>)> {
     let w = source.extent.width.min(160);
     let h = (source.extent.height * w / source.extent.width.max(1)).max(1);
@@ -373,14 +373,14 @@ fn write_shot_at(gpu: &Gpu, source: &super::images::Image, w: u32, h: u32, path:
     Ok(())
 }
 
-/// Mip 0, layer 0 of `image` as its texels are (`XCL_VK_RAW`: diagnostics).
+/// Mip 0, layer 0 of `image` as its texels are (`XEL_VK_RAW`: diagnostics).
 pub(crate) fn raw_bytes(gpu: &Gpu, image: &super::images::Image) -> Result<Vec<u8>> {
     let (w, h) = (image.extent.width, image.extent.height);
     use vk::Format as F;
     // Depth images: the stencil aspect if they have one (a byte a texel),
     // else the depth (diagnostics: which pixels a stencil marks).
-    // `XCL_VK_SNAP_DEPTH=1`: the depth plane of those too.
-    let depth_plane = std::env::var("XCL_VK_SNAP_DEPTH").is_ok_and(|v| v == "1");
+    // `XEL_VK_SNAP_DEPTH=1`: the depth plane of those too.
+    let depth_plane = std::env::var("XEL_VK_SNAP_DEPTH").is_ok_and(|v| v == "1");
     let (aspect, texel) = if super::formats::has_stencil(image.format) && depth_plane {
         (vk::ImageAspectFlags::DEPTH, if image.format == F::D16_UNORM_S8_UINT { 2 } else { 4 })
     } else if super::formats::has_stencil(image.format) {

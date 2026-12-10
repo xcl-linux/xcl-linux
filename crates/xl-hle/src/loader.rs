@@ -10,7 +10,7 @@ pub mod keyboard_events {
     pub static IN_WHEEL: AtomicBool = AtomicBool::new(false);
 
     pub fn arrows_are_dpad() -> bool {
-        std::env::var_os("XCL_ARROWS_DPAD").is_none_or(|v| v != "0")
+        std::env::var_os("XEL_ARROWS_DPAD").is_none_or(|v| v != "0")
     }
 
     /// Held keyboard axes: left x/y, right x/y, triggers. Filled from the
@@ -30,5 +30,5 @@ pub enum Provenance {
 }
 
 pub fn log_crash(what: &str) {
-    eprintln!("xcl-linux: {what}");
+    eprintln!("xel-linux: {what}");
 }

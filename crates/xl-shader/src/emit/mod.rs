@@ -540,13 +540,13 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     }
 }
 
-/// `XCL_SHADER_PATCH=<old hex>:<new hex>[,...]`: a diagnostic. Each
+/// `XEL_SHADER_PATCH=<old hex>:<new hex>[,...]`: a diagnostic. Each
 /// listed byte sequence is replaced in a program's machine code wherever it
 /// occurs (as many bytes in as out), before translation: to see what a
 /// program computes by storing another of its values. The shader cache keys
 /// on it ([`patch_key`]).
 fn debug_patch(code: &mut [u8]) {
-    let Ok(list) = std::env::var("XCL_SHADER_PATCH") else { return };
+    let Ok(list) = std::env::var("XEL_SHADER_PATCH") else { return };
     let hex = |t: &str| (0..t.len() / 2).map(|i| u8::from_str_radix(&t[2 * i..2 * i + 2], 16)).collect::<Result<Vec<u8>, _>>();
     // `only=<hex>;...`: only programs holding that sequence are patched.
     let list = match list.split_once(';') {
@@ -569,7 +569,7 @@ fn debug_patch(code: &mut [u8]) {
         while let Some(i) = code[at..].windows(old.len()).position(|w| w == old.as_slice()) {
             let i = at + i;
             code[i..i + new.len()].copy_from_slice(&new);
-            eprintln!("XCL_SHADER_PATCH: patched {} bytes at {i:#x}", new.len());
+            eprintln!("XEL_SHADER_PATCH: patched {} bytes at {i:#x}", new.len());
             at = i + new.len();
         }
     }
@@ -577,7 +577,7 @@ fn debug_patch(code: &mut [u8]) {
 
 /// What [`debug_patch`] does, for cache keys (empty when off).
 pub fn patch_key() -> String {
-    std::env::var("XCL_SHADER_PATCH").unwrap_or_default()
+    std::env::var("XEL_SHADER_PATCH").unwrap_or_default()
 }
 
 fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {

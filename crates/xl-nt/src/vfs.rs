@@ -38,16 +38,23 @@ pub enum Target {
     Unmapped,
 }
 
-/// The default data folder of a title: `$XCL_DATA`, or
-/// `$XDG_DATA_HOME/xcl-linux/<name>` (`~/.local/share/...`).
+/// The default data folder of a title: `$XEL_DATA`, or
+/// `$XDG_DATA_HOME/xel-linux/<name>` (`~/.local/share/...`).
 pub fn default_data_root(name: &str) -> PathBuf {
-    if let Some(d) = std::env::var_os("XCL_DATA") {
+    if let Some(d) = std::env::var_os("XEL_DATA") {
         return PathBuf::from(d);
     }
     let base = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).unwrap_or_else(|| {
         PathBuf::from(std::env::var_os("HOME").unwrap_or_else(|| "/tmp".into())).join(".local/share")
     });
-    base.join("xcl-linux").join(name)
+    renamed(base.join("xel-linux"), base.join("xcl-linux")).join(name)
+}
+
+/// `new`, unless only the folder of the project's old name (`xcl-linux`)
+/// exists: then that one, so saves and caches made before the rename are
+/// still found.
+pub fn renamed(new: PathBuf, old: PathBuf) -> PathBuf {
+    if !new.exists() && old.exists() { old } else { new }
 }
 
 /// Sets up the file system for a title whose package is `game_root`.
@@ -82,7 +89,7 @@ impl Vfs {
             ("s:".to_string(), data_root.join("pls")),
             ("z:".to_string(), PathBuf::from("/")),
         ];
-        if let Ok(extra) = std::env::var("XCL_MOUNTS") {
+        if let Ok(extra) = std::env::var("XEL_MOUNTS") {
             // "X:=/path;Y:=/other"
             for m in extra.split(';').filter(|m| !m.is_empty()) {
                 if let Some((k, v)) = m.split_once('=') {

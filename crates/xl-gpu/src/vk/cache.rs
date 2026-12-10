@@ -1,4 +1,4 @@
-//! Card copies of title buffers (`XCL_VK_CARD=1`). Title memory is the
+//! Card copies of title buffers (`XEL_VK_CARD=1`). Title memory is the
 //! PC's memory, imported into the space as dma-bufs: shaders read it over
 //! the bus, at 24 GB/s against 400 from the card's own memory
 //! (`reads_from_title_memory_against_the_card`; VIctoria keeps card copies
@@ -26,7 +26,7 @@
 //! - a page the title maps at another address too (writes there are not
 //!   seen here), unmaps, or maps anew is given up (`vk_memory::listen`).
 //!
-//! `XCL_VK_CARD_MB` (6144) caps the card memory used.
+//! `XEL_VK_CARD_MB` (6144) caps the card memory used.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -51,7 +51,7 @@ const REUSE_AFTER: u64 = 4;
 
 pub(crate) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    FORCED.load(Relaxed) || *ON.get_or_init(|| std::env::var("XCL_VK_CARD").is_ok_and(|v| v == "1"))
+    FORCED.load(Relaxed) || *ON.get_or_init(|| std::env::var("XEL_VK_CARD").is_ok_and(|v| v == "1"))
 }
 
 /// Tests turn copies on without the environment.
@@ -69,7 +69,7 @@ pub(crate) fn copied(va: u64) -> bool {
 
 fn budget() -> u64 {
     static MB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *MB.get_or_init(|| std::env::var("XCL_VK_CARD_MB").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(6144)) << 20
+    *MB.get_or_init(|| std::env::var("XEL_VK_CARD_MB").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(6144)) << 20
 }
 
 /// A page of card memory: the space's index of its block, and the offset.
@@ -559,7 +559,7 @@ pub(crate) fn line() -> Option<String> {
     Some(format!("card copies {} pages ({} MB of {} MB of card memory), filled {:.1} MB, updated {:.1} MB", COPIED.load(Relaxed), COPIED.load(Relaxed) * G >> 20, used >> 20, filled as f64 / 1e6, updated as f64 / 1e6))
 }
 
-// --- The census (`XCL_VK_BUFFERS=1`): what buffers the title makes. ---
+// --- The census (`XEL_VK_BUFFERS=1`): what buffers the title makes. ---
 
 /// By heap type (0 unknown, 1 default, 2 upload, 3 readback, 4 custom) and
 /// whether shaders may write: buffers made, and their bytes.
@@ -567,7 +567,7 @@ static MADE: [[[AtomicU64; 2]; 2]; 5] = [const { [const { [const { AtomicU64::ne
 
 fn census_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("XCL_VK_BUFFERS").is_ok_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var("XEL_VK_BUFFERS").is_ok_and(|v| v == "1"))
 }
 
 fn census(va: u64, size: u64, flags: u32, heap_kind: u32) {

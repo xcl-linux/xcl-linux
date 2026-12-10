@@ -71,7 +71,7 @@ struct Memfd;
 
 impl Provider for Memfd {
     fn chunk(&self, index: usize, len: usize) -> Option<i32> {
-        let name = std::ffi::CString::new(format!("xcl-pool-{index}")).unwrap();
+        let name = std::ffi::CString::new(format!("xel-pool-{index}")).unwrap();
         // SAFETY: plain syscalls on a new fd.
         unsafe {
             let fd = libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC);
@@ -188,9 +188,9 @@ impl Pool {
                 static ONCE: std::sync::Once = std::sync::Once::new();
                 ONCE.call_once(|| {
                     eprintln!(
-                        "xcl-linux: memory: REFUSED {} MiB more title memory: the pool holds {} MiB of {} MiB allowed \
+                        "xel-linux: memory: REFUSED {} MiB more title memory: the pool holds {} MiB of {} MiB allowed \
                          (memory the GPU uses is pinned and cannot be swapped; past this the machine would lock up). \
-                         XCL_POOL_LIMIT_MB=<n> sets the limit, 0 removes it",
+                         XEL_POOL_LIMIT_MB=<n> sets the limit, 0 removes it",
                         n * GRANULE >> 20,
                         self.fds.len() * chunk_bytes() >> 20,
                         limit >> 20
@@ -217,7 +217,7 @@ impl Pool {
                 self.fds.push(fd);
                 let made = self.fds.len();
                 if made.is_power_of_two() || made % 4 == 0 {
-                    eprintln!("xcl-linux: memory: pool chunk {made} made: {} MiB of title memory (on the GPU side: pinned)", made * chunk_bytes() >> 20);
+                    eprintln!("xel-linux: memory: pool chunk {made} made: {} MiB of title memory (on the GPU side: pinned)", made * chunk_bytes() >> 20);
                 }
             }
             let chunk_end = (self.fds.len() as u32) * per_chunk();
@@ -760,7 +760,7 @@ static ORIGIN: Mutex<std::collections::BTreeMap<usize, (&'static str, u64, u32)>
 pub fn note_origin(base: usize, len: usize, api: &'static str, flags: u64, prot: u32) {
     static SEEN: Mutex<Option<std::collections::HashSet<(&'static str, u64, u32)>>> = Mutex::new(None);
     if SEEN.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert((api, flags, prot)) {
-        eprintln!("xcl-linux: memory: the first reservation asked for this way: {api} flags {flags:#x} protect {prot:#x} at {base:#x}+{len:#x}");
+        eprintln!("xel-linux: memory: the first reservation asked for this way: {api} flags {flags:#x} protect {prot:#x} at {base:#x}+{len:#x}");
     }
     ORIGIN.lock().unwrap_or_else(|e| e.into_inner()).insert(base, (api, flags, prot));
 }

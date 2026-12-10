@@ -17,8 +17,8 @@ fn listen(e: &xl_window::Event) {
 fn input_reaches_the_listener_without_the_title_pumping() {
     // SAFETY: the only test of this binary, before SDL starts.
     unsafe {
-        std::env::remove_var("XCL_HEADLESS");
-        std::env::remove_var("XCL_INPUT_THREAD");
+        std::env::remove_var("XEL_HEADLESS");
+        std::env::remove_var("XEL_INPUT_THREAD");
         std::env::set_var("SDL_VIDEO_DRIVER", "offscreen");
     }
     xl_window::on_event(listen);

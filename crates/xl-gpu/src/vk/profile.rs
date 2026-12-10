@@ -1,4 +1,4 @@
-//! One frame's GPU time by pipeline (`XCL_VK_PROFILE=<frame>`): every
+//! One frame's GPU time by pipeline (`XEL_VK_PROFILE=<frame>`): every
 //! draw, dispatch and copy of that frame between two timestamps, each
 //! submission waited for and read back, and the costliest pipelines
 //! logged once the frame is over. The frame runs slowly; the others not
@@ -10,18 +10,18 @@ use std::sync::Mutex;
 use xl_vk::Gpu;
 use xl_vk::ash::vk;
 
-/// The frame profiled, if asked for: `XCL_VK_PROFILE=<frame>`, or
-/// `XCL_VK_PROFILE=<seconds>s`, the first frame presented that long after
+/// The frame profiled, if asked for: `XEL_VK_PROFILE=<frame>`, or
+/// `XEL_VK_PROFILE=<seconds>s`, the first frame presented that long after
 /// the first present (frame numbers differ from run to run).
 fn wanted() -> Option<u64> {
     static F: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
     static AT: std::sync::OnceLock<Option<f64>> = std::sync::OnceLock::new();
     static PICKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    if let Some(f) = *F.get_or_init(|| std::env::var("XCL_VK_PROFILE").ok().and_then(|v| v.trim().parse().ok())) {
+    if let Some(f) = *F.get_or_init(|| std::env::var("XEL_VK_PROFILE").ok().and_then(|v| v.trim().parse().ok())) {
         return Some(f);
     }
-    let secs = (*AT.get_or_init(|| std::env::var("XCL_VK_PROFILE").ok().and_then(|v| v.trim().strip_suffix('s')?.parse().ok())))?;
+    let secs = (*AT.get_or_init(|| std::env::var("XEL_VK_PROFILE").ok().and_then(|v| v.trim().strip_suffix('s')?.parse().ok())))?;
     let picked = PICKED.load(std::sync::atomic::Ordering::Relaxed);
     if picked != 0 {
         return Some(picked);

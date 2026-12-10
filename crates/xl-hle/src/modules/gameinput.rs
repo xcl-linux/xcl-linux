@@ -71,12 +71,12 @@ const POLL: Duration = Duration::from_millis(8);
 /// The least time between two polls woken by input.
 const POLL_GAP: Duration = Duration::from_millis(1);
 
-/// Whether a key or pad change wakes the poll at once (`XCL_INPUT_WAKE`,
+/// Whether a key or pad change wakes the poll at once (`XEL_INPUT_WAKE`,
 /// on; `0`: only the poll every [`POLL`], as before, so a change waited
 /// up to 8 ms, 4 on average, before the title could read it).
 fn waking() -> bool {
     static ON: LazyLock<bool> =
-        LazyLock::new(|| xl_window::parse_switch(std::env::var("XCL_INPUT_WAKE").ok().as_deref()));
+        LazyLock::new(|| xl_window::parse_switch(std::env::var("XEL_INPUT_WAKE").ok().as_deref()));
     *ON
 }
 
@@ -755,7 +755,7 @@ struct Slot {
 /// Unset, instant: a ramp the console's stick does not have, and lag. At
 /// 250 ms, A or D held one 15 fps frame (67 ms) gave the title 0.27 of the
 /// stick, inside its dead zone, so strafing and steering began two to
-/// four frames late. `XCL_KEY_INSTANT=0` brings the 250 ms ramp back.
+/// four frames late. `XEL_KEY_INSTANT=0` brings the 250 ms ramp back.
 fn key_steer_ms() -> u64 {
     if cfg!(test) {
         return 0;
@@ -763,7 +763,7 @@ fn key_steer_ms() -> u64 {
     static MS: LazyLock<u64> = LazyLock::new(|| {
         steer_ms(
             std::env::var("VICTORY_KEY_STEER_MS").ok().as_deref(),
-            std::env::var("XCL_KEY_INSTANT").ok().as_deref(),
+            std::env::var("XEL_KEY_INSTANT").ok().as_deref(),
         )
     });
     *MS
@@ -910,7 +910,7 @@ impl Hub {
     fn start(source: Box<dyn Source>) -> &'static Hub {
         let hub = Hub::new(source, one_pad());
         hub.poll();
-        let _ = std::thread::Builder::new().name("xcl-input".into()).spawn(move || {
+        let _ = std::thread::Builder::new().name("xel-input".into()).spawn(move || {
             let mut last = Instant::now();
             loop {
                 if waking() {
@@ -1184,7 +1184,7 @@ fn host() -> Box<dyn Source> {
     Box::new(host::Host::default())
 }
 
-/// Seconds after the title first reads input in which `XCL_AUTO_ENTER`
+/// Seconds after the title first reads input in which `XEL_AUTO_ENTER`
 /// presses Enter, as VIctoria's benchmark runs do.
 const ENTER_SECONDS: std::ops::Range<f64> = 5.0..65.0;
 
@@ -1255,24 +1255,24 @@ fn host() -> Box<dyn Source> {
         (0x4000, X),
         (0x8000, Y),
     ];
-    /// `XCL_AUTO_ENTER=1`: Enter and the first pad's A down briefly once a
+    /// `XEL_AUTO_ENTER=1`: Enter and the first pad's A down briefly once a
     /// second, from 5 to 65 s after the title first reads input, as
     /// VIctoria's benchmark runs do: that gets past the start screens and
     /// skips the opening cutscene, straight into the world.
     fn auto_enter() -> bool {
         use std::time::Instant;
-        static ON: LazyLock<bool> = LazyLock::new(|| std::env::var("XCL_AUTO_ENTER").is_ok_and(|v| v == "1"));
+        static ON: LazyLock<bool> = LazyLock::new(|| std::env::var("XEL_AUTO_ENTER").is_ok_and(|v| v == "1"));
         static SINCE: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
         *ON && crate::modules::gameinput::enter_down(SINCE.get_or_init(Instant::now).elapsed().as_secs_f64())
     }
 
-    /// `XCL_PRESS=<seconds>:<button>,...`: pad buttons (A, B, X, Y, Menu,
+    /// `XEL_PRESS=<seconds>:<button>,...`: pad buttons (A, B, X, Y, Menu,
     /// View, Up, Down, Left, Right) pressed 0.2 s that long after input
     /// starts, on a stand-in pad in slot 0 when there is no real one.
     fn pressed() -> Option<u32> {
         use std::time::{Duration, Instant};
         static SCRIPT: LazyLock<Option<(Instant, Vec<(Duration, u32)>)>> = LazyLock::new(|| {
-            let list = std::env::var("XCL_PRESS").ok()?;
+            let list = std::env::var("XEL_PRESS").ok()?;
             let presses = list
                 .split(',')
                 .filter_map(|e| {
@@ -1305,14 +1305,14 @@ fn host() -> Box<dyn Source> {
         Some(scripted | live.unwrap_or(0))
     }
 
-    /// `XCL_CONTROL=<dir>`: a file `<dir>/press` naming buttons (as
-    /// `XCL_PRESS`, one per line or comma) is taken and each held 0.2 s
+    /// `XEL_CONTROL=<dir>`: a file `<dir>/press` naming buttons (as
+    /// `XEL_PRESS`, one per line or comma) is taken and each held 0.2 s
     /// from then: input from outside the game while it runs (an agent
     /// driving it with no access to the desktop). Looked for every 50 ms.
     fn control_presses() -> Option<u32> {
         use std::sync::Mutex;
         use std::time::{Duration, Instant};
-        let dir = std::env::var_os("XCL_CONTROL")?;
+        let dir = std::env::var_os("XEL_CONTROL")?;
         static STATE: Mutex<(Option<Instant>, Vec<(Instant, u32)>)> = Mutex::new((None, Vec::new()));
         let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
@@ -1345,7 +1345,7 @@ fn host() -> Box<dyn Source> {
         st.1.retain(|(at, _)| now < *at + Duration::from_millis(200));
         Some(st.1.iter().filter(|(at, _)| now >= *at).fold(0, |all, (_, b)| all | b))
     }
-    /// A pad button by name: as `XCL_PRESS`, and LB, RB, LS, RS.
+    /// A pad button by name: as `XEL_PRESS`, and LB, RB, LS, RS.
     fn button_named(name: &str) -> Option<u32> {
         Some(match name {
             "A" => A,
@@ -1366,7 +1366,7 @@ fn host() -> Box<dyn Source> {
         })
     }
 
-    /// `XCL_CONTROL=<dir>`, the file `<dir>/hold`: lines `<seconds> <what>...`
+    /// `XEL_CONTROL=<dir>`, the file `<dir>/hold`: lines `<seconds> <what>...`
     /// held that long, one line after the other (a new file is queued after
     /// what is still held). `<what>`: `LX=`, `LY=`, `RX=`, `RY=` (-1 to 1, up
     /// positive), `LT=`, `RT=` (0 to 1), or button names; a line of only
@@ -1376,7 +1376,7 @@ fn host() -> Box<dyn Source> {
         use std::sync::Mutex;
         use std::time::{Duration, Instant};
         static STATE: Mutex<(Option<Instant>, Vec<(Instant, Instant, PadState)>)> = Mutex::new((None, Vec::new()));
-        let Some(dir) = std::env::var_os("XCL_CONTROL") else { return PadState::default() };
+        let Some(dir) = std::env::var_os("XEL_CONTROL") else { return PadState::default() };
         let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
         if st.0.is_none_or(|t| now.duration_since(t) >= Duration::from_millis(50)) {
@@ -2764,7 +2764,7 @@ mod tests {
     fn keyboard_steering_is_instant_unless_asked() {
         assert_eq!(steer_ms(None, None), 0);
         assert_eq!(steer_ms(None, Some("1")), 0);
-        assert_eq!(steer_ms(None, Some("0")), 250, "XCL_KEY_INSTANT=0: VIctoria's ramp");
+        assert_eq!(steer_ms(None, Some("0")), 250, "XEL_KEY_INSTANT=0: VIctoria's ramp");
         assert_eq!(steer_ms(Some("120"), None), 120, "VICTORY_KEY_STEER_MS still wins");
         assert_eq!(steer_ms(Some("x"), Some("0")), 250);
         // Instant: a key held is full stick in the first reading.

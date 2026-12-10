@@ -1,6 +1,6 @@
 # Console precompiled pipelines (device methods 0x1c8 and 0x218)
 
-What xcl-linux knows about the precompiled pipelines the title offers through
+What xel-linux knows about the precompiled pipelines the title offers through
 two console device methods, and how the optional native path turns them into
 Vulkan pipelines. Every claim cites the code. The docs those comments cite
 (`docs/royale/p4-1c8-format.md`, `p4-shortcuts.md`, `p4-native-compute.md`,
@@ -34,12 +34,12 @@ By default the Linux build logs the call and returns `E_NOTIMPL`
 
 Switches on Linux:
 
-- `XCL_NATIVE_GRAPHICS` turns on the 0x1c8 native path. It only checks that
+- `XEL_NATIVE_GRAPHICS` turns on the 0x1c8 native path. It only checks that
   the variable is set, so any value turns it on, even `0`
   (`device.rs:375-380`).
-- `XCL_NATIVE_COMPUTE` turns on the 0x218 native path, with the same any-value
+- `XEL_NATIVE_COMPUTE` turns on the 0x218 native path, with the same any-value
   check (`device.rs:381-387`).
-- `XCL_VK_HEADER_DUMP=<file>` writes one line per pipeline: its key, whether
+- `XEL_VK_HEADER_DUMP=<file>` writes one line per pipeline: its key, whether
   it is primitive, then the header dwords (`device.rs:577-596`).
 
 The Windows build has more switches: `VICTORY_NATIVE_GRAPHICS=1|probe`, a
@@ -308,7 +308,7 @@ ordinary D3D12 shaders, not for these two methods.)
 
 ### 4.1 Graphics (0x1c8)
 
-1. `unknown_pipeline::<0x1c8>` checks `XCL_NATIVE_GRAPHICS` and the key, then
+1. `unknown_pipeline::<0x1c8>` checks `XEL_NATIVE_GRAPHICS` and the key, then
    calls `native_graphics` (`device.rs:375-380`).
 2. `native_graphics` reads the description, the header and the stage pieces,
    and gets the root flags from w0 (`device.rs:598-631`). Any failure returns
@@ -364,14 +364,14 @@ ordinary D3D12 shaders, not for these two methods.)
 
 ### 4.2 Compute (0x218)
 
-1. `XCL_NATIVE_COMPUTE` is set and the program is not skipped, so
+1. `XEL_NATIVE_COMPUTE` is set and the program is not skipped, so
    `native_compute` reassembles the pieces. The result is FSPX v1 (packet,
    hash, code, meta, root flags) inside a DXBC with an `ACCC` part
    (`device.rs:381-387`, `:709-770`).
 2. `create_compute_from` hands it out and pre-builds (`pipeline.rs:1235-1249`).
    **There is no translation check on Linux.** Windows checks with
    `emit::translate` (`device.rs:474-480`).
-3. At dispatch, `vk_pipe` waits `XCL_VK_PIPE_WAIT_MS`, 0 by default, then
+3. At dispatch, `vk_pipe` waits `XEL_VK_PIPE_WAIT_MS`, 0 by default, then
    `pipes::compute` builds the pipeline (`record.rs:1374-1377`,
    `pipes.rs:488`).
 
@@ -471,7 +471,7 @@ These are either not located in the header, or located and ignored:
    Every 0x1c8 VS that fetches vertices (all 785 of the second dump,
    `native.rs:414-415`) would then fail in step 7. Through suspect 1, the
    draw disappears.
-3. **Compute output is missing or zero.** With `XCL_NATIVE_COMPUTE`, the
+3. **Compute output is missing or zero.** With `XEL_NATIVE_COMPUTE`, the
    same accept-then-drop applies to dispatches. Dispatches are also left out
    while a pipeline is still being built, because the default wait is 0
    (`record.rs:1374-1377`). Hypothesis: a missing exposure, luminance or
@@ -533,7 +533,7 @@ replay gives (`record.rs` `drop_why`).
 
 **Before any fix** (one run each):
 
-| | Default (console pipelines declined) | Native (`XCL_NATIVE_GRAPHICS=1 XCL_NATIVE_COMPUTE=1`) |
+| | Default (console pipelines declined) | Native (`XEL_NATIVE_GRAPHICS=1 XEL_NATIVE_COMPUTE=1`) |
 |---|---|---|
 | Picture | renders, with rectangular blocks on characters | fully black |
 | Work dropped | 221,077 of 2,038,539 (11%) | 837,966 of 2,142,554 (39%) |
@@ -562,11 +562,11 @@ translate lost their work and the title never fell back to D3D12.
    (`s_bfe_u32 s8, 0x50014`, then `<< 5` into `v_mbcnt_lo`). The translator
    set it only at bits 6-11 (ACO's layout), so every wave was wave 0. Fixed in
    `lower.rs` `group_info` (index at both), translator version 22. Found by
-   halving shaders with `XCL_NATIVE_COMPUTE_BITS`; confirmed twice alone.
+   halving shaders with `XEL_NATIVE_COMPUTE_BITS`; confirmed twice alone.
 4. **The blocks, the dark room and the blown-out window: not ray tracing
    (corrected 2026-12-07).** VIctoria's benchmark with the builder off
    (`VICTORY_BENCH=nort`, `VICTORY_BVH_BUILDER=0`) renders the jail window scene
-   clean; xcl-linux shows the blocks with the builder on or off. What is known:
+   clean; xel-linux shows the blocks with the builder on or off. What is known:
    - They are there from the scene's first frame (run `cut`, a shot every
      frame), so they do not come from temporal accumulation. The room darkens
      over the next ~100 frames: auto-exposure reacting to the bright tiles.
@@ -574,20 +574,20 @@ translate lost their work and the title never fell back to D3D12.
      `03c01507703d7449` (indirect, over a tile list) samples an 853x480
      `R16G16B16A16_SFLOAT` skin buffer (diffuse light in RGB, linear depth in
      A) ten times a pixel, gated per 24-px tile on a 36x20 `B10G11R11` tile
-     image (`XCL_VK_DESC_LOG`). That skin buffer is already blocky: near skin
-     cut along rectangles, some tiles brighter (`XCL_VK_WRITER` +
-     `XCL_VK_RAW` dump, run `rawT`).
+     image (`XEL_VK_DESC_LOG`). That skin buffer is already blocky: near skin
+     cut along rectangles, some tiles brighter (`XEL_VK_WRITER` +
+     `XEL_VK_RAW` dump, run `rawT`).
    - The 40x23 `R32_SFLOAT` image of `022eb4531da1421b` is the per-tile
      **maximum** linear depth in metres (the woman 0.6, the window 44 to the
      sky), as designed.
    - The tile-lighting variants dispatched indirectly before it (about 60 in
      a row) read records `(0, 0, 1)` in every 32-byte slot, the title's own
-     memory too (`XCL_VK_INDIRECT_LOG` now logs `title=` and `around=`): no
+     memory too (`XEL_VK_INDIRECT_LOG` now logs `title=` and `around=`): no
      classifier wrote them. Legitimately empty this frame, or their writer
      never ran: open.
-   - Ruled out: the RDNA float forms (both ways), wave size (`XCL_VK_WAVE=64`),
+   - Ruled out: the RDNA float forms (both ways), wave size (`XEL_VK_WAVE=64`),
      the indirect clamp, the code tables of `022e` and `03c0`, host words.
-5. **The builder crashes the title.** With `XCL_BVH_BUILDER=1` the title dies
+5. **The builder crashes the title.** With `XEL_BVH_BUILDER=1` the title dies
    in the builder's first frame (about 1 s after it first runs) on its own
    objects holding bounding-box patterns: `ff800000ff800000` (two `-inf`) in
    runs bvh2 and bvh3, `fbff000000000000` (half-float -65504) in bvh4.
@@ -601,7 +601,7 @@ translate lost their work and the title never fell back to D3D12.
 
 Other: a run sometimes hangs at loading (black for the whole run, no GPU work
 after the textures load). Seen twice: once with native compute (run
-`pr-01001011111`), once on the default path with `XCL_VK_SKIP_PIPE` (run
+`pr-01001011111`), once on the default path with `XEL_VK_SKIP_PIPE` (run
 `norays`; the same settings loaded fine the next time). Cause unknown.
 
 ### 7.x Builder dispatches counted in threads (2026-12-07)

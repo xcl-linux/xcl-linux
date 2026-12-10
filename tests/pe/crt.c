@@ -134,9 +134,9 @@ int main(int argc, char **argv) {
         printf("rmdir %d\n", _rmdir("crt_dir"));
     }
 
-    printf("env %s\n", getenv("XCL_TEST_VAR") ? getenv("XCL_TEST_VAR") : "(none)");
-    _putenv_s("XCL_SET_HERE", "yes");
-    printf("putenv %s\n", getenv("XCL_SET_HERE"));
+    printf("env %s\n", getenv("XEL_TEST_VAR") ? getenv("XEL_TEST_VAR") : "(none)");
+    _putenv_s("XEL_SET_HERE", "yes");
+    printf("putenv %s\n", getenv("XEL_SET_HERE"));
 
     {
         unsigned code = 0;

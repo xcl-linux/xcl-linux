@@ -1,6 +1,6 @@
-//! `XCL_CALL_TIMES=1`: how long the title's threads spend in each of our
+//! `XEL_CALL_TIMES=1`: how long the title's threads spend in each of our
 //! exports, counted and timed per call, and logged every few seconds as a
-//! table per frame (`XCL_CALL_TIMES_EVERY=<seconds>`, 5): the top imports
+//! table per frame (`XEL_CALL_TIMES_EVERY=<seconds>`, 5): the top imports
 //! by time on the presenting thread, then by time on all threads.
 //!
 //! Each import bound to one of our exports gets a thunk: it notes the
@@ -55,10 +55,10 @@ static OUTER: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static NAMES: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static USED: AtomicUsize = AtomicUsize::new(0);
 
-/// Whether imports are wrapped (`XCL_CALL_TIMES=1`).
+/// Whether imports are wrapped (`XEL_CALL_TIMES=1`).
 pub fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("XCL_CALL_TIMES").is_ok_and(|v| v.trim() == "1"))
+    *ON.get_or_init(|| std::env::var("XEL_CALL_TIMES").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// A new entry of the table, or `None` when it is full.
@@ -164,12 +164,12 @@ fn pop(stack: &mut Vec<Frame>, rsp: usize) -> Option<(Frame, bool)> {
 }
 
 fn lost(what: &str) -> ! {
-    eprintln!("xcl-linux: XCL_CALL_TIMES: {what}; the title cannot go on (run without XCL_CALL_TIMES)");
+    eprintln!("xel-linux: XEL_CALL_TIMES: {what}; the title cannot go on (run without XEL_CALL_TIMES)");
     std::process::abort();
 }
 
 /// Exports whose calls do not return the usual way, or that read the
-/// stack they are called from: never wrapped. `XCL_CALL_TIMES_SKIP` adds
+/// stack they are called from: never wrapped. `XEL_CALL_TIMES_SKIP` adds
 /// comma-separated names.
 pub fn unwrapped(name: &str) -> bool {
     const NAMES: &[&str] = &[
@@ -182,7 +182,7 @@ pub fn unwrapped(name: &str) -> bool {
     ];
     const PARTS: &[&str] = &["Fiber", "jmp", "Unwind", "CaptureContext", "StackBackTrace", "FrameHandler"];
     static EXTRA: OnceLock<Vec<String>> = OnceLock::new();
-    let extra = EXTRA.get_or_init(|| std::env::var("XCL_CALL_TIMES_SKIP").map(|v| v.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()).unwrap_or_default());
+    let extra = EXTRA.get_or_init(|| std::env::var("XEL_CALL_TIMES_SKIP").map(|v| v.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()).unwrap_or_default());
     NAMES.contains(&name) || PARTS.iter().any(|p| name.contains(p)) || extra.iter().any(|e| e == name)
 }
 
@@ -292,7 +292,7 @@ static PRESENTER: AtomicU64 = AtomicU64::new(0);
 /// for (the object's kind, whether it is an event a GPU fence sets) and who
 /// signalled it last (the title's thread, a GPU fence, file I/O...), on the
 /// presenting thread and on all: what the title's frame waits for. Only
-/// with `XCL_CALL_TIMES=1` (a lock and a hash per wait).
+/// with `XEL_CALL_TIMES=1` (a lock and a hash per wait).
 pub mod waits {
     use super::{MAIN, PRESENTER, Relaxed};
     use crate::handles::Source;
@@ -366,13 +366,13 @@ pub mod waits {
     }
 }
 
-/// At each present: every `XCL_CALL_TIMES_EVERY` seconds, the table's
+/// At each present: every `XEL_CALL_TIMES_EVERY` seconds, the table's
 /// lines (for the caller to log), else none.
 pub fn presented() -> Vec<String> {
     static FRAMES: AtomicU64 = AtomicU64::new(0);
     static SINCE: Mutex<Option<Instant>> = Mutex::new(None);
     static EVERY: OnceLock<u64> = OnceLock::new();
-    let every = *EVERY.get_or_init(|| std::env::var("XCL_CALL_TIMES_EVERY").ok().and_then(|v| v.trim().parse().ok()).filter(|&s| s > 0).unwrap_or(5));
+    let every = *EVERY.get_or_init(|| std::env::var("XEL_CALL_TIMES_EVERY").ok().and_then(|v| v.trim().parse().ok()).filter(|&s| s > 0).unwrap_or(5));
     this_thread_presents();
     let frames = FRAMES.fetch_add(1, Relaxed) + 1;
     let mut since = SINCE.lock().unwrap_or_else(|e| e.into_inner());
@@ -547,7 +547,7 @@ mod tests {
             t.elapsed().as_nanos() as f64 / n as f64
         };
         let (d, w) = (time(direct), time(thunk));
-        eprintln!("XCL_CALL_TIMES: a direct call {d:.1} ns, a wrapped one {w:.1} ns: {:.1} ns more a call", w - d);
+        eprintln!("XEL_CALL_TIMES: a direct call {d:.1} ns, a wrapped one {w:.1} ns: {:.1} ns more a call", w - d);
         assert!(w - d < 2_000.0, "a wrapped call costs {:.0} ns more", w - d);
     }
 }

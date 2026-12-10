@@ -155,8 +155,8 @@ impl Shader {
     pub(crate) fn host(&self) -> Option<&Arc<xl_shader::emit::HostShader>> {
         self.vk_host
             .get_or_init(|| {
-                // `XCL_SHADER_SAVE=<dir>`: each shader as the title gave it, by the hash logs name.
-                if let Some(dir) = std::env::var_os("XCL_SHADER_SAVE") {
+                // `XEL_SHADER_SAVE=<dir>`: each shader as the title gave it, by the hash logs name.
+                if let Some(dir) = std::env::var_os("XEL_SHADER_SAVE") {
                     let dir = std::path::PathBuf::from(dir);
                     let _ = std::fs::create_dir_all(&dir);
                     let _ = std::fs::write(dir.join(format!("{}.{}.cdxil", self.hash, self.stage)), &self.container);
@@ -205,7 +205,7 @@ static BUILT: std::sync::Condvar = std::sync::Condvar::new();
 /// title until its watchdog ended it. A draw whose pipeline is not made
 /// yet is left out; a caller that cannot leave its work out (a dispatch:
 /// titles wait for what compute writes) waits up to `wait` for it.
-/// `XCL_VK_PIPES=sync` makes them on first use instead, as before.
+/// `XEL_VK_PIPES=sync` makes them on first use instead, as before.
 #[cfg(not(windows))]
 pub(crate) fn vk_pipe(this: This, targets: Option<&crate::vk::pipes::Targets>, wait: std::time::Duration) -> Option<Arc<crate::vk::pipes::Pipe>> {
     let p = pipeline(this);
@@ -245,7 +245,7 @@ pub(crate) fn vk_pipe(this: This, targets: Option<&crate::vk::pipes::Targets>, w
 #[cfg(not(windows))]
 fn sync_builds() -> bool {
     static SYNC: OnceLock<bool> = OnceLock::new();
-    *SYNC.get_or_init(|| std::env::var("XCL_VK_PIPES").is_ok_and(|v| v == "sync"))
+    *SYNC.get_or_init(|| std::env::var("XEL_VK_PIPES").is_ok_and(|v| v == "sync"))
 }
 
 /// Pipelines being built or waiting for a builder (diagnostics).
@@ -265,7 +265,7 @@ fn build_later(this: This, targets: Option<crate::vk::pipes::Targets>) {
         for i in 0..n {
             let rx = rx.clone();
             std::thread::Builder::new()
-                .name(format!("xcl-pipes-{i}"))
+                .name(format!("xel-pipes-{i}"))
                 .spawn(move || {
                     loop {
                         let Ok((this, targets)) = rx.lock().unwrap_or_else(|e| e.into_inner()).recv() else { return };
@@ -353,7 +353,7 @@ pub(crate) mod used {
         static USED: OnceLock<Mutex<Used>> = OnceLock::new();
         USED.get_or_init(|| {
             let mut u = Used { by_key: HashMap::new(), seen: HashSet::new() };
-            if std::env::var("XCL_VK_PREBUILD").is_ok_and(|v| v == "0") {
+            if std::env::var("XEL_VK_PREBUILD").is_ok_and(|v| v == "0") {
                 return Mutex::new(u);
             }
             if let Some(text) = crate::shader_cache::used_file().and_then(|f| std::fs::read_to_string(f).ok()) {
@@ -691,7 +691,7 @@ pub(crate) fn is_builder(this: This) -> bool {
 }
 
 /// At a dispatch of a builder pipeline (Vulkan backend): whether it runs.
-/// Off unless `XCL_BVH_BUILDER=1`, as VIctoria's `VICTORY_BVH_BUILDER`:
+/// Off unless `XEL_BVH_BUILDER=1`, as VIctoria's `VICTORY_BVH_BUILDER`:
 /// its stages store by address into title memory, and run as they are they
 /// wrote float bounds (+inf/-inf, half floats) over the title's objects
 /// once the world streamed in (crashes at about frame 1450, runs 21-36).
@@ -715,7 +715,7 @@ pub(crate) fn is_builder(this: This) -> bool {
 #[cfg(not(windows))]
 pub(crate) fn builder_runs() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var_os("XCL_BVH_BUILDER").is_some_and(|v| v == "1")) {
+    if !*ON.get_or_init(|| std::env::var_os("XEL_BVH_BUILDER").is_some_and(|v| v == "1")) {
         return false;
     }
     let frame = crate::queue::frames_now();
@@ -1207,7 +1207,7 @@ fn hand_out(
     if builder {
         static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-        tracing::info!(n, hash = %shaders[0].hash, "a pipeline of the ray-tracing structure builder (off unless XCL_BVH_BUILDER=1)");
+        tracing::info!(n, hash = %shaders[0].hash, "a pipeline of the ray-tracing structure builder (off unless XEL_BVH_BUILDER=1)");
     }
     #[cfg(windows)]
     make::early(
@@ -1326,7 +1326,7 @@ pub(crate) extern "win64" fn create_graphics(
     let fixed = {
         let mut bytes = [0u8; 664];
         let ok = crate::host::read_into((desc as *const GraphicsHead).cast(), &mut bytes);
-        if ok && std::env::var_os("XCL_VK_PIPES").is_some() {
+        if ok && std::env::var_os("XEL_VK_PIPES").is_some() {
             let words: Vec<String> = bytes.chunks(8).map(|c| format!("{:x}", u64::from_le_bytes(c.try_into().unwrap_or_default()))).collect();
             tracing::info!("vulkan: a PC graphics description (u64s): {}", words.join(" "));
         }

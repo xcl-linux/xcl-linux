@@ -180,12 +180,12 @@ const SLAB_CHUNK: usize = 4 << 20;
 static SLABS: std::sync::Mutex<Vec<(Vec<usize>, usize, usize)>> = std::sync::Mutex::new(Vec::new());
 
 /// Small allocations come from the host's heap (outside the shared space)
-/// only with `XCL_XMEM_SMALL_HOST=1`: the GPU cannot reach them there, and
+/// only with `XEL_XMEM_SMALL_HOST=1`: the GPU cannot reach them there, and
 /// the title hands some to the GPU (the ray-tracing builder's build
 /// records: the header init read zeros, no structure ever reset).
 fn small_on_host() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("XCL_XMEM_SMALL_HOST").is_ok_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var("XEL_XMEM_SMALL_HOST").is_ok_and(|v| v == "1"))
 }
 
 /// A block of `class` bytes (a power of two, at most [`SLAB_CHUNK`]) in

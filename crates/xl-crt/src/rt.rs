@@ -112,8 +112,8 @@ pub extern "win64" fn _invalid_parameter_noinfo_noreturn() -> ! {
 }
 
 pub extern "win64" fn _invoke_watson(_e: usize, _f: usize, _file: usize, _line: u32, _r: usize) -> ! {
-    eprintln!("xcl-linux: the title passed an invalid parameter to the C runtime (STATUS_INVALID_CRUNTIME_PARAMETER)");
-    if std::env::var_os("XCL_CRT_BACKTRACE").is_some() {
+    eprintln!("xel-linux: the title passed an invalid parameter to the C runtime (STATUS_INVALID_CRUNTIME_PARAMETER)");
+    if std::env::var_os("XEL_CRT_BACKTRACE").is_some() {
         eprintln!("{}", std::backtrace::Backtrace::force_capture());
     }
     xl_nt::k32::process::flush_and_exit(0xC000_0417u32 as i32)

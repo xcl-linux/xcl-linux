@@ -218,14 +218,14 @@ pub extern "win64" fn FlushProcessWriteBuffers() {
 pub unsafe extern "win64" fn RaiseFailFastException(rec: *const u32, _ctx: usize, _flags: u32) -> ! {
     // SAFETY: the title's optional EXCEPTION_RECORD.
     let code = if rec.is_null() { 0xC000_0602 } else { unsafe { *rec } };
-    eprintln!("xcl-linux: the title failed fast (code {code:08x})");
+    eprintln!("xel-linux: the title failed fast (code {code:08x})");
     super::process::flush_and_exit(code as i32)
 }
 
 // --- Processors ---------------------------------------------------------------------------
 
 pub fn cpu_count() -> usize {
-    std::env::var("XCL_CPUS").ok().and_then(|v| v.parse().ok()).unwrap_or_else(|| {
+    std::env::var("XEL_CPUS").ok().and_then(|v| v.parse().ok()).unwrap_or_else(|| {
         std::thread::available_parallelism().map_or(8, |n| n.get())
     })
 }
@@ -510,8 +510,8 @@ fn log_key(what: String) {
     static SEEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
     let mut s = SEEN.lock().unwrap();
     if !s.contains(&what) {
-        if std::env::var_os("XCL_LOG_REGISTRY").is_some() {
-            eprintln!("xcl-linux: registry: {what}");
+        if std::env::var_os("XEL_LOG_REGISTRY").is_some() {
+            eprintln!("xel-linux: registry: {what}");
         }
         s.push(what);
     }

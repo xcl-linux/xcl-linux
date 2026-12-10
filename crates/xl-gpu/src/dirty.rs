@@ -105,8 +105,8 @@ struct Kernel {
 fn kernel() -> Result<&'static Kernel, &'static str> {
     static K: OnceLock<Result<Kernel, String>> = OnceLock::new();
     K.get_or_init(|| {
-        if std::env::var("XCL_DIRTY").is_ok_and(|v| v == "0") {
-            return Err("turned off (XCL_DIRTY=0)".into());
+        if std::env::var("XEL_DIRTY").is_ok_and(|v| v == "0") {
+            return Err("turned off (XEL_DIRTY=0)".into());
         }
         // SAFETY: plain system calls; the descriptor is ours.
         unsafe {
@@ -480,16 +480,16 @@ static PENDING_CHANGED: std::sync::Condvar = std::sync::Condvar::new();
 /// [`poll`] on a thread of ours, so the title's thread goes on (its
 /// present: ~25 ms a frame of scans of texture memory in the world
 /// scene); [`settle`] waits for it before what it finds is used.
-/// `XCL_VK_POLL_BEHIND=0`: [`poll`] here and now.
+/// `XEL_VK_POLL_BEHIND=0`: [`poll`] here and now.
 pub(crate) fn poll_later() {
-    static BEHIND: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("XCL_VK_POLL_BEHIND").map_or(true, |v| v.trim() != "0"));
+    static BEHIND: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("XEL_VK_POLL_BEHIND").map_or(true, |v| v.trim() != "0"));
     if !*BEHIND {
         return poll();
     }
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
         std::thread::Builder::new()
-            .name("xcl-poll".into())
+            .name("xel-poll".into())
             .spawn(|| loop {
                 {
                     let mut p = PENDING.lock().unwrap_or_else(|e| e.into_inner());

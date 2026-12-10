@@ -1,8 +1,8 @@
 //! The title's one window, on SDL3: created when the title creates its
 //! window, and the surface the GPU side presents to. Without a display (or
-//! with `XCL_HEADLESS`) there is no window and nothing fails.
+//! with `XEL_HEADLESS`) there is no window and nothing fails.
 //!
-//! SDL lives on a thread of its own ("xcl-window", [`threaded`]): it starts
+//! SDL lives on a thread of its own ("xel-window", [`threaded`]): it starts
 //! SDL, makes and shows the window, and pumps its events all the time, as
 //! VIctoria's host window has its own message loop. Each event goes to the
 //! listener ([`on_event`], GameInput) the moment it comes, and is kept for
@@ -54,11 +54,11 @@ fn error() -> String {
 }
 
 /// Whether SDL has a thread of its own that pumps events all the time
-/// (`XCL_INPUT_THREAD`, on; `0`: events are pumped only when the title
+/// (`XEL_INPUT_THREAD`, on; `0`: events are pumped only when the title
 /// pumps its messages, as before).
 pub fn threaded() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| parse_switch(std::env::var("XCL_INPUT_THREAD").ok().as_deref()))
+    *ON.get_or_init(|| parse_switch(std::env::var("XEL_INPUT_THREAD").ok().as_deref()))
 }
 
 /// A switch that is on unless set to `0`.
@@ -131,7 +131,7 @@ fn start_sdl() -> bool {
 /// then on; whether SDL started.
 fn start_thread() -> bool {
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
-    let spawned = std::thread::Builder::new().name("xcl-window".into()).spawn(move || {
+    let spawned = std::thread::Builder::new().name("xel-window".into()).spawn(move || {
         let ok = start_sdl();
         if ok {
             let _ = THREAD.set(std::thread::current().id());
@@ -153,7 +153,7 @@ fn start_thread() -> bool {
 /// The window's thread: runs jobs, keeps the window title, and takes each
 /// event as it comes (SDL wakes the wait at once for one).
 fn serve() {
-    tracing::info!("window events pumped on a thread of their own (XCL_INPUT_THREAD=0: by the title)");
+    tracing::info!("window events pumped on a thread of their own (XEL_INPUT_THREAD=0: by the title)");
     loop {
         let jobs = std::mem::take(&mut *JOBS.lock().unwrap_or_else(|e| e.into_inner()));
         for job in jobs {
@@ -202,7 +202,7 @@ fn keep(queue: &mut Vec<Event>, ev: Event) {
     queue.push(ev);
 }
 
-/// Whether the mouse looks around (`XCL_MOUSE_LOOK`, on; `0`: the mouse
+/// Whether the mouse looks around (`XEL_MOUSE_LOOK`, on; `0`: the mouse
 /// is left alone and its motion and buttons go nowhere, as before). While
 /// the window has focus the mouse is captured: SDL's relative mode hides
 /// the cursor, keeps it in the window and gives raw motion. Losing focus
@@ -210,7 +210,7 @@ fn keep(queue: &mut Vec<Event>, ev: Event) {
 /// not passed on).
 pub fn mouse_look() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| parse_switch(std::env::var("XCL_MOUSE_LOOK").ok().as_deref()))
+    *ON.get_or_init(|| parse_switch(std::env::var("XEL_MOUSE_LOOK").ok().as_deref()))
 }
 
 /// The mouse is captured ([`mouse_look`]).
@@ -231,7 +231,7 @@ fn set_captured(on: bool) {
     let ok = unsafe { sdl::SDL_SetWindowRelativeMouseMode(win, on) };
     if ok {
         CAPTURED.store(on, Ordering::Relaxed);
-        tracing::info!(captured = on, "mouse look (XCL_MOUSE_LOOK=0: off)");
+        tracing::info!(captured = on, "mouse look (XEL_MOUSE_LOOK=0: off)");
     } else {
         once_warn(&format!("mouse not captured: {}", error()));
     }
@@ -291,19 +291,19 @@ pub fn init() -> bool {
     if let Some(ok) = *init {
         return ok;
     }
-    let ok = std::env::var_os("XCL_HEADLESS").is_none() && if threaded() { start_thread() } else { start_sdl() };
+    let ok = std::env::var_os("XEL_HEADLESS").is_none() && if threaded() { start_thread() } else { start_sdl() };
     *init = Some(ok);
     ok
 }
 
 /// `width` x `height` scaled down (keeping its shape) to fit the usable
-/// area of the primary display, or to `XCL_WINDOW_MAX=WxH`.
+/// area of the primary display, or to `XEL_WINDOW_MAX=WxH`.
 fn fitted(width: u32, height: u32) -> (u32, u32) {
     let mut area = sdl::SDL_Rect { x: 0, y: 0, w: 0, h: 0 };
     // SAFETY: the primary display and our rectangle.
     let known = unsafe { sdl::SDL_GetDisplayUsableBounds(sdl::SDL_GetPrimaryDisplay(), &mut area) };
     let (mut aw, mut ah) = if known { (area.w as u32, area.h as u32) } else { (width, height) };
-    if let Some((w, h)) = std::env::var("XCL_WINDOW_MAX").ok().and_then(|v| {
+    if let Some((w, h)) = std::env::var("XEL_WINDOW_MAX").ok().and_then(|v| {
         let (w, h) = v.split_once(['x', 'X'])?;
         Some((w.trim().parse::<u32>().ok()?, h.trim().parse::<u32>().ok()?))
     }) {
@@ -446,7 +446,7 @@ pub fn frame_presented() {
         let fps = f64::from(s.frames) / span;
         let avg = span * 1000.0 / f64::from(s.frames);
         tracing::info!(target: "fps", "fps {fps:.1}  avg {avg:.2} ms  worst {:.2} ms  frame {}", s.worst, s.total);
-        s.title = CString::new(format!("xcl-linux | {fps:.1} fps | avg {avg:.2} ms | worst {:.2} ms | frame {}", s.worst, s.total)).ok();
+        s.title = CString::new(format!("xel-linux | {fps:.1} fps | avg {avg:.2} ms | worst {:.2} ms | frame {}", s.worst, s.total)).ok();
         s.start = now;
         s.frames = 0;
         s.worst = 0.0;
@@ -617,7 +617,7 @@ mod tests {
     #[test]
     fn headless_means_no_window_and_no_failure() {
         // SAFETY: single-threaded test setup.
-        unsafe { std::env::set_var("XCL_HEADLESS", "1") };
+        unsafe { std::env::set_var("XEL_HEADLESS", "1") };
         assert!(!super::create("t", 640, 480));
         assert!(super::pump().is_empty());
         assert!(super::window().is_null());
@@ -689,9 +689,9 @@ unsafe impl Sync for AudioOut {}
 
 impl AudioOut {
     /// A stream of `channels` x `rate` samples, 32-bit float or 16-bit
-    /// integer. `None` without an audio device (or with `XCL_NO_AUDIO`).
+    /// integer. `None` without an audio device (or with `XEL_NO_AUDIO`).
     pub fn open(rate: u32, channels: u32, float: bool) -> Option<AudioOut> {
-        if std::env::var_os("XCL_NO_AUDIO").is_some() {
+        if std::env::var_os("XEL_NO_AUDIO").is_some() {
             return None;
         }
         static AUDIO: Mutex<Option<bool>> = Mutex::new(None);

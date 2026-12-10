@@ -1,4 +1,4 @@
-//! `xcl-linux warm <game folder>`: every shader container of a title
+//! `xel-linux warm <game folder>`: every shader container of a title
 //! translated into the shader cache a run reads (`xl_gpu::shader_cache`),
 //! so that no pipeline waits for a translation in the game. The corpus is
 //! found as `shaders` finds it; a container already in the cache costs a

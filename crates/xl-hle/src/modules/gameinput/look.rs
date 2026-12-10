@@ -12,13 +12,13 @@
 //!   less than 4 ms apart (one frame's subsystems) get the same stick.
 //! - No smoothing: a frame without motion is a centred stick. VIctoria's
 //!   blend (0.72 a frame) and one-frame decay come back with
-//!   `XCL_MOUSE_SMOOTH=1`.
+//!   `XEL_MOUSE_SMOOTH=1`.
 //! - Left button: right trigger (fire); right: left trigger (aim); middle:
 //!   right stick click. The wheel: keys 0x81 (up) and 0x82 (down) on the
 //!   keyboard device, held 55 ms, as VIctoria's native mode gives them.
 //!
 //! `VICTORY_MOUSE_SENS` and `VICTORY_MOUSE_INVERT_Y` as on Windows;
-//! `XCL_MOUSE_LOOK=0` turns all of it off.
+//! `XEL_MOUSE_LOOK=0` turns all of it off.
 
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{LazyLock, Mutex};
@@ -54,10 +54,10 @@ fn invert_y() -> bool {
     *INVERT
 }
 
-/// `XCL_MOUSE_SMOOTH=1`: VIctoria's blend and decay.
+/// `XEL_MOUSE_SMOOTH=1`: VIctoria's blend and decay.
 fn smoothing() -> bool {
     static ON: LazyLock<bool> =
-        LazyLock::new(|| std::env::var("XCL_MOUSE_SMOOTH").is_ok_and(|v| v.trim() == "1"));
+        LazyLock::new(|| std::env::var("XEL_MOUSE_SMOOTH").is_ok_and(|v| v.trim() == "1"));
     *ON
 }
 

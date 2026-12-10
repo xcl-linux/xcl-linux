@@ -7,7 +7,7 @@
 //! Jobs belong to a [`Group`]; [`wait`] returns once the group's jobs have
 //! all run, running queued jobs itself meanwhile (so nothing waits for a
 //! thread that is not there, and with no threads everything runs in the
-//! caller). `XCL_VK_WORKERS=<n>` sets the thread count (default 4, 0: none).
+//! caller). `XEL_VK_WORKERS=<n>` sets the thread count (default 4, 0: none).
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -56,15 +56,15 @@ static QUEUE: Queue = Queue { jobs: Mutex::new(VecDeque::new()), wake: Condvar::
 /// Threads to start by default.
 const THREADS: usize = 4;
 
-/// How many threads run jobs (`XCL_VK_WORKERS`), started at the first call.
+/// How many threads run jobs (`XEL_VK_WORKERS`), started at the first call.
 pub(crate) fn threads() -> usize {
     static N: OnceLock<usize> = OnceLock::new();
     *N.get_or_init(|| {
         let cores = std::thread::available_parallelism().map_or(1, usize::from);
-        let wanted = std::env::var("XCL_VK_WORKERS").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(THREADS.min(cores.saturating_sub(1))).min(32);
+        let wanted = std::env::var("XEL_VK_WORKERS").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(THREADS.min(cores.saturating_sub(1))).min(32);
         let mut started = 0;
         for k in 0..wanted {
-            if std::thread::Builder::new().name(format!("xcl-bytes-{k}")).spawn(work).is_ok() {
+            if std::thread::Builder::new().name(format!("xel-bytes-{k}")).spawn(work).is_ok() {
                 started += 1;
             }
         }

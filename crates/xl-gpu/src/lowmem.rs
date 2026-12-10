@@ -10,10 +10,10 @@
 //! `vk_memory::install`):
 //!
 //! - `MemAvailable` (and half of `SwapFree`) from `/proc/meminfo` is
-//!   compared with what the title and xcl-linux need; short of it, the
-//!   *low-memory mode* is on, with a warning (`XCL_LOW_MEMORY=1` forces it,
-//!   `XCL_LOW_MEMORY=0` keeps it off);
-//! - the pool gets a hard limit (`XCL_POOL_LIMIT_MB`, 0: none): RAM the
+//!   compared with what the title and xel-linux need; short of it, the
+//!   *low-memory mode* is on, with a warning (`XEL_LOW_MEMORY=1` forces it,
+//!   `XEL_LOW_MEMORY=0` keeps it off);
+//! - the pool gets a hard limit (`XEL_POOL_LIMIT_MB`, 0: none): RAM the
 //!   machine keeps free whatever happens. Past it, the title's allocation
 //!   fails (a crash with a message) instead of the machine locking up.
 //!   Always set: in the low-memory mode to what is available, else to all
@@ -21,12 +21,12 @@
 //! - pool chunks are smaller in the low-memory mode (256 MiB, not 1 GiB:
 //!   the last chunk's unused part is pinned too), and never over udmabuf's
 //!   `size_limit_mb` (64 by default: a 1 GiB chunk is refused there)
-//!   (`XCL_POOL_CHUNK_MB`);
+//!   (`XEL_POOL_CHUNK_MB`);
 //! - images keep 25 % of the card's memory, not 40 % (spilled images go to
-//!   system RAM) (`XCL_VK_IMAGE_MB` still overrides);
-//! - staging chunks kept for reuse: 64 MiB, not 256 (`XCL_VK_STAGING_KEEP_MB`);
+//!   system RAM) (`XEL_VK_IMAGE_MB` still overrides);
+//! - staging chunks kept for reuse: 64 MiB, not 256 (`XEL_VK_STAGING_KEEP_MB`);
 //! - descriptor heaps (about 330 MiB) go to the card's mappable memory
-//!   when it has a large BAR (`XCL_VK_HEAPS=card` forces, any other value
+//!   when it has a large BAR (`XEL_VK_HEAPS=card` forces, any other value
 //!   keeps them in system RAM).
 
 use std::sync::OnceLock;
@@ -34,7 +34,7 @@ use std::sync::OnceLock;
 const MIB: u64 = 1 << 20;
 const GIB: u64 = 1 << 30;
 
-/// What xcl-linux holds itself besides the title's memory (estimate:
+/// What xel-linux holds itself besides the title's memory (estimate:
 /// descriptor buffers 0.35 GiB, staging, the process's heap, the driver).
 const OURS: u64 = 3 * GIB / 2;
 /// What the desktop and the kernel keep (estimate).
@@ -81,7 +81,7 @@ pub struct Plan {
     /// Of the card's largest heap, for images.
     pub image_percent: u64,
     pub staging_keep: u64,
-    /// `None`: as `XCL_VK_HEAPS` says.
+    /// `None`: as `XEL_VK_HEAPS` says.
     pub heaps_on_card: Option<bool>,
     /// What was compared: available (with half the swap) against needed.
     pub available: u64,
@@ -109,7 +109,7 @@ pub fn plan(mem: &MemInfo, heaps: &Heaps, title: u64, udmabuf_limit_mb: Option<u
     let num = |name: &str| env(name).and_then(|v| v.trim().parse::<u64>().ok());
     let available = mem.available + mem.swap_free / 2;
     let needed = title + OURS + KEEP_FREE;
-    let low = match env("XCL_LOW_MEMORY").as_deref().map(str::trim) {
+    let low = match env("XEL_LOW_MEMORY").as_deref().map(str::trim) {
         Some("1") => true,
         Some("0") => false,
         _ => mem.total != 0 && available < needed,
@@ -121,11 +121,11 @@ pub fn plan(mem: &MemInfo, heaps: &Heaps, title: u64, udmabuf_limit_mb: Option<u
     } else {
         mem.total.saturating_sub(NEVER_PIN)
     };
-    let pool_limit = num("XCL_POOL_LIMIT_MB").map_or(auto_limit, |mb| mb * MIB);
-    let chunk = num("XCL_POOL_CHUNK_MB").map_or(if low { 256 * MIB } else { xl_nt::um::CHUNK as u64 }, |mb| mb * MIB);
+    let pool_limit = num("XEL_POOL_LIMIT_MB").map_or(auto_limit, |mb| mb * MIB);
+    let chunk = num("XEL_POOL_CHUNK_MB").map_or(if low { 256 * MIB } else { xl_nt::um::CHUNK as u64 }, |mb| mb * MIB);
     let chunk = chunk_under(chunk, udmabuf_limit_mb).clamp(64 << 10, xl_nt::um::CHUNK as u64) & !((64 << 10) - 1);
-    let staging_keep = num("XCL_VK_STAGING_KEEP_MB").map_or(if low { 64 * MIB } else { 256 * MIB }, |mb| mb * MIB);
-    let heaps_on_card = match env("XCL_VK_HEAPS") {
+    let staging_keep = num("XEL_VK_STAGING_KEEP_MB").map_or(if low { 64 * MIB } else { 256 * MIB }, |mb| mb * MIB);
+    let heaps_on_card = match env("XEL_VK_HEAPS") {
         Some(v) => Some(v == "card"),
         None if low && heaps.bar >= 2 * GIB => Some(true),
         None => None,
@@ -202,9 +202,9 @@ pub fn check(gpu: &xl_vk::Gpu) -> Plan {
         if plan.low {
             tracing::warn!(
                 "memory: LOW-MEMORY MODE: {} MiB available (with half the swap) and the title alone takes {} MiB of RAM that \
-                 cannot be swapped out (it is shared with the GPU), {} MiB with xcl-linux and the desktop. Budgets are smaller, \
+                 cannot be swapped out (it is shared with the GPU), {} MiB with xel-linux and the desktop. Budgets are smaller, \
                  and title memory stops at {} MiB: past that the title's allocations fail (it may crash) rather than the \
-                 machine locking up. Close other programs, or set XCL_POOL_LIMIT_MB / XCL_LOW_MEMORY=0 at your own risk.",
+                 machine locking up. Close other programs, or set XEL_POOL_LIMIT_MB / XEL_LOW_MEMORY=0 at your own risk.",
                 mb(plan.available),
                 mb(title),
                 mb(plan.needed),
@@ -274,17 +274,17 @@ mod tests {
         let m = MemInfo { total: 64 * GIB, available: 50 * GIB, swap_free: 0 };
         let h = Heaps { vram: 24 * GIB, bar: 24 * GIB };
         let env = |n: &str| match n {
-            "XCL_LOW_MEMORY" => Some("1".into()),
-            "XCL_POOL_LIMIT_MB" => Some("0".into()),
-            "XCL_POOL_CHUNK_MB" => Some("128".into()),
-            "XCL_VK_STAGING_KEEP_MB" => Some("32".into()),
-            "XCL_VK_HEAPS" => Some("host".into()),
+            "XEL_LOW_MEMORY" => Some("1".into()),
+            "XEL_POOL_LIMIT_MB" => Some("0".into()),
+            "XEL_POOL_CHUNK_MB" => Some("128".into()),
+            "XEL_VK_STAGING_KEEP_MB" => Some("32".into()),
+            "XEL_VK_HEAPS" => Some("host".into()),
             _ => None,
         };
         let p = plan(&m, &h, TITLE, None, &env);
         assert!(p.low, "forced");
         assert_eq!((p.pool_limit, p.chunk, p.staging_keep, p.heaps_on_card), (0, 128 * MIB, 32 * MIB, Some(false)));
-        let off = |n: &str| (n == "XCL_LOW_MEMORY").then(|| "0".to_string());
+        let off = |n: &str| (n == "XEL_LOW_MEMORY").then(|| "0".to_string());
         let small = parse_meminfo(MEMINFO_16).unwrap();
         let p = plan(&small, &h, TITLE, None, &off);
         assert!(!p.low, "kept off");

@@ -1113,7 +1113,7 @@ pub(crate) extern "win64" fn create_heap(
     // space, where the GPU reaches what is placed in it by address (our own
     // heap is outside it: a buffer placed there had a host address for a
     // GPU address, which shaders reading by address saw as zeros; the
-    // ray-tracing builder's build records). `XCL_HEAP_HOST=1`: our own.
+    // ray-tracing builder's build records). `XEL_HEAP_HOST=1`: our own.
     let memory = if xl_nt::space_heap::host() { Memory::new(info) } else { Memory::for_resource(info, desc.properties.kind) };
     let memory = match memory {
         Ok(memory) => memory,

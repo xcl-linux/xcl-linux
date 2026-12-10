@@ -135,7 +135,7 @@ const STUB_AREA: usize = 4 << 20;
 extern "win64" fn missing_called(index: usize) -> ! {
     let name = MISSING.lock().map(|m| m.names.get(index).cloned()).ok().flatten();
     eprintln!(
-        "xcl-linux: the title called {}, which is not implemented",
+        "xel-linux: the title called {}, which is not implemented",
         name.as_deref().unwrap_or("an unknown import")
     );
     crate::k32::process::flush_and_exit(0xC000_0139u32 as i32);
@@ -178,20 +178,20 @@ pub fn missing_stub(dll: &str, sym: &ImportSymbol) -> usize {
     at
 }
 
-/// Imports traced by `XCL_TRACE` (comma-separated parts of `dll!name`,
+/// Imports traced by `XEL_TRACE` (comma-separated parts of `dll!name`,
 /// or `*`): a thunk that prints the call, then jumps to the function.
 static TRACED: Mutex<(Vec<String>, usize, usize)> = Mutex::new((Vec::new(), 0, 0));
 const TRACE_SIZE: usize = 160;
 
 extern "win64" fn traced_call(index: usize, rcx: usize, rdx: usize, ret: usize) {
     let name = TRACED.lock().map(|t| t.0.get(index).cloned()).ok().flatten().unwrap_or_default();
-    eprintln!("xcl-trace [{}] {name}({rcx:#x}, {rdx:#x}) from {}", crate::thread::current_tid(), crate::except::where_is(ret as u64));
+    eprintln!("xel-trace [{}] {name}({rcx:#x}, {rdx:#x}) from {}", crate::thread::current_tid(), crate::except::where_is(ret as u64));
 }
 
 fn trace_wanted(dll: &str, name: &str) -> bool {
     static WANT: OnceLock<Vec<String>> = OnceLock::new();
     let want = WANT.get_or_init(|| {
-        std::env::var("XCL_TRACE").map(|v| v.split(',').map(|p| p.trim().to_ascii_lowercase()).filter(|p| !p.is_empty()).collect()).unwrap_or_default()
+        std::env::var("XEL_TRACE").map(|v| v.split(',').map(|p| p.trim().to_ascii_lowercase()).filter(|p| !p.is_empty()).collect()).unwrap_or_default()
     });
     if want.is_empty() {
         return false;
@@ -266,7 +266,7 @@ pub fn bind(dll: &str, sym: &ImportSymbol, folder: &Path) -> Option<usize> {
             return Some(trace_stub(dll, &sym.to_string(), a));
         }
         let m = marked(sym, a);
-        // `XCL_CALL_TIMES=1`: timed (not the runtime's copies marks wraps).
+        // `XEL_CALL_TIMES=1`: timed (not the runtime's copies marks wraps).
         let name = sym.to_string();
         if m == a && crate::calltimes::on() && !crate::calltimes::unwrapped(&name) {
             return Some(crate::calltimes::wrap(&name, a));

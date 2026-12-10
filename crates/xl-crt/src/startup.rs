@@ -626,7 +626,7 @@ pub extern "win64" fn raise(sig: i32) -> i32 {
     match h {
         0 => {
             if matches!(sig, 2 | 4 | 8 | 11 | 15 | SIGABRT) {
-                eprintln!("xcl-linux: the title raised signal {sig}");
+                eprintln!("xel-linux: the title raised signal {sig}");
                 xl_nt::k32::process::flush_and_exit(3);
             }
             0
@@ -643,7 +643,7 @@ pub extern "win64" fn raise(sig: i32) -> i32 {
 
 pub extern "win64" fn abort() -> ! {
     raise(SIGABRT);
-    eprintln!("xcl-linux: abort() was called");
+    eprintln!("xel-linux: abort() was called");
     xl_nt::k32::process::flush_and_exit(3)
 }
 
@@ -664,7 +664,7 @@ pub extern "win64" fn terminate() -> ! {
         let f: extern "win64" fn() = unsafe { std::mem::transmute(h) };
         f();
     }
-    eprintln!("xcl-linux: terminate() was called (an exception nobody caught, or noexcept broken)");
+    eprintln!("xel-linux: terminate() was called (an exception nobody caught, or noexcept broken)");
     abort()
 }
 

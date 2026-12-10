@@ -5,11 +5,11 @@ use std::process::{Command, Output};
 
 fn run(name: &str) -> Output {
     let exe = xl_testpe::path(name);
-    Command::new(env!("CARGO_BIN_EXE_xcl-linux"))
+    Command::new(env!("CARGO_BIN_EXE_xel-linux"))
         .arg("run")
         .arg(exe)
         .output()
-        .expect("xcl-linux runs")
+        .expect("xel-linux runs")
 }
 
 fn stdout(o: &Output) -> String {
@@ -98,12 +98,12 @@ fn the_c_runtime_from_ucrtbase_behaves_like_windows() {
     let exe = xl_testpe::path("crt");
     let data = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("crt-data");
     let _ = std::fs::remove_dir_all(&data);
-    let o = Command::new(env!("CARGO_BIN_EXE_xcl-linux"))
+    let o = Command::new(env!("CARGO_BIN_EXE_xel-linux"))
         .args(["run", exe, "one", "two words"])
-        .env("XCL_DATA", &data)
-        .env("XCL_TEST_VAR", "value")
+        .env("XEL_DATA", &data)
+        .env("XEL_TEST_VAR", "value")
         .output()
-        .expect("xcl-linux runs");
+        .expect("xel-linux runs");
     assert_eq!(
         stdout(&o),
         "locale C\n\
@@ -148,12 +148,12 @@ fn the_c_runtime_from_ucrtbase_behaves_like_windows() {
     assert!(!pkg.join("crt_test.txt").exists() && !pkg.join("crt_dir").exists());
 }
 
-/// C++ on a title's own runtime DLLs (`XCL_SAMPLE_GAME`: a game folder with
+/// C++ on a title's own runtime DLLs (`XEL_SAMPLE_GAME`: a game folder with
 /// vcruntime140.dll and msvcp140.dll); does nothing without one.
 #[test]
 fn cxx_on_the_titles_own_runtime_dlls() {
-    let Some(game) = std::env::var_os("XCL_SAMPLE_GAME") else {
-        eprintln!("SKIPPED cxx_on_the_titles_own_runtime_dlls: XCL_SAMPLE_GAME is not set");
+    let Some(game) = std::env::var_os("XEL_SAMPLE_GAME") else {
+        eprintln!("SKIPPED cxx_on_the_titles_own_runtime_dlls: XEL_SAMPLE_GAME is not set");
         return;
     };
     let game = std::path::PathBuf::from(game);
@@ -165,12 +165,12 @@ fn cxx_on_the_titles_own_runtime_dlls() {
     for dll in ["vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll"] {
         std::fs::copy(game.join(dll), dir.join(dll)).unwrap_or_else(|e| panic!("{dll}: {e}"));
     }
-    let o = Command::new(env!("CARGO_BIN_EXE_xcl-linux"))
+    let o = Command::new(env!("CARGO_BIN_EXE_xel-linux"))
         .arg("run")
         .arg(&exe)
-        .env("XCL_DATA", dir.join("data"))
+        .env("XEL_DATA", dir.join("data"))
         .output()
-        .expect("xcl-linux runs");
+        .expect("xel-linux runs");
     assert_eq!(
         stdout(&o),
         "hello 42 2.5\n>abc123 7 4\n998001 a3\ncaught from msvcp alive 0\nout_of_range\nthreads 280000\n\

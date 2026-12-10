@@ -9,7 +9,14 @@
 use std::path::{Component, Path, PathBuf};
 
 /// Marker file at the root of the source tree.
-pub(crate) const ROOT_MARKER: &str = ".xcl-linux-root";
+pub(crate) const ROOT_MARKER: &str = ".xel-linux-root";
+/// The marker before the project was renamed (xcl-linux), still honoured
+/// in older clones.
+const OLD_ROOT_MARKER: &str = ".xcl-linux-root";
+
+fn has_marker(dir: &Path) -> bool {
+    dir.join(ROOT_MARKER).is_file() || dir.join(OLD_ROOT_MARKER).is_file()
+}
 
 /// The one git-ignored folder of a source tree that may hold game-derived data.
 pub(crate) const LOCAL_DIR: &str = "local";
@@ -46,7 +53,7 @@ pub fn ensure_outside_repo(path: &Path) -> Result<(), PolicyError> {
     let resolved = resolve(path)?;
 
     if let Ok(root) = std::fs::canonicalize(compiled_workspace_root())
-        && root.join(ROOT_MARKER).is_file()
+        && has_marker(&root)
         && resolved.starts_with(&root)
         && !resolved.starts_with(root.join(LOCAL_DIR))
     {
@@ -57,7 +64,7 @@ pub fn ensure_outside_repo(path: &Path) -> Result<(), PolicyError> {
     }
 
     for ancestor in resolved.ancestors() {
-        if ancestor.join(ROOT_MARKER).is_file() && !resolved.starts_with(ancestor.join(LOCAL_DIR)) {
+        if has_marker(ancestor) && !resolved.starts_with(ancestor.join(LOCAL_DIR)) {
             return Err(PolicyError::InsideRepo {
                 path: path.to_path_buf(),
                 root: ancestor.to_path_buf(),

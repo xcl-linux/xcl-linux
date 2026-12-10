@@ -1,5 +1,5 @@
 //! Where the submitting thread's time goes, per frame: the breakdown the
-//! first performance runs read (`XCL_VK_TIMING=0` turns the line off).
+//! first performance runs read (`XEL_VK_TIMING=0` turns the line off).
 //! Each second a line `vulkan time per frame (ms): ...` is logged.
 
 use std::sync::Mutex;
@@ -57,7 +57,7 @@ pub(crate) enum Spot {
     HandOff,
     /// Textures copied back into title memory at a present
     /// (`images::write_back`: a GPU round trip, or with
-    /// `XCL_VK_TEXBACK_ASYNC` on, the copies recorded and submitted).
+    /// `XEL_VK_TEXBACK_ASYNC` on, the copies recorded and submitted).
     WriteBack,
     /// Of the present: the swapchain image acquired.
     Acquire,
@@ -94,7 +94,7 @@ static BY_THREAD: Mutex<Vec<(u64, u64, u64)>> = Mutex::new(Vec::new());
 
 /// One of the title's calls into us (`ExecuteCommandLists`, `PresentX`),
 /// timed until dropped: [`TITLE_CALLS`], the thread's share, and the
-/// entry `name` of `XCL_CALL_TIMES`' table.
+/// entry `name` of `XEL_CALL_TIMES`' table.
 pub(crate) struct TitleCall {
     began: Instant,
     outer: bool,
@@ -203,14 +203,14 @@ pub(crate) fn fence_wait(d: Duration) {
     FENCE_WAIT_COUNT.fetch_add(1, Relaxed);
 }
 
-/// `XCL_VK_TIMELINE=<frame>[:<frames>]`: what the title's threads and ours
+/// `XEL_VK_TIMELINE=<frame>[:<frames>]`: what the title's threads and ours
 /// did in those frames (3), with the time of each event, logged when they
 /// are over: where a frame's time goes between the title's submits, our
 /// recording, and the GPU reaching the title's fences.
 fn timeline_wanted() -> Option<(u64, u64)> {
     static W: std::sync::OnceLock<Option<(u64, u64)>> = std::sync::OnceLock::new();
     *W.get_or_init(|| {
-        let v = std::env::var("XCL_VK_TIMELINE").ok()?;
+        let v = std::env::var("XEL_VK_TIMELINE").ok()?;
         let (f, n) = v.split_once(':').unwrap_or((&v, "3"));
         Some((f.trim().parse().ok()?, n.trim().parse().ok()?))
     })
@@ -400,11 +400,11 @@ fn parts_line(frames: u64) -> String {
     )
 }
 
-/// `XCL_VK_COUNTS=1`: events of the replay counted by where they happened
+/// `XEL_VK_COUNTS=1`: events of the replay counted by where they happened
 /// (passes ended, barriers, passes begun), logged each second per frame.
 pub(crate) fn counts_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("XCL_VK_COUNTS").is_ok_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var("XEL_VK_COUNTS").is_ok_and(|v| v == "1"))
 }
 
 static COUNTS: std::sync::Mutex<Option<std::collections::HashMap<(&'static str, u32), u64>>> = std::sync::Mutex::new(None);
@@ -448,7 +448,7 @@ pub(crate) fn frame() {
     static LAST: Mutex<Option<(Instant, u64)>> = Mutex::new(None);
     timeline_frame();
     static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *OFF.get_or_init(|| std::env::var("XCL_VK_TIMING").is_ok_and(|v| v == "0")) {
+    if *OFF.get_or_init(|| std::env::var("XEL_VK_TIMING").is_ok_and(|v| v == "0")) {
         return;
     }
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());

@@ -41,14 +41,14 @@ pub extern "win64" fn DecodePointer(p: usize) -> usize {
 }
 
 pub unsafe extern "win64" fn OutputDebugStringA(s: *const u8) {
-    if std::env::var_os("XCL_DEBUG_STRINGS").is_some() {
+    if std::env::var_os("XEL_DEBUG_STRINGS").is_some() {
         // SAFETY: the title's string.
         eprintln!("[debug] {}", unsafe { super::astr(s) }.trim_end());
     }
 }
 
 pub unsafe extern "win64" fn OutputDebugStringW(s: *const u16) {
-    if std::env::var_os("XCL_DEBUG_STRINGS").is_some() {
+    if std::env::var_os("XEL_DEBUG_STRINGS").is_some() {
         // SAFETY: the title's string.
         eprintln!("[debug] {}", unsafe { super::wstr(s) }.trim_end());
     }

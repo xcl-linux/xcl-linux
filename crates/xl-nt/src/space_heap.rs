@@ -11,7 +11,7 @@
 //! such a block from one of the host's heap (blocks given out before, or by
 //! code that calls libc itself), which the callers hand back to libc.
 //!
-//! `XCL_HEAP_HOST=1`: the host's heap, as before.
+//! `XEL_HEAP_HOST=1`: the host's heap, as before.
 
 use std::sync::Mutex;
 
@@ -31,10 +31,10 @@ const READ_WRITE: u32 = 4;
 /// Per class `1 << k`: free slots, and the rest of the current chunk.
 static CLASSES: Mutex<Vec<(Vec<usize>, usize, usize)>> = Mutex::new(Vec::new());
 
-/// Whether blocks come from the host's heap instead (`XCL_HEAP_HOST=1`).
+/// Whether blocks come from the host's heap instead (`XEL_HEAP_HOST=1`).
 pub fn host() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("XCL_HEAP_HOST").is_ok_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var("XEL_HEAP_HOST").is_ok_and(|v| v == "1"))
 }
 
 fn reserve(len: usize) -> usize {

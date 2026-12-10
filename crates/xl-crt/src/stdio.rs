@@ -1463,12 +1463,12 @@ pub unsafe extern "win64" fn __stdio_common_vsprintf(opts: u64, buf: *mut u8, co
     unsafe { put_sprintf(opts, buf, count, &out) }
 }
 
-/// `XCL_LOG_PRINTF`: every string the title formats goes to stderr too
+/// `XEL_LOG_PRINTF`: every string the title formats goes to stderr too
 /// (titles format their diagnostics before deciding where they go).
 fn log_printf(s: &str) {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *ON.get_or_init(|| std::env::var_os("XCL_LOG_PRINTF").is_some()) {
-        eprintln!("xcl-printf: {}", s.trim_end());
+    if *ON.get_or_init(|| std::env::var_os("XEL_LOG_PRINTF").is_some()) {
+        eprintln!("xel-printf: {}", s.trim_end());
     }
 }
 

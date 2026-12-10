@@ -36,17 +36,17 @@ enum Work {
     Present(Box<dyn FnOnce() + Send>),
 }
 
-/// Whether every submission goes into the lane (`XCL_VK_DEFER=1`; off:
+/// Whether every submission goes into the lane (`XEL_VK_DEFER=1`; off:
 /// only those cut at a wait). Off by default: the title waits for its own
 /// fences each frame, so it barely ran ahead (16-17 fps against 15.5 in
-/// the world, run *-xcl-lane) and loading took twice as long): the title's thread only hands its lists over, and
+/// the world, run *-xel-lane) and loading took twice as long): the title's thread only hands its lists over, and
 /// ours translates and submits them while the title makes its next frame.
 pub(crate) fn deferring() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("XCL_VK_DEFER").is_ok_and(|v| v.trim() == "1"))
+    *ON.get_or_init(|| std::env::var("XEL_VK_DEFER").is_ok_and(|v| v.trim() == "1"))
 }
 
-/// `XCL_VK_HAND_OFF=1` (an experiment, off by default): a submission made
+/// `XEL_VK_HAND_OFF=1` (an experiment, off by default): a submission made
 /// while the lane's thread runs a job goes into the lane, as with
 /// [`deferring`], instead of waiting on the title's thread for the
 /// recorder the lane holds (`record::RUNNER`; the lane's thread records
@@ -55,13 +55,13 @@ pub(crate) fn deferring() -> bool {
 /// there yet aside), so a frame shows what it showed before.
 pub(crate) fn hand_off() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("XCL_VK_HAND_OFF").is_ok_and(|v| v.trim() == "1"))
+    *ON.get_or_init(|| std::env::var("XEL_VK_HAND_OFF").is_ok_and(|v| v.trim() == "1"))
 }
 
-/// Presents the title may be ahead of ours by (`XCL_VK_LATENCY`, 1-4; 2).
+/// Presents the title may be ahead of ours by (`XEL_VK_LATENCY`, 1-4; 2).
 fn latency() -> u64 {
     static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *N.get_or_init(|| std::env::var("XCL_VK_LATENCY").ok().and_then(|v| v.trim().parse().ok()).filter(|n| (1..=4).contains(n)).unwrap_or(2))
+    *N.get_or_init(|| std::env::var("XEL_VK_LATENCY").ok().and_then(|v| v.trim().parse().ok()).filter(|n| (1..=4).contains(n)).unwrap_or(2))
 }
 
 /// Presents in the lane not yet run.
@@ -251,7 +251,7 @@ pub(crate) fn drain() {
 fn start(gpu: &'static Gpu) {
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
-        std::thread::Builder::new().name("xcl-lane".into()).spawn(move || serve(gpu)).expect("the lane's thread");
+        std::thread::Builder::new().name("xel-lane".into()).spawn(move || serve(gpu)).expect("the lane's thread");
     });
 }
 

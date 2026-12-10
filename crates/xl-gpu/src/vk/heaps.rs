@@ -239,49 +239,49 @@ const SWEEP: u32 = 64;
 /// mark told of (VIctoria's audit).
 const AUDIT: u32 = 8192;
 
-/// [`AUDIT`], or `XCL_DESC_AUDIT=<slots>` (diagnostics: a whole heap's
+/// [`AUDIT`], or `XEL_DESC_AUDIT=<slots>` (diagnostics: a whole heap's
 /// count reads it all at each sync).
 fn audit() -> u32 {
     static N: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *N.get_or_init(|| std::env::var("XCL_DESC_AUDIT").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(AUDIT).max(1))
+    *N.get_or_init(|| std::env::var("XEL_DESC_AUDIT").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(AUDIT).max(1))
 }
 
-/// `XCL_DESC_PAGES=1`: a marked heap's pages are watched too, once a frame
+/// `XEL_DESC_PAGES=1`: a marked heap's pages are watched too, once a frame
 /// (off by default: ~16.7 -> 13 fps in the intro, and it did not change
 /// the black skin of 2026-12-09; unmarked writes are then found by the
 /// audit alone).
 fn marked_pages() -> bool {
-    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("XCL_DESC_PAGES").is_ok_and(|v| v == "1"));
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("XEL_DESC_PAGES").is_ok_and(|v| v == "1"));
     *ON
 }
 
-/// `XCL_DESC_CATCH=1`: slots found changed with no mark have their
+/// `XEL_DESC_CATCH=1`: slots found changed with no mark have their
 /// writer caught ([`xl_nt::marks::catch_writer`]).
 fn missed_wanted() -> bool {
-    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("XCL_DESC_CATCH").is_ok_and(|v| v == "1"));
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("XEL_DESC_CATCH").is_ok_and(|v| v == "1"));
     *ON
 }
 
 /// How many changed slots' views are looked up together, the view table
 /// locked once for them: a lock a slot (some 40,000 to 90,000 slot writes
 /// a frame) was a third of a slot write's time, more while the title's
-/// threads make views. `XCL_VK_VIEW_BATCH=<n>` (1: one by one, as before).
+/// threads make views. `XEL_VK_VIEW_BATCH=<n>` (1: one by one, as before).
 fn view_batch() -> usize {
     static N: OnceLock<usize> = OnceLock::new();
-    *N.get_or_init(|| std::env::var("XCL_VK_VIEW_BATCH").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(256).clamp(1, 4096))
+    *N.get_or_init(|| std::env::var("XEL_VK_VIEW_BATCH").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(256).clamp(1, 4096))
 }
 
 /// Slots of marked heaps found changed by the audit alone (a writer not
 /// hooked), since the start.
 /// Whether the marked heap's slots are mirrored ahead of the submission
 /// that syncs it, while nothing is being recorded ([`presync`]).
-/// `XCL_VK_PRESYNC=1` turns it on. Off by default: it took 9 ms a frame
+/// `XEL_VK_PRESYNC=1` turns it on. Off by default: it took 9 ms a frame
 /// out of the syncs in the cutscenes (21,000 slots a frame), and the frame
 /// rate stayed the same (14.0 and 14.2 fps against 13.8 and 14.4, runs
 /// fps-r3-*): the GPU's own time bounds those frames, not the recording.
 pub(crate) fn presync_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("XCL_VK_PRESYNC").is_ok_and(|v| v.trim() == "1"))
+    *ON.get_or_init(|| std::env::var("XEL_VK_PRESYNC").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// Mirrors the slots marked so far of the heap whose slots are marked
@@ -304,11 +304,11 @@ pub(crate) fn presync(gpu: &Gpu) -> u32 {
     m.sync_marked(gpu)
 }
 
-/// `XCL_VK_SLOT_LETGO=0`: a slot keeps showing a superseded image until
+/// `XEL_VK_SLOT_LETGO=0`: a slot keeps showing a superseded image until
 /// the title writes the slot again, as before.
 fn slot_letgo_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("XCL_VK_SLOT_LETGO").is_ok_and(|v| v.trim() == "1"))
+    *ON.get_or_init(|| std::env::var("XEL_VK_SLOT_LETGO").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// What a pass of [`let_go_stale_slots`] let go of and looked at.
@@ -481,8 +481,8 @@ enum Fast {
     Check,
 }
 
-/// `XCL_VK_SLOT_FAST`: `0` [`Fast::Off`], `check` [`Fast::Check`], else
-/// [`Fast::On`]. With `XCL_CONTROL=<dir>`, a file `<dir>/fastslots`
+/// `XEL_VK_SLOT_FAST`: `0` [`Fast::Off`], `check` [`Fast::Check`], else
+/// [`Fast::On`]. With `XEL_CONTROL=<dir>`, a file `<dir>/fastslots`
 /// (`0`, `1` or `check`) overrides it while it is there, read again a few
 /// times a second (to compare both ways in one run).
 ///
@@ -503,8 +503,8 @@ fn slot_fast() -> Fast {
     static ENV: OnceLock<Fast> = OnceLock::new();
     static DIR: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
     static LIVE: Mutex<Option<(std::time::Instant, Option<Fast>)>> = Mutex::new(None);
-    let env = *ENV.get_or_init(|| std::env::var("XCL_VK_SLOT_FAST").map_or(Fast::On, |v| parse(&v)));
-    let Some(dir) = DIR.get_or_init(|| std::env::var_os("XCL_CONTROL").map(|d| std::path::Path::new(&d).join("fastslots"))) else {
+    let env = *ENV.get_or_init(|| std::env::var("XEL_VK_SLOT_FAST").map_or(Fast::On, |v| parse(&v)));
+    let Some(dir) = DIR.get_or_init(|| std::env::var_os("XEL_CONTROL").map(|d| std::path::Path::new(&d).join("fastslots"))) else {
         return env;
     };
     let mut g = LIVE.lock().unwrap_or_else(|e| e.into_inner());
@@ -634,7 +634,7 @@ struct Later {
     holds: Vec<(u32, Option<Arc<super::images::Image>>)>,
 }
 
-/// `XCL_VK_SLOT_PUTS=0`: each slot write puts its descriptors into the
+/// `XEL_VK_SLOT_PUTS=0`: each slot write puts its descriptors into the
 /// heap's buffer at once, as before. Else a batch's ([`view_batch`]) go in
 /// together at its end, after every look-up, and the images held change
 /// after that.
@@ -646,7 +646,7 @@ struct Later {
 /// puts and the next slot's, ~30 without (`slot_write_cost`).
 fn puts_later() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("XCL_VK_SLOT_PUTS").map_or(true, |v| v.trim() != "0"))
+    *ON.get_or_init(|| std::env::var("XEL_VK_SLOT_PUTS").map_or(true, |v| v.trim() != "0"))
 }
 
 impl Sink {
@@ -718,7 +718,7 @@ struct Made {
     before: HashMap<u64, Finished, std::hash::BuildHasherDefault<Mix>>,
     /// Whether the title's memory was on the device when they were made.
     spaced: bool,
-    /// Keys let go of (only with `XCL_VK_COUNTS`).
+    /// Keys let go of (only with `XEL_VK_COUNTS`).
     gone: std::collections::HashSet<u64>,
     /// Which records it keeps (said when its generations turn), and how
     /// many times they turned.
@@ -729,7 +729,7 @@ struct Made {
 /// Entries of each of [`Made`]'s generations.
 const MADE: usize = 1 << 16;
 
-/// `XCL_VK_MADE_SPLIT=0`: constant buffer views' records share one
+/// `XEL_VK_MADE_SPLIT=0`: constant buffer views' records share one
 /// [`Made`] with the rest, as before. Else they have their own: the title
 /// makes views of new constant addresses every frame (10,000-25,000 slot
 /// writes made anew a frame in the play runs of 2026-12-10, "get
@@ -739,7 +739,7 @@ const MADE: usize = 1 << 16;
 /// and loads that come with them).
 fn split_made() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("XCL_VK_MADE_SPLIT").map_or(true, |v| v.trim() != "0"))
+    *ON.get_or_init(|| std::env::var("XEL_VK_MADE_SPLIT").map_or(true, |v| v.trim() != "0"))
 }
 
 /// Whether `words` are a constant buffer view's record (its kind in the
@@ -769,7 +769,7 @@ impl Made {
         self.now.get_mut(&key)
     }
 
-    /// Whether `key` was let go of before (counted, `XCL_VK_COUNTS`).
+    /// Whether `key` was let go of before (counted, `XEL_VK_COUNTS`).
     fn seen(&mut self, key: u64) -> bool {
         self.gone.contains(&key)
     }
@@ -779,7 +779,7 @@ impl Made {
             super::timing::counted("made: generation turned", 0);
             self.turns += 1;
             if self.turns.is_power_of_two() {
-                tracing::info!(records = self.kind, turns = self.turns, frame = crate::queue::frames_now(), "vulkan: records made before: a generation turned (XCL_VK_MADE_SPLIT=0: constants with the rest)");
+                tracing::info!(records = self.kind, turns = self.turns, frame = crate::queue::frames_now(), "vulkan: records made before: a generation turned (XEL_VK_MADE_SPLIT=0: constants with the rest)");
             }
             if super::timing::counts_on() {
                 self.gone.extend(self.before.keys().copied());
@@ -879,7 +879,7 @@ impl VkHeap {
             // A marked heap is still watched, once a frame (not before every
             // submission): the title writes some slots by code no mark is
             // in (inlined copies), which the audit alone found seconds late
-            // (`XCL_DESC_PAGES=1`).
+            // (`XEL_DESC_PAGES=1`).
             tracked: if marked {
                 if marked_pages() { crate::dirty::watch(heap.start, u64::from(count) * heap.step()) } else { None }
             } else {
@@ -1261,7 +1261,7 @@ impl VkHeap {
                     } else {
                         out[sets::SRV_TEXEL_HEAP as usize] = Some(Data::Buffer(at, range, format));
                     }
-                } else if *DUMMY.get_or_init(|| std::env::var_os("XCL_VK_DUMMY").is_some()) {
+                } else if *DUMMY.get_or_init(|| std::env::var_os("XEL_VK_DUMMY").is_some()) {
                     let d = dummy(gpu);
                     out[sets::SRV_IMAGE_HEAP as usize] = Some(Data::Image(d, vk::ImageLayout::GENERAL));
                 } else if let Some((view, unordered, image)) = super::timing::part(super::timing::Part::TextureView, || super::record::texture_view(gpu, v)) {
@@ -1274,7 +1274,7 @@ impl VkHeap {
             }
             None => {}
         }
-        if let Some(null) = NULL.get_or_init(|| std::env::var("XCL_VK_NULL").ok()) {
+        if let Some(null) = NULL.get_or_init(|| std::env::var("XEL_VK_NULL").ok()) {
             for (name, set) in [("cbv", sets::CBV_HEAP), ("srv", sets::SRV_IMAGE_HEAP), ("uav", sets::UAV_IMAGE_HEAP), ("ssbo", sets::SSBO_HEAP)] {
                 if null.contains(name) {
                     out[set as usize] = None;
@@ -2272,7 +2272,7 @@ mod tests {
 
     /// A slot let go of keeps its record in the shadow: the audit and the
     /// sweep (slots nothing told of) leave it null, and the title writing
-    /// it again (told) shows it again. With `XCL_VK_SLOT_STALE=0` the
+    /// it again (told) shows it again. With `XEL_VK_SLOT_STALE=0` the
     /// shadow is spoiled, as before, and the audit mirrors it again.
     #[test]
     fn a_slot_let_go_of_stays_null_until_the_title_writes_it() {
@@ -2543,20 +2543,20 @@ mod tests {
         for (what, records) in [("textures", &textures), ("constants", &constants), ("mixed", &mixed)] {
             let ways = [Fast::Off, Fast::On];
             for (fast, ns) in ways.iter().zip(slot_write_ns(gpu, records, slots, rounds, &ways)) {
-                eprintln!("slot_write_cost: {what}, {fast:?}: {ns:.0} ns per slot write ({slots} slots x {rounds} rounds, XCL_VK_SLOT_PUTS {})", u8::from(puts_later()));
+                eprintln!("slot_write_cost: {what}, {fast:?}: {ns:.0} ns per slot write ({slots} slots x {rounds} rounds, XEL_VK_SLOT_PUTS {})", u8::from(puts_later()));
             }
         }
     }
 }
 
 
-/// Whether descriptor heaps lie in the card's own memory (`XCL_VK_HEAPS`:
+/// Whether descriptor heaps lie in the card's own memory (`XEL_VK_HEAPS`:
 /// `card` or `system`): shaders load a descriptor from them at every use
 /// of a view, which from the PC's memory comes over the bus. We only
 /// write them.
 pub(crate) fn on_card() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    // `XCL_VK_HEAPS=card`, or the low-memory mode with a large BAR
+    // `XEL_VK_HEAPS=card`, or the low-memory mode with a large BAR
     // (`crate::lowmem`): the buffers (about 330 MiB) out of system RAM.
-    *ON.get_or_init(|| crate::lowmem::current().heaps_on_card.unwrap_or_else(|| std::env::var("XCL_VK_HEAPS").is_ok_and(|v| v == "card")))
+    *ON.get_or_init(|| crate::lowmem::current().heaps_on_card.unwrap_or_else(|| std::env::var("XEL_VK_HEAPS").is_ok_and(|v| v == "card")))
 }
