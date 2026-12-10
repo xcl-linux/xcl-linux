@@ -4987,6 +4987,9 @@ pub(crate) mod tests {
         if !super::super::texahead::on() {
             return xl_vk::skip_test(name, "textures ahead off");
         }
+        // Alone on the textures prepared ahead (another test drops what is
+        // not taken).
+        let _one = super::super::heaps::tests::hold_ahead();
         let _serial = crate::streamed::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         crate::streamed::tests::reset();
         crate::streamed::tests::set_active(true);

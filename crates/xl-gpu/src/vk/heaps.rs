@@ -2453,8 +2453,15 @@ fn dummy(gpu: &Gpu) -> vk::ImageView {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// [`AHEAD`] for the tests of other modules that prepare textures
+    /// ahead: the prepared ones are one table, which a test here empties
+    /// (`textures_prepared_and_not_taken_go` drops what is not taken).
+    pub(crate) fn hold_ahead() -> std::sync::MutexGuard<'static, ()> {
+        AHEAD.lock().unwrap_or_else(|e| e.into_inner())
+    }
 
     #[test]
     fn an_access_by_address_in_the_last_bytes_of_a_page_stays_in_the_zero_buffer() {

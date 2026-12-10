@@ -26,9 +26,10 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 /// `XEL_VIEW_EVENTS` (on unless `0`).
 pub(crate) fn on() -> bool {
-    // Tests of other modules make views they never show: off there.
+    // Tests of other modules make views they never show: off there, and
+    // on only for the thread of a test here that turns it on.
     #[cfg(test)]
-    return tests::ON.load(Relaxed);
+    return tests::ON.get();
     #[cfg(not(test))]
     {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -92,8 +93,12 @@ pub(crate) fn line(frames: u64) -> String {
 mod tests {
     use super::*;
 
-    /// [`on`] in tests: only this module's turn it on.
-    pub(super) static ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    thread_local! {
+        /// [`on`] in tests: only this module's turn it on, for their own
+        /// thread (on for all, the views other tests make in the meantime
+        /// were offered, into the one table of textures prepared ahead).
+        pub(super) static ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
 
     #[test]
     fn a_views_address_is_words_ten_and_eleven() {
@@ -114,7 +119,10 @@ mod tests {
         if !crate::vk::texahead::on() {
             return xl_vk::skip_test(name, "textures ahead off");
         }
-        ON.store(true, Relaxed);
+        // Alone on the textures prepared ahead (another test drops what is
+        // not taken).
+        let _one = crate::vk::heaps::tests::hold_ahead();
+        ON.set(true);
         // SAFETY: a fresh private mapping of our own, never unmapped.
         let at = unsafe { libc::mmap(std::ptr::null_mut(), 64 << 10, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0) } as u64;
         assert_ne!(at, libc::MAP_FAILED as u64);
@@ -134,7 +142,7 @@ mod tests {
         let before = COUNTS[VIEWS].load(Relaxed);
         placed_view(&words, &view);
         assert_eq!(COUNTS[VIEWS].load(Relaxed), before);
-        ON.store(false, Relaxed);
+        ON.set(false);
     }
 
     /// Memory taken away or shown again from other pages ends the final
