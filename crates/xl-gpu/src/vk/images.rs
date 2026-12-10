@@ -2486,7 +2486,14 @@ pub(crate) fn write_back(gpu: &Gpu) {
     }
     static SCAN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if *SCAN.get_or_init(|| std::env::var("XCL_VK_TEXBACK_SCAN").map_or(true, |v| v.trim() != "0")) {
-        for (image, va, desc) in all_due(kinds) {
+        let due = all_due(kinds);
+        if texback_batch() && due.len() > 1 {
+            if let Err(e) = write_back_all(gpu, &due) {
+                super::once("texback batch", format_args!("textures were not copied back: {e:#}"));
+            }
+            return;
+        }
+        for (image, va, desc) in due {
             if let Err(e) = write_back_one(gpu, &image, va, &desc) {
                 super::once(&format!("texback {}", desc.format()), format_args!("a texture was not copied back: {e:#}"));
             }
@@ -2515,6 +2522,74 @@ fn all_due(kinds: &[(u32, u32, u32)]) -> Vec<(Arc<Image>, u64, ResourceDesc)> {
         out.extend(m.values().filter_map(|i| due(i, kinds).map(|(va, desc)| (i.clone(), va, desc))));
     }
     out
+}
+
+/// `XCL_VK_TEXBACK_BATCH=0`: each texture of a present copied back in a
+/// GPU round trip of its own (two waits for everything submitted before:
+/// the uploads ahead, then the copy), as before. Otherwise all of them
+/// in one.
+fn texback_batch() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("XCL_VK_TEXBACK_BATCH").map_or(true, |v| v.trim() != "0"))
+}
+
+/// What [`write_back_one`] copies of `image`: its layout, the first mip's
+/// rows and bytes, and the copy out of the image.
+fn texback_shape(image: &Image, desc: &ResourceDesc) -> Option<(xl_formats::texture::Texture, usize, usize, vk::BufferImageCopy)> {
+    let texture = crate::resource::texture_layout(desc)?;
+    let plane = texture.planes.first()?;
+    let layout = &plane.layout;
+    let n = layout.desc.element_bytes as usize;
+    let m = layout.mips.first()?;
+    let row = m.width as usize * n;
+    let bytes = row * m.height as usize;
+    let block = layout.desc.block.max(1);
+    let copy = vk::BufferImageCopy::default()
+        .buffer_row_length(m.width * block)
+        .buffer_image_height(m.height * block)
+        .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1))
+        .image_extent(vk::Extent3D { width: (m.width * block).min(image.extent.width), height: (m.height * block).min(image.extent.height), depth: 1 });
+    Some((texture, row, bytes, copy))
+}
+
+/// [`write_back_one`] for each of `due`, in one GPU round trip: the
+/// uploads ahead flushed once, every copy in one submission.
+fn write_back_all(gpu: &Gpu, due: &[(Arc<Image>, u64, ResourceDesc)]) -> Result<()> {
+    super::record::flush_ahead(gpu)?;
+    let mut work = Vec::new();
+    for (image, va, desc) in due {
+        let Some((texture, row, bytes, copy)) = texback_shape(image, desc) else { continue };
+        let host = gpu.host_buffer(bytes as u64, vk::BufferUsageFlags::TRANSFER_DST)?;
+        work.push((image, *va, texture, row, bytes, copy, host));
+    }
+    if work.is_empty() {
+        return Ok(());
+    }
+    let ran = gpu.run_once(|cb| {
+        super::record::full_barrier(gpu, cb);
+        for (image, _, _, _, _, copy, host) in &work {
+            // SAFETY: recording a copy out of our image, in GENERAL layout.
+            unsafe { gpu.device.cmd_copy_image_to_buffer(cb, image.image, vk::ImageLayout::GENERAL, host.buffer, &[*copy]) };
+        }
+        super::record::full_barrier(gpu, cb);
+    });
+    for (_, va, texture, row, bytes, _, host) in work {
+        if ran.is_ok()
+            && let Some(plane) = texture.planes.first()
+        {
+            let layout = &plane.layout;
+            let mut tiled = vec![0u8; layout.size as usize];
+            let at = va + plane.offset;
+            read_title(at, &mut tiled);
+            // SAFETY: the mapping holds `bytes`.
+            let linear = unsafe { std::slice::from_raw_parts(host.ptr, bytes) };
+            if layout.tile(&mut tiled, 0, 0, linear, row, bytes).is_ok() {
+                crate::host::write_from(at as *mut u8, &tiled);
+            }
+        }
+        host.destroy(gpu);
+    }
+    ran
 }
 
 fn write_back_one(gpu: &Gpu, image: &Image, va: u64, desc: &ResourceDesc) -> Result<()> {
@@ -2859,6 +2934,62 @@ mod tests {
         assert_eq!(mine(all_due(&kinds)), [placed.source.expect("its memory").0]);
         assert!(mine(all_due(&kinds)).is_empty(), "nothing written since");
         let_go_placed(at);
+    }
+
+    /// Textures copied back in one round trip ([`write_back_all`]) leave
+    /// title memory as copied back one at a time ([`write_back_one`]).
+    #[test]
+    fn textures_copied_back_together_are_as_copied_back_alone() {
+        let name = "textures_copied_back_together_are_as_copied_back_alone";
+        let gpu = match xl_vk::gpu() {
+            Ok(g) => g,
+            Err(e) => return xl_vk::skip_test(name, e),
+        };
+        if !crate::vk_memory::install() {
+            return xl_vk::skip_test(name, "no space");
+        }
+        use xl_nt::um::{self, GRANULE, SPACE};
+        let mut w = [0u32; 14];
+        // 2D, 64x64, one mip, R32G32_FLOAT (as texback's 64x64f16).
+        w[0] = 3;
+        w[4] = 64;
+        w[6] = 64;
+        w[7] = 1 | 1 << 16;
+        w[8] = 16;
+        w[9] = 1;
+        let desc = crate::resource::ResourceDesc::from_words(&w);
+        let size = crate::resource::texture_layout(&desc).expect("a layout").planes[0].layout.size as usize;
+        let room = size.next_multiple_of(4096);
+        let bytes = (6 * room).next_multiple_of(GRANULE);
+        let va = um::reserve(0, bytes, GRANULE, um::HIGH, SPACE.1, 0x04, um::Kind::Private).unwrap() as u64;
+        assert!(um::commit(va as usize, bytes, 0x04));
+        let images: Vec<Arc<Image>> = (0..3).map(|i| Arc::new(make(gpu, &desc, va + (i * room) as u64).expect("an image"))).collect();
+        let dv = &gpu.device;
+        let range = |a| vk::ImageSubresourceRange::default().aspect_mask(a).level_count(1).layer_count(1);
+        // Their layouts set first (`make` records that ahead).
+        super::super::record::flush_ahead(gpu).expect("ahead");
+        gpu.run_once(|cb| unsafe {
+            for (i, x) in images.iter().enumerate() {
+                let v = 0.5 + i as f32;
+                dv.cmd_clear_color_image(cb, x.image, vk::ImageLayout::GENERAL, &vk::ClearColorValue { float32: [v, -v, 0.0, 0.0] }, &[range(vk::ImageAspectFlags::COLOR)]);
+            }
+            super::super::record::full_barrier(gpu, cb);
+        })
+        .expect("a run");
+        // One at a time into the first three rooms, together into the others.
+        for (i, x) in images.iter().enumerate() {
+            write_back_one(gpu, x, va + (i * room) as u64, &desc).expect("copied back");
+        }
+        let due: Vec<(Arc<Image>, u64, ResourceDesc)> = images.iter().enumerate().map(|(i, x)| (x.clone(), va + ((3 + i) * room) as u64, desc)).collect();
+        write_back_all(gpu, &due).expect("copied back together");
+        // SAFETY: committed title memory.
+        let mem = |i: usize| unsafe { std::slice::from_raw_parts((va as usize + i * room) as *const u8, size).to_vec() };
+        for i in 0..3 {
+            let one = mem(i);
+            assert!(one.iter().any(|&b| b != 0), "image {i} was copied back");
+            assert_eq!(one, mem(3 + i), "image {i}: together as alone");
+        }
+        assert_ne!(mem(0), mem(1), "each image its own");
     }
 
     /// A present's eviction asked for on our thread runs, once for those

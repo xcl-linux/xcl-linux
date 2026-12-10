@@ -8,6 +8,7 @@
 #![allow(non_snake_case)]
 
 pub mod abi;
+pub mod calltimes;
 pub mod except;
 pub mod exports;
 pub mod handles;

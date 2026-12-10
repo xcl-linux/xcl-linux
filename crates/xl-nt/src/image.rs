@@ -265,7 +265,13 @@ pub fn bind(dll: &str, sym: &ImportSymbol, folder: &Path) -> Option<usize> {
         if trace_wanted(dll, &sym.to_string()) {
             return Some(trace_stub(dll, &sym.to_string(), a));
         }
-        return Some(marked(sym, a));
+        let m = marked(sym, a);
+        // `XCL_CALL_TIMES=1`: timed (not the runtime's copies marks wraps).
+        let name = sym.to_string();
+        if m == a && crate::calltimes::on() && !crate::calltimes::unwrapped(&name) {
+            return Some(crate::calltimes::wrap(&name, a));
+        }
+        return Some(m);
     }
     if crate::exports::has_family(dll) {
         return None;

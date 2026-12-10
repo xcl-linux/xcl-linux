@@ -3420,7 +3420,7 @@ fn presync_wait(wait: std::time::Duration, changed: u32) -> std::time::Duration 
 fn run_some(gpu: &Gpu, lists: &[&Recording], from: (usize, usize)) -> Result<Part> {
     super::timing::event("recording a submission begins: lists, from", lists.len() as u64, from.0 as u64);
     presync_start();
-    let mut guard = RUNNER.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = super::timing::spotted(super::timing::Spot::RecorderLock, || RUNNER.lock().unwrap_or_else(|e| e.into_inner()));
     if guard.is_none() {
         *guard = Some(runner(gpu)?);
     }
