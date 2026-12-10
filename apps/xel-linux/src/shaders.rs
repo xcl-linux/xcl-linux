@@ -56,6 +56,14 @@ pub struct Args {
     /// repository.
     #[arg(long)]
     save: Option<PathBuf>,
+    /// Translate as the Vulkan runtime does: view indices clamped to its
+    /// heaps' null slot, and with `--slot-index`, views picked through its
+    /// heaps' tables of slot indices (`XEL_VK_SLOT_INDEX`).
+    #[arg(long)]
+    vulkan_heaps: bool,
+    /// See `--vulkan-heaps`.
+    #[arg(long)]
+    slot_index: bool,
 }
 
 /// A container in a file: as is, or packed in an SGD5 record.
@@ -182,6 +190,12 @@ pub fn run(args: Args) -> Result<()> {
     }
     emit::set_host_max_wave(args.max_wave);
     emit::set_host_rdna(args.rdna);
+    if args.vulkan_heaps || args.slot_index {
+        // As `xl_gpu`'s Vulkan heaps: the null slot last, the table's view
+        // before it.
+        emit::set_view_heap_limit(emit::VIEW_SLOTS_MAX - 1);
+        emit::set_slot_index(if args.slot_index { emit::VIEW_SLOTS_MAX - 2 } else { 0 });
+    }
     let r = Run {
         args: &args,
         opts: Options {

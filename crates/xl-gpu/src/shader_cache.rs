@@ -173,6 +173,13 @@ fn build() -> [u8; 32] {
         hash.update(b"patched");
         hash.update(patch.as_bytes());
     }
+    // View picks through the heaps' tables of slot indices: only when on, so
+    // that the translations made without them stay valid.
+    let slot_index = xl_shader::emit::slot_index();
+    if slot_index != 0 {
+        hash.update(b"slot index table v1");
+        hash.update(&slot_index.to_le_bytes());
+    }
     let records = xl_shader::emit::records();
     if records != 0 {
         hash.update(b"records");
@@ -198,6 +205,8 @@ fn setup() {
     // Heap indices clamp to the null slot (as `vk_memory::install` does).
     #[cfg(not(windows))]
     xl_shader::emit::set_view_heap_limit(crate::vk::heaps::NULL_SLOT);
+    #[cfg(not(windows))]
+    xl_shader::emit::set_slot_index(crate::vk::heaps::slot_index_setting());
 }
 
 /// The translator itself; a panic in it is a failure of this shader only.
