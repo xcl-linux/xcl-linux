@@ -1,0 +1,30 @@
+[package]
+name = "xcl-linux"
+description = "Runs Xbox Series (GDK) titles natively on Linux."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+xl-core.workspace = true
+xl-pe.workspace = true
+xl-nt.workspace = true
+xl-crt.workspace = true
+xl-hle.workspace = true
+xl-net.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+xl-shader.workspace = true
+xl-spirv.workspace = true
+walkdir.workspace = true
+memchr.workspace = true
+zlib-rs.workspace = true
+blake3.workspace = true
+
+[dev-dependencies]
+xl-testpe.workspace = true
+
+[lints]
+workspace = true

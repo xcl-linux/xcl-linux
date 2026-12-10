@@ -1,0 +1,32 @@
+[package]
+name = "xl-gpu"
+description = "D3D12.X: the console's graphics objects and command streams, on Vulkan."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+blake3.workspace = true
+zlib-rs.workspace = true
+tracing.workspace = true
+anyhow.workspace = true
+xl-core.workspace = true
+xl-formats.workspace = true
+xl-cache.workspace = true
+xl-shader.workspace = true
+xl-nt.workspace = true
+xl-vk.workspace = true
+xl-window.workspace = true
+xl-spirv.workspace = true
+libc = "0.2"
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[features]
+diagnostics = []
+
+[lints]
+workspace = true

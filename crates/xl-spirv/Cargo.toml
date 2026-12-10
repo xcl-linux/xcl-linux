@@ -1,0 +1,16 @@
+[package]
+name = "xl-spirv"
+description = "DXIL to SPIR-V through the vendored dxil-spirv (MIT), with vkd3d-proton's option set."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+build = "build.rs"
+links = "dxil-spirv"
+
+[dev-dependencies]
+xl-shader.workspace = true
+
+[lints]
+workspace = true

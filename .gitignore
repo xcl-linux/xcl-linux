@@ -1,0 +1,8 @@
+/target
+/local
+/deps
+/.claude
+*.log
+# GPU snapshot dumps written by the live-control `snap` request
+/s[0-9]*-*.bin
+/s[0-9]*-*.ppm

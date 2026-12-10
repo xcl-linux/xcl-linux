@@ -1,0 +1,58 @@
+// Indirect execution's arguments, bounded before the GPU reads them (as
+// VIctoria's indirect.rs): the title's records are copied into ours, those
+// past the count zeroed, and any record asking for more than a device can
+// run zeroed (a pass we drop or translate wrongly leaves garbage there, and
+// four billion vertices or a dispatch past the limits hangs the GPU).
+// Compiled with: glslc --target-env=vulkan1.3 -O clamp.comp -o clamp.spv
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(local_size_x = 64) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer Words {
+    uint w[];
+};
+
+layout(push_constant) uniform Push {
+    uint64_t src;    // the title's first record
+    uint64_t dst;    // ours: the records, `words` dwords each
+    uint64_t count;  // the title's count (0: `max` records)
+    uint max;        // records at most
+    uint stride;     // bytes between the title's records (a multiple of 4)
+    uint words;      // dwords of an argument: 3 dispatch or mesh, 4 draw, 5 indexed draw
+    uint kind;       // 0 draw, 1 indexed draw, 2 dispatch, 3 mesh dispatch
+    uint groups;     // the most groups along any dimension
+} p;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= p.max) {
+        return;
+    }
+    uint n = p.max;
+    if (p.count != 0) {
+        n = min(Words(p.count).w[0], p.max);
+    }
+    Words src = Words(p.src + uint64_t(i) * uint64_t(p.stride));
+    Words dst = Words(p.dst + uint64_t(i) * uint64_t(p.words * 4));
+    uint v[5] = uint[5](0, 0, 0, 0, 0);
+    if (i < n) {
+        for (uint k = 0; k < p.words; k++) {
+            v[k] = src.w[k];
+        }
+        bool bad = false;
+        if (p.kind >= 2) {
+            bad = v[0] > p.groups || v[1] > p.groups || v[2] > p.groups;
+        } else {
+            // vertices or indices, then instances
+            bad = v[0] > (1u << 26) || v[1] > (1u << 20);
+        }
+        if (bad) {
+            v = uint[5](0, 0, 0, 0, 0);
+        }
+    }
+    for (uint k = 0; k < p.words; k++) {
+        dst.w[k] = v[k];
+    }
+}

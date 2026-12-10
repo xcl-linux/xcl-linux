@@ -1,0 +1,30 @@
+[package]
+name = "xl-hle"
+description = "The console API surface a title imports (xgameruntime, xmem, audio, input, ...)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+xl-core.workspace = true
+xl-pe.workspace = true
+xl-nt.workspace = true
+xl-formats.workspace = true
+xl-gpu.workspace = true
+xl-vk.workspace = true
+xl-window.workspace = true
+opus-pure.workspace = true
+zlib-rs.workspace = true
+tracing.workspace = true
+libc = "0.2"
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+diagnostics = []

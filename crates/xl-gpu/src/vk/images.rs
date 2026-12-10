@@ -1,0 +1,2977 @@
+//! Textures as Vulkan images.
+//!
+//! A texture resource of the title gets a `VkImage` of its own memory on
+//! first use, kept in `GENERAL` layout. Render targets and what shaders
+//! write live only there. What the title wrote into the texture's console
+//! memory (tiled the console's way) is not brought in yet: such a texture
+//! reads as zero until the detiling pass exists.
+//!
+//! Textures are found by resource object, and textures placed in title
+//! memory with no object (views of placed memory) by address and shape.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use anyhow::{Result, anyhow, bail};
+use xl_vk::Gpu;
+use xl_vk::ash::vk;
+
+use crate::object::This;
+use crate::resource::ResourceDesc;
+
+pub(crate) struct Image {
+    pub image: vk::Image,
+    /// Where its memory is ([`image_memory`]); given back with it.
+    place: Place,
+    pub format: vk::Format,
+    /// What the image may be used for (a view asks only what its own
+    /// format can: [`view_usage`]).
+    usage: vk::ImageUsageFlags,
+    pub extent: vk::Extent3D,
+    pub mips: u32,
+    pub layers: u32,
+    pub kind: vk::ImageType,
+    /// Views made of it, by (format, first mip, mips, first layer, layers, 2D-array-ness, aspect).
+    views: Mutex<HashMap<(i32, u32, u32, u32, u32, bool, u32), vk::ImageView>>,
+    /// What it was made from (its twins are made like it).
+    desc: ResourceDesc,
+    /// A depth image's colour twins, of its depth and its stencil plane
+    /// ([`Image::twins`]).
+    twins: std::sync::OnceLock<[Option<Arc<Image>>; 2]>,
+    /// Of a twin: a shader has had a storage view of it (it may hold what
+    /// its depth image has not).
+    stored: AtomicBool,
+    /// Whether it has been put in `GENERAL` layout.
+    pub ready: std::sync::atomic::AtomicBool,
+    /// Where its contents are in title memory (tiled the console's way),
+    /// with its description.
+    source: Option<(u64, ResourceDesc)>,
+    /// Whether the GPU has written it (render target, unordered access,
+    /// clear or copy): from then on it is the GPU's, never reloaded.
+    pub written: AtomicBool,
+    /// Written by the GPU since [`write_back`] last looked: only those are
+    /// copied back (an image is kept after its resource is released, and
+    /// its memory may be the title's other data by then).
+    unsent: AtomicBool,
+    /// A fingerprint of the title memory last loaded (0: never).
+    print: AtomicU64,
+    /// The title memory its first plane is loaded from (`None`: no console
+    /// layout), worked out once.
+    range: std::sync::OnceLock<Option<(u64, u64)>>,
+    /// The kernel tracks writes to it (checked for nothing but a scan).
+    tracked: AtomicBool,
+    /// The fingerprint of its memory last taken (0: none since a load).
+    fp: AtomicU64,
+    /// Its memory changed with no write the kernel saw (the GPU writes it,
+    /// as a video's frames): fingerprinted from then on, at [`Self::due`].
+    gpu_fed: AtomicBool,
+    /// Of an image the GPU writes: fingerprints in a row that found it
+    /// unchanged, and the frame its next one is due. A video's frames
+    /// change at every check; a texture streamed in by the GPU changes a
+    /// few times and never again (613 such were fingerprinted whole every
+    /// frame in the world scene: 26 ms a frame).
+    quiet: std::sync::atomic::AtomicU32,
+    due: AtomicU64,
+    /// Its pages are mapped at another address too ([`aliased`]).
+    aliased: std::sync::OnceLock<bool>,
+    /// The frame it was first checked in (`u64::MAX`: not yet): young
+    /// images are fingerprinted every frame, as a video's textures are
+    /// made when it starts.
+    born: AtomicU64,
+    /// The frame it was last looked up in (made, found by resource or
+    /// address): images not used for a while go when memory is short
+    /// ([`evict`]).
+    used: AtomicU64,
+}
+
+/// Frames an image counts as young.
+const YOUNG: u64 = 120;
+
+// SAFETY: plain handles; the view map is behind its lock.
+unsafe impl Send for Image {}
+unsafe impl Sync for Image {}
+
+impl Image {
+    /// The title memory this image stands for, the GPU's writes to it, and
+    /// whether it is fingerprinted as GPU-fed (diagnostics).
+    pub(crate) fn where_from(&self) -> (Option<u64>, bool, bool) {
+        (self.source.map(|(va, _)| va), self.written.load(Ordering::Relaxed), self.gpu_fed.load(Ordering::Relaxed))
+    }
+
+    /// The GPU writes it (render target, unordered access, clear or copy).
+    pub(crate) fn mark_written(&self) {
+        self.written.store(true, Ordering::Relaxed);
+        self.unsent.store(true, Ordering::Relaxed);
+    }
+
+    pub(crate) fn aspect(&self) -> vk::ImageAspectFlags {
+        aspect(self.format)
+    }
+
+    /// A depth image's colour twins (its depth plane, its stencil plane),
+    /// made at the first shader view of it. Vulkan has no storage view of
+    /// a depth image and no colour view of one, where the console's
+    /// shaders read and write depth and stencil through views of any
+    /// format of the same size (a shadow map cleared and copied by compute,
+    /// a stencil mask the lighting writes): shaders see the twins, depth
+    /// passes the image, and each is copied into the other between them
+    /// ([`twin_copy`]). None for colour images (or `XCL_VK_TWINS=0`).
+    pub(crate) fn twins(&self, gpu: &Gpu) -> &[Option<Arc<Image>>; 2] {
+        self.twins.get_or_init(|| make_twins(gpu, self))
+    }
+
+    /// Its twins, if made.
+    pub(crate) fn made_twins(&self) -> Option<&[Option<Arc<Image>>; 2]> {
+        self.twins.get().filter(|t| t[0].is_some())
+    }
+
+    /// Of a twin: a storage view of it was given to a shader.
+    pub(crate) fn note_stored(&self) {
+        self.stored.store(true, Ordering::Relaxed);
+    }
+
+    /// Of a depth image: shaders may have written its twins (its own
+    /// contents are then copied from them before it is drawn to or copied).
+    pub(crate) fn twins_stored(&self) -> bool {
+        self.made_twins().is_some_and(|t| t.iter().flatten().any(|i| i.stored.load(Ordering::Relaxed)))
+    }
+
+    pub(crate) fn range(&self) -> vk::ImageSubresourceRange {
+        vk::ImageSubresourceRange::default().aspect_mask(self.aspect()).level_count(vk::REMAINING_MIP_LEVELS).layer_count(vk::REMAINING_ARRAY_LAYERS)
+    }
+
+    /// A view of mips `[mip, mip + mips)` and layers `[layer, layer + layers)`.
+    pub(crate) fn view(
+        &self,
+        gpu: &Gpu,
+        format: vk::Format,
+        view_type: Option<vk::ImageViewType>,
+        mip: u32,
+        mips: u32,
+        layer: u32,
+        layers: u32,
+        depth_only: bool,
+    ) -> Option<vk::ImageView> {
+        self.view_as(gpu, format, view_type, mip, mips, layer, layers, depth_only, IDENTITY)
+    }
+
+    /// The title's format of this image (DXGI), if it came from a description.
+    pub(crate) fn dxgi(&self) -> Option<u32> {
+        self.source.as_ref().map(|(_, d)| d.format())
+    }
+
+    /// [`Image::view`], its channels read as `mapping` says (D3D12's
+    /// `Shader4ComponentMapping`: [`IDENTITY`], or see [`swizzle`]).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn view_as(
+        &self,
+        gpu: &Gpu,
+        format: vk::Format,
+        view_type: Option<vk::ImageViewType>,
+        mip: u32,
+        mips: u32,
+        layer: u32,
+        layers: u32,
+        depth_only: bool,
+        mapping: u32,
+    ) -> Option<vk::ImageView> {
+        let mut mapping = mapping & 0xfff;
+        let mut format = if format == vk::Format::UNDEFINED { self.format } else { format };
+        // A depth image read through a color format (R32_FLOAT of a D32
+        // shadow map, R8_UINT/R32_UINT for its stencil): Vulkan views a
+        // depth image (not made mutable) only in its own format, by aspect.
+        // D3D returns stencil in G.
+        let mut stencil = false;
+        if super::formats::is_depth(self.format) && !super::formats::is_depth(format) {
+            stencil = super::formats::has_stencil(self.format) && super::formats::integer(format).is_some();
+            format = self.format;
+            if stencil {
+                // (r, r, 0, 1): stencil in R and G.
+                mapping = 4 << 6 | 5 << 9;
+            }
+        }
+        let mip = mip.min(self.mips - 1);
+        let mips = mips.clamp(1, self.mips - mip);
+        // A 2D view of a 3D image (a render target's depth slices, the image
+        // made 2D-array compatible): its layers are that mip's slices.
+        let slices = if self.kind == vk::ImageType::TYPE_3D && matches!(view_type, Some(vk::ImageViewType::TYPE_2D | vk::ImageViewType::TYPE_2D_ARRAY)) {
+            (self.extent.depth >> mip).max(1)
+        } else {
+            self.layers
+        };
+        let layer = layer.min(slices - 1);
+        let layers = layers.clamp(1, slices - layer);
+        let array = view_type.map_or(self.layers > 1, |t| {
+            matches!(t, vk::ImageViewType::TYPE_2D_ARRAY | vk::ImageViewType::TYPE_1D_ARRAY | vk::ImageViewType::CUBE | vk::ImageViewType::CUBE_ARRAY)
+        });
+        let mut asp = aspect(format);
+        if stencil {
+            asp = vk::ImageAspectFlags::STENCIL;
+        } else if depth_only && asp.contains(vk::ImageAspectFlags::DEPTH) {
+            asp = vk::ImageAspectFlags::DEPTH;
+        }
+        let key = (format.as_raw(), mip, mips, layer, layers, array, asp.as_raw() | view_type.map_or(0, |t| (t.as_raw() as u32 + 1) << 8) | mapping << 16);
+        let mut views = self.views.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(&v) = views.get(&key) {
+            return Some(v);
+        }
+        let view_type = view_type.unwrap_or(match self.kind {
+            vk::ImageType::TYPE_3D => vk::ImageViewType::TYPE_3D,
+            vk::ImageType::TYPE_1D => if array { vk::ImageViewType::TYPE_1D_ARRAY } else { vk::ImageViewType::TYPE_1D },
+            _ => if array { vk::ImageViewType::TYPE_2D_ARRAY } else { vk::ImageViewType::TYPE_2D },
+        });
+        let layers = match view_type {
+            vk::ImageViewType::CUBE => 6.min(self.layers - layer),
+            vk::ImageViewType::TYPE_2D | vk::ImageViewType::TYPE_1D | vk::ImageViewType::TYPE_3D => 1,
+            _ => layers,
+        };
+        // Only what the view's format can do: an image made for storage or
+        // as a target (its format, or [`extended`]) is viewed as well in
+        // formats that cannot (sRGB), and such a view was refused.
+        let mut usage = vk::ImageViewUsageCreateInfo::default().usage(view_usage(gpu, self.usage, format));
+        let info = vk::ImageViewCreateInfo::default()
+            .push_next(&mut usage)
+            .image(self.image)
+            .view_type(view_type)
+            .format(format)
+            .components(components(mapping))
+            .subresource_range(vk::ImageSubresourceRange::default().aspect_mask(asp).base_mip_level(mip).level_count(mips).base_array_layer(layer).layer_count(layers));
+        // SAFETY: a view of our image.
+        let v = match unsafe { gpu.device.create_image_view(&info, None) } {
+            Ok(v) => v,
+            Err(e) => {
+                super::once(&format!("view {:?} as {format:?}", self.format), format_args!("vulkan: no {format:?} view of a {:?} image ({:?}): {e}", self.format, self.usage));
+                return None;
+            }
+        };
+        views.insert(key, v);
+        Some(v)
+    }
+}
+
+/// D3D12's default `Shader4ComponentMapping`: each channel its own.
+pub(crate) const IDENTITY: u32 = 0x1688;
+
+/// The mapping a shader view reads with: the title's `mapping` (3 bits a
+/// channel: 0-3 that channel of the texture, 4 zero, 5 one; bit 12 set),
+/// over an `A8_UNORM` texture's (`alpha`: stored as R8, read (0, 0, 0, r)).
+pub(crate) fn swizzle(mapping: u32, alpha: bool) -> u32 {
+    // Bit 12 is always set in a mapping; without it, none was given.
+    let title = if mapping & 0x1000 == 0 { IDENTITY & 0xfff } else { mapping & 0xfff };
+    // What each channel of the texture reads as before the title's mapping.
+    let base: [u32; 4] = if alpha { [4, 4, 4, 0] } else { [0, 1, 2, 3] };
+    (0..4).fold(0, |m, c| {
+        let pick = (title >> (3 * c)) & 7;
+        let v = if pick < 4 { base[pick as usize] } else { pick };
+        m | v << (3 * c)
+    })
+}
+
+/// The Vulkan form of a [`swizzle`] mapping (identity: the default).
+fn components(mapping: u32) -> vk::ComponentMapping {
+    use vk::ComponentSwizzle as S;
+    let one = |c: u32| match (mapping >> (3 * c)) & 7 {
+        0 => S::R,
+        1 => S::G,
+        2 => S::B,
+        3 => S::A,
+        4 => S::ZERO,
+        5 => S::ONE,
+        _ => S::IDENTITY,
+    };
+    if mapping & 0xfff == IDENTITY & 0xfff {
+        return vk::ComponentMapping::default();
+    }
+    vk::ComponentMapping { r: one(0), g: one(1), b: one(2), a: one(3) }
+}
+
+/// The optimal-tiling features of `format` (asked once each).
+fn features(gpu: &Gpu, format: vk::Format) -> vk::FormatFeatureFlags {
+    static ALL: Mutex<Option<HashMap<i32, vk::FormatFeatureFlags>>> = Mutex::new(None);
+    *ALL.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).entry(format.as_raw()).or_insert_with(|| {
+        // SAFETY: a format query.
+        unsafe { gpu.instance.get_physical_device_format_properties(gpu.physical, format) }.optimal_tiling_features
+    })
+}
+
+/// Whether an image of `format` may be used as `usage` through views of
+/// other formats of its size: one of them can, and `format` cannot alone.
+fn extended(format: vk::Format, usage: vk::ImageUsageFlags) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("XCL_VK_EXTENDED").map_or(true, |v| v.trim() != "0")) {
+        return false;
+    }
+    let Ok(gpu) = xl_vk::gpu() else { return false };
+    let need = if usage == vk::ImageUsageFlags::STORAGE { vk::FormatFeatureFlags::STORAGE_IMAGE } else { vk::FormatFeatureFlags::COLOR_ATTACHMENT };
+    !features(gpu, format).contains(need) && super::formats::same_size(format).iter().any(|&f| features(gpu, f).contains(need))
+}
+
+/// What a view in `format` of an image made for `usage` may ask.
+fn view_usage(gpu: &Gpu, usage: vk::ImageUsageFlags, format: vk::Format) -> vk::ImageUsageFlags {
+    let f = features(gpu, format);
+    let mut u = usage;
+    if !f.contains(vk::FormatFeatureFlags::STORAGE_IMAGE) {
+        u &= !vk::ImageUsageFlags::STORAGE;
+    }
+    if !f.contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT) {
+        u &= !vk::ImageUsageFlags::COLOR_ATTACHMENT;
+    }
+    if !f.contains(vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT) {
+        u &= !vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT;
+    }
+    if !f.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE) {
+        u &= !vk::ImageUsageFlags::SAMPLED;
+    }
+    if u.is_empty() { vk::ImageUsageFlags::TRANSFER_SRC } else { u }
+}
+
+pub(crate) fn aspect(f: vk::Format) -> vk::ImageAspectFlags {
+    if super::formats::has_stencil(f) {
+        vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL
+    } else if super::formats::is_depth(f) {
+        vk::ImageAspectFlags::DEPTH
+    } else {
+        vk::ImageAspectFlags::COLOR
+    }
+}
+
+/// The format a texture is made in: typeless formats as their usual typed
+/// one, with views allowed in any compatible format (`MUTABLE_FORMAT`).
+/// The format an image of a resource is made in: a typeless resource made
+/// to be a depth target (`D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL`) holds
+/// depth, whatever its shader views read it as (a shadow map is
+/// `R16_TYPELESS`, drawn as `D16_UNORM`, sampled as `R16_UNORM`): made in
+/// a colour format its depth draws wrote nothing (every shadow map read 0).
+fn image_format(dxgi: u32, flags: u32) -> vk::Format {
+    const ALLOW_DEPTH_STENCIL: u32 = 0x2;
+    if flags & ALLOW_DEPTH_STENCIL != 0 {
+        match dxgi {
+            // R32_TYPELESS, R16_TYPELESS.
+            39 => return vk::Format::D32_SFLOAT,
+            53 => return vk::Format::D16_UNORM,
+            _ => {}
+        }
+    }
+    super::formats::vk(dxgi)
+}
+
+/// Images' memory is handed out of blocks this big (one bigger than a
+/// quarter of it gets its own): an allocation per image (thousands) made
+/// the driver's address allocator the cost of every new image (4 ms) and
+/// of every other allocation. Images are not freed (nor were they before).
+const BLOCK: u64 = 256 << 20;
+
+/// An image's memory: a range of a block, or an allocation of its own.
+#[derive(Clone, Copy)]
+struct Place {
+    memory: vk::DeviceMemory,
+    offset: u64,
+    size: u64,
+    /// Index into [`BLOCKS`] (`usize::MAX`: its own allocation).
+    block: usize,
+}
+
+/// A block of image memory: its free ranges (offset, size), sorted and
+/// merged, first fit. Images given back return their range (they used to
+/// stay for the run: 127,000 images while the world streamed in, until the
+/// driver had no memory left for a submission, run 42).
+struct Block {
+    ty: u32,
+    memory: vk::DeviceMemory,
+    free: Vec<(u64, u64)>,
+}
+
+static BLOCKS: Mutex<Vec<Block>> = Mutex::new(Vec::new());
+/// Bytes of images live, and of blocks and own allocations made.
+static LIVE: AtomicU64 = AtomicU64::new(0);
+static ALLOCATED: AtomicU64 = AtomicU64::new(0);
+
+/// The first fit for `size` bytes aligned to `align` in `free`: the offset,
+/// with the ranges left.
+fn fit(free: &mut Vec<(u64, u64)>, size: u64, align: u64) -> Option<u64> {
+    let align = align.max(1);
+    for i in 0..free.len() {
+        let (at, len) = free[i];
+        let start = at.next_multiple_of(align);
+        if start + size > at + len {
+            continue;
+        }
+        let mut rest = Vec::with_capacity(2);
+        if start > at {
+            rest.push((at, start - at));
+        }
+        if start + size < at + len {
+            rest.push((start + size, at + len - start - size));
+        }
+        free.splice(i..=i, rest);
+        return Some(start);
+    }
+    None
+}
+
+/// Gives `(at, size)` back to `free`, merged with its neighbours.
+fn unfit(free: &mut Vec<(u64, u64)>, at: u64, size: u64) {
+    let i = free.partition_point(|&(a, _)| a < at);
+    free.insert(i, (at, size));
+    if i + 1 < free.len() && free[i].0 + free[i].1 == free[i + 1].0 {
+        free[i].1 += free[i + 1].1;
+        free.remove(i + 1);
+    }
+    if i > 0 && free[i - 1].0 + free[i - 1].1 == free[i].0 {
+        free[i - 1].1 += free[i].1;
+        free.remove(i);
+    }
+}
+
+/// Memory for `size` bytes aligned to `align`, of memory type `ty`.
+fn image_memory(gpu: &Gpu, ty: u32, size: u64, align: u64) -> Result<Place> {
+    let allocate = |bytes: u64| {
+        ALLOCATED.fetch_add(bytes, Ordering::Relaxed);
+        // SAFETY: an allocation on our device.
+        unsafe { gpu.device.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(bytes).memory_type_index(ty), None) }
+    };
+    LIVE.fetch_add(size, Ordering::Relaxed);
+    if size > BLOCK / 4 {
+        return Ok(Place { memory: allocate(size)?, offset: 0, size, block: usize::MAX });
+    }
+    let mut blocks = BLOCKS.lock().unwrap_or_else(|e| e.into_inner());
+    for (i, b) in blocks.iter_mut().enumerate() {
+        if b.ty == ty
+            && let Some(at) = fit(&mut b.free, size, align)
+        {
+            return Ok(Place { memory: b.memory, offset: at, size, block: i });
+        }
+    }
+    let memory = allocate(BLOCK)?;
+    let mut free = vec![(0, BLOCK)];
+    let at = fit(&mut free, size, align).expect("a fresh block fits");
+    blocks.push(Block { ty, memory, free });
+    Ok(Place { memory, offset: at, size, block: blocks.len() - 1 })
+}
+
+fn free_memory(gpu: &Gpu, p: Place) {
+    LIVE.fetch_sub(p.size, Ordering::Relaxed);
+    if p.block == usize::MAX {
+        ALLOCATED.fetch_sub(p.size, Ordering::Relaxed);
+        // SAFETY: an allocation of its own, no longer used.
+        unsafe { gpu.device.free_memory(p.memory, None) };
+        return;
+    }
+    let mut blocks = BLOCKS.lock().unwrap_or_else(|e| e.into_inner());
+    unfit(&mut blocks[p.block].free, p.offset, p.size);
+}
+
+/// Images let go of, waiting for the GPU: (frame let go, timeline value
+/// once fixed, image, views, memory).
+type Gone = (u64, Option<u64>, vk::Image, Vec<vk::ImageView>, Place);
+static GONE: Mutex<Vec<Gone>> = Mutex::new(Vec::new());
+
+impl Drop for Image {
+    /// Not destroyed now: work recorded with it may not have been
+    /// submitted yet, nor run ([`collect`]).
+    fn drop(&mut self) {
+        let views: Vec<vk::ImageView> = self.views.get_mut().unwrap_or_else(|e| e.into_inner()).drain().map(|(_, v)| v).collect();
+        GONE.lock().unwrap_or_else(|e| e.into_inner()).push((crate::queue::frames_now(), None, self.image, views, self.place));
+    }
+}
+
+/// The timeline value after which nothing recorded so far uses an image let
+/// go of: the last submission's, one more for work recorded ahead of the
+/// next, and one more for a submission being recorded right now (the lane
+/// records while the title's thread presents and collects: its command
+/// buffer may name the image and is in no submission yet. Destroyed before
+/// it ran, the GPU read memory that was gone: the device was lost).
+fn gone_after(submitted: u64, ahead: bool, recording: bool) -> u64 {
+    submitted + u64::from(ahead) + u64::from(recording)
+}
+
+/// Destroys images let go of: two frames after (whatever was recorded with
+/// them by then has been submitted), once the GPU has run what was
+/// submitted by then.
+pub(crate) fn collect(gpu: &Gpu) {
+    collect_at(gpu, crate::queue::frames_now());
+}
+
+/// [`collect`] at frame `now`.
+fn collect_at(gpu: &Gpu, now: u64) {
+    // Uploads and clears recorded ahead of the next submission
+    // ([`super::ahead`]) are not submitted yet, however many frames ago
+    // they were asked for (frames go by with no submission while the title
+    // only presents): an image they write goes once that submission has
+    // run. (Asked before the lock: a batch's closures may drop images.)
+    let ahead = super::ahead::pending();
+    // Read before `submitted`: a recording that ends between the two is
+    // counted twice (one submission more to wait for), never missed.
+    let recording = super::record::recording();
+    let done = super::record::completed(gpu);
+    let submitted = super::record::submitted();
+    let mut gone = GONE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut keep = Vec::with_capacity(gone.len());
+    for mut g in gone.drain(..) {
+        if g.1.is_none() && now >= g.0 + 2 {
+            g.1 = Some(gone_after(submitted, ahead, recording));
+        }
+        match g.1 {
+            Some(v) if done >= v => {
+                // SAFETY: no work that uses them is left (above).
+                unsafe {
+                    for v in &g.3 {
+                        gpu.device.destroy_image_view(*v, None);
+                    }
+                    gpu.device.destroy_image(g.2, None);
+                }
+                free_memory(gpu, g.4);
+            }
+            _ => keep.push(g),
+        }
+    }
+    *gone = keep;
+}
+
+/// What images may hold of device memory before old ones go
+/// (`XCL_VK_IMAGE_MB`; else 40 % of the largest device-local heap).
+fn budget(gpu: &Gpu) -> u64 {
+    static B: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *B.get_or_init(|| {
+        if let Some(mb) = std::env::var("XCL_VK_IMAGE_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()) {
+            return mb << 20;
+        }
+        // SAFETY: a query.
+        let props = unsafe { gpu.instance.get_physical_device_memory_properties(gpu.physical) };
+        let heap = props.memory_heaps_as_slice().iter().filter(|h| h.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL)).map(|h| h.size).max().unwrap_or(8 << 30);
+        let b = heap / 5 * 2;
+        tracing::info!(heap_mb = heap >> 20, budget_mb = b >> 20, "vulkan: images may hold this much before old ones go");
+        b
+    })
+}
+
+/// Frames an image goes unused before it may go.
+const IDLE: u64 = 120;
+
+/// Once a frame: when images hold more than [`budget`], lets go of those
+/// only our maps hold (no descriptor slot, no work being recorded), that
+/// the GPU never wrote (they are made again from title memory when used
+/// again) and that were not used for [`IDLE`] frames, oldest first, down
+/// to 80 % of it.
+/// Whether a present's [`evict`] runs on a thread of ours
+/// ([`evict_later`]): `XCL_VK_EVICT_BEHIND=1`. Off by default (in the
+/// present, as before): no frame rate gained in the runs fps-r3-*.
+fn evict_behind() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("XCL_VK_EVICT_BEHIND").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// An [`evict`] asked for and not begun, and how many have run.
+static EVICT_ASKED: Mutex<(bool, u64)> = Mutex::new((false, 0));
+static EVICT_CHANGED: std::sync::Condvar = std::sync::Condvar::new();
+
+/// [`evict`] on a thread of ours, so the title's present returns at once:
+/// while images hold more than their budget it looks at every image (tens
+/// of thousands) at each present, 3-4 ms of the title's thread in the
+/// cutscenes, with the GPU idle until the title's next lists (run
+/// fps-tl5). The maps are locked while it looks, as before; which images
+/// go is the same (those nothing holds, unused for a while), a little
+/// later in the frame. Asked for again before it began: once.
+pub(crate) fn evict_later(gpu: &'static Gpu) {
+    if !evict_behind() {
+        return evict(gpu);
+    }
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let serve = move || loop {
+            {
+                let mut a = EVICT_ASKED.lock().unwrap_or_else(|e| e.into_inner());
+                while !a.0 {
+                    a = EVICT_CHANGED.wait(a).unwrap_or_else(|e| e.into_inner());
+                }
+                a.0 = false;
+            }
+            evict(gpu);
+            EVICT_ASKED.lock().unwrap_or_else(|e| e.into_inner()).1 += 1;
+            EVICT_CHANGED.notify_all();
+        };
+        if let Err(e) = std::thread::Builder::new().name("xcl-evict".into()).spawn(serve) {
+            tracing::warn!("vulkan: no thread to let go of images: {e}");
+        }
+    });
+    EVICT_ASKED.lock().unwrap_or_else(|e| e.into_inner()).0 = true;
+    EVICT_CHANGED.notify_all();
+}
+
+pub(crate) fn evict(gpu: &Gpu) {
+    collect(gpu);
+    let live = LIVE.load(Ordering::Relaxed);
+    let budget = budget(gpu);
+    if live <= budget {
+        return;
+    }
+    let now = crate::queue::frames_now();
+    let mut by_resource = BY_RESOURCE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut by_address = BY_ADDRESS.lock().unwrap_or_else(|e| e.into_inner());
+    // How many map entries hold each image (and one of them).
+    let mut held: HashMap<*const Image, (usize, &Arc<Image>)> = HashMap::new();
+    for i in by_resource.iter().flat_map(|m| m.values().map(|(_, i)| i)).chain(by_address.iter().flat_map(|m| m.values())) {
+        held.entry(Arc::as_ptr(i)).or_insert((0, i)).0 += 1;
+    }
+    let mut old: Vec<(u64, *const Image, u64)> = held
+        .iter()
+        .filter_map(|(&p, &(n, i))| {
+            let used = i.used.load(Ordering::Relaxed);
+            // Our maps' references are all there is: no descriptor slot
+            // and no work being recorded holds it.
+            let only_ours = Arc::strong_count(i) == n;
+            (only_ours && now.saturating_sub(used) >= IDLE && !i.written.load(Ordering::Relaxed)).then_some((used, p, i.place.size))
+        })
+        .collect();
+    let images = held.len();
+    drop(held);
+    old.sort_unstable_by_key(|o| o.0);
+    let target = budget / 5 * 4;
+    let mut freed = 0u64;
+    let mut going: std::collections::HashSet<*const Image> = std::collections::HashSet::new();
+    for (_, p, size) in old {
+        if live - freed <= target {
+            break;
+        }
+        going.insert(p);
+        freed += size;
+    }
+    if going.is_empty() {
+        static SAID: std::sync::atomic::AtomicU64 = AtomicU64::new(0);
+        if now >= SAID.load(Ordering::Relaxed) {
+            SAID.store(now + 600, Ordering::Relaxed);
+            tracing::warn!(live_mb = live >> 20, budget_mb = budget >> 20, images, "vulkan: images hold more than their budget and none can go");
+        }
+        return;
+    }
+    if let Some(m) = by_resource.as_mut() {
+        m.retain(|_, (_, i)| !going.contains(&Arc::as_ptr(i)));
+    }
+    if let Some(m) = by_address.as_mut() {
+        m.retain(|_, i| !going.contains(&Arc::as_ptr(i)));
+    }
+    static TIMES: AtomicU64 = AtomicU64::new(0);
+    let n = TIMES.fetch_add(1, Ordering::Relaxed);
+    if n < 8 || n.is_power_of_two() {
+        tracing::info!(times = n + 1, images = going.len(), freed_mb = freed >> 20, live_mb = live >> 20, budget_mb = budget >> 20, allocated_mb = ALLOCATED.load(Ordering::Relaxed) >> 20, "vulkan: images not used for a while let go of");
+    }
+}
+
+/// [`make`], for other modules' tests.
+#[cfg(test)]
+pub(crate) fn make_for_test(gpu: &Gpu, desc: &ResourceDesc) -> Result<Image> {
+    make(gpu, desc, 0)
+}
+
+fn make(gpu: &Gpu, desc: &ResourceDesc, source: u64) -> Result<Image> {
+    super::timing::part(super::timing::Part::Make, || make_timed(gpu, desc, source))
+}
+
+fn make_timed(gpu: &Gpu, desc: &ResourceDesc, source: u64) -> Result<Image> {
+    let format = image_format(desc.format(), desc.flags());
+    if format == vk::Format::UNDEFINED {
+        bail!("format {} has no Vulkan format", desc.format());
+    }
+    let (width, height, depth_or_array, _) = desc.size();
+    // 0: the full chain (D3D12), as the title's layout of it has.
+    let mips = crate::resource::mip_count(desc);
+    let (kind, extent, layers) = match desc.dimension() {
+        2 => (vk::ImageType::TYPE_1D, vk::Extent3D { width: width as u32, height: 1, depth: 1 }, u32::from(depth_or_array.max(1))),
+        4 => (vk::ImageType::TYPE_3D, vk::Extent3D { width: width as u32, height, depth: u32::from(depth_or_array.max(1)) }, 1),
+        _ => (vk::ImageType::TYPE_2D, vk::Extent3D { width: width as u32, height: height.max(1), depth: 1 }, u32::from(depth_or_array.max(1))),
+    };
+    let max_mips = 32 - (extent.width.max(extent.height).max(extent.depth)).leading_zeros();
+    let mips = mips.clamp(1, max_mips.max(1));
+    let depth = super::formats::is_depth(format);
+    // A depth image is only ever viewed in its own format, and a driver
+    // keeps one that may be viewed in others uncompressed in the GENERAL
+    // layout we use everywhere: no hierarchical depth test (RADV: a
+    // texture-compatible HTILE needs an image of one format; run 83,
+    // `RADV_DEBUG=nohiz` changed nothing). `XCL_VK_DEPTH_MUTABLE=1`: as
+    // before.
+    static DEPTH_MUTABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let mutable = if depth && !*DEPTH_MUTABLE.get_or_init(|| std::env::var("XCL_VK_DEPTH_MUTABLE").is_ok_and(|v| v == "1")) {
+        vk::ImageCreateFlags::empty()
+    } else {
+        vk::ImageCreateFlags::MUTABLE_FORMAT
+    };
+    let props = |usage: vk::ImageUsageFlags, flags: vk::ImageCreateFlags| {
+        // SAFETY: a format query.
+        unsafe { gpu.instance.get_physical_device_image_format_properties(gpu.physical, format, kind, vk::ImageTiling::OPTIMAL, usage, flags) }.is_ok()
+    };
+    let mut usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST;
+    // The shape's flags first: the queries below are of the image as made.
+    let mut flags = mutable;
+    if kind == vk::ImageType::TYPE_2D && layers >= 6 && extent.width == extent.height {
+        flags |= vk::ImageCreateFlags::CUBE_COMPATIBLE;
+    }
+    if kind == vk::ImageType::TYPE_3D {
+        flags |= vk::ImageCreateFlags::TYPE_2D_ARRAY_COMPATIBLE;
+    }
+    for extra in [
+        if depth { vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT } else { vk::ImageUsageFlags::COLOR_ATTACHMENT },
+        vk::ImageUsageFlags::STORAGE,
+    ] {
+        if props(usage | extra, flags) {
+            usage |= extra;
+        } else if extended(format, extra) && !mutable.is_empty() {
+            // The image's own format cannot be so used, but a view of it in
+            // another can: D3D12 writes an sRGB image through a UNORM or
+            // R32_UINT view (on RADV only sRGB formats cannot be stored to
+            // themselves: test `images_are_written_and_viewed_through_other_formats`).
+            // `EXTENDED_USAGE` lets the image be created so, each view then
+            // asking only what its format can ([`view_usage`]); as
+            // vkd3d-proton. `XCL_VK_EXTENDED=0`: as before.
+            let with = flags | vk::ImageCreateFlags::EXTENDED_USAGE;
+            if props(usage | extra, with) {
+                usage |= extra;
+                flags = with;
+                super::once(&format!("extended {format:?} {extra:?}"), format_args!("vulkan: {format:?} images are made for {extra:?} through views of other formats"));
+            }
+        }
+    }
+    let info = vk::ImageCreateInfo::default()
+        .image_type(kind)
+        .format(format)
+        .extent(extent)
+        .mip_levels(mips)
+        .array_layers(layers)
+        .samples(vk::SampleCountFlags::TYPE_1)
+        .tiling(vk::ImageTiling::OPTIMAL)
+        .usage(usage)
+        .flags(flags)
+        .initial_layout(vk::ImageLayout::UNDEFINED);
+    let d = &gpu.device;
+    // SAFETY: valid create info; memory bound once.
+    unsafe {
+        let image = d.create_image(&info, None).map_err(|e| anyhow!("vkCreateImage {format:?} {extent:?}: {e}"))?;
+        let req = d.get_image_memory_requirements(image);
+        let ty = gpu
+            .memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)
+            .ok_or_else(|| anyhow!("no device memory for an image"))?;
+        let place = image_memory(gpu, ty, req.size, req.alignment)?;
+        if let Err(e) = d.bind_image_memory(image, place.memory, place.offset) {
+            d.destroy_image(image, None);
+            free_memory(gpu, place);
+            return Err(e.into());
+        }
+        let source = (source != 0).then_some((source, *desc));
+        let i = Image {
+            image,
+            place,
+            format,
+            usage,
+            extent,
+            mips,
+            layers,
+            kind,
+            views: Mutex::new(HashMap::new()),
+            desc: *desc,
+            twins: std::sync::OnceLock::new(),
+            stored: false.into(),
+            ready: false.into(),
+            source,
+            written: false.into(),
+            unsent: AtomicBool::new(false),
+            print: 0.into(),
+            range: std::sync::OnceLock::new(),
+            tracked: false.into(),
+            fp: 0.into(),
+            gpu_fed: false.into(),
+            quiet: 0.into(),
+            aliased: std::sync::OnceLock::new(),
+            due: 0.into(),
+            born: u64::MAX.into(),
+            used: crate::queue::frames_now().into(),
+        };
+        super::ahead::record(gpu, |cb| ready(gpu, cb, &i), None)?;
+        Ok(i)
+    }
+}
+
+fn twins_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("XCL_VK_TWINS").map_or(true, |v| v != "0"))
+}
+
+/// Makes [`Image::twins`]: the depth plane as `R16_UNORM` (16-bit depth) or
+/// `R32_FLOAT`, the stencil plane as `R8_UINT`, of the same shape; holding
+/// the image's contents.
+fn make_twins(gpu: &Gpu, image: &Image) -> [Option<Arc<Image>>; 2] {
+    use vk::Format as F;
+    if !twins_on() {
+        return [None, None];
+    }
+    let plane = match image.format {
+        F::D16_UNORM | F::D16_UNORM_S8_UINT => 56,
+        F::D32_SFLOAT | F::D32_SFLOAT_S8_UINT => 41,
+        _ => return [None, None],
+    };
+    const ALLOW_DEPTH_STENCIL: u32 = 0x2;
+    let flags = image.desc.flags() & !ALLOW_DEPTH_STENCIL;
+    let one = |dxgi: u32| match make(gpu, &image.desc.with_format(dxgi, flags), 0) {
+        Ok(i) => Some(Arc::new(i)),
+        Err(e) => {
+            tracing::warn!(format = ?image.format, extent = ?image.extent, "vulkan: no twin of a depth image: {e:#}");
+            None
+        }
+    };
+    let depth = one(plane);
+    let stencil = if depth.is_some() && super::formats::has_stencil(image.format) { one(62) } else { None };
+    let twins = [depth, stencil];
+    if twins[0].is_some() {
+        let _ = super::ahead::record(gpu, |cb| twin_copy(gpu, cb, image, &twins, true, None), None);
+    }
+    super::once("depth twins", format_args!("vulkan: depth images are read and written by shaders through colour twins"));
+    twins
+}
+
+/// A buffer the twin copies pass through, of at least `size` bytes (one
+/// outgrown stays alive: work in flight may use it).
+fn scratch(gpu: &Gpu, size: u64) -> Option<vk::Buffer> {
+    static SCRATCH: Mutex<Option<(vk::Buffer, u64)>> = Mutex::new(None);
+    let mut s = SCRATCH.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((b, have)) = *s
+        && have >= size
+    {
+        return Some(b);
+    }
+    let want = size.max(64 << 20).next_power_of_two();
+    let b = gpu.host_buffer_in(want, vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST, true).ok()?;
+    let buffer = b.buffer;
+    *s = Some((buffer, want));
+    std::mem::forget(b);
+    Some(buffer)
+}
+
+/// Copies a depth image's planes into its twins (`to_twins`) or the twins
+/// into it, through a buffer (a copy between a depth and a colour image
+/// needs `VK_KHR_maintenance8`): of `(mip, first layer, layers)`, or all.
+pub(crate) fn twin_copy(gpu: &Gpu, cb: vk::CommandBuffer, image: &Image, twins: &[Option<Arc<Image>>; 2], to_twins: bool, part: Option<(u32, u32, u32)>) {
+    use vk::Format as F;
+    let depth_bytes = if matches!(image.format, F::D16_UNORM | F::D16_UNORM_S8_UINT) { 2 } else { 4 };
+    let planes: Vec<(vk::ImageAspectFlags, &Arc<Image>, u64)> = [(vk::ImageAspectFlags::DEPTH, &twins[0], depth_bytes), (vk::ImageAspectFlags::STENCIL, &twins[1], 1)]
+        .into_iter()
+        .filter_map(|(a, t, b)| t.as_ref().map(|t| (a, t, b)))
+        .collect();
+    if planes.is_empty() {
+        return;
+    }
+    let (mips, first, count) = match part {
+        Some((m, f, c)) => {
+            let m = m.min(image.mips - 1);
+            let f = f.min(image.layers - 1);
+            (m..m + 1, f, c.clamp(1, image.layers - f))
+        }
+        None => (0..image.mips, 0, image.layers),
+    };
+    let mut at = 0u64;
+    let mut regions: Vec<(vk::ImageAspectFlags, &Arc<Image>, vk::BufferImageCopy)> = Vec::new();
+    for &(aspect, twin, bytes) in &planes {
+        for m in mips.clone() {
+            let extent = vk::Extent3D { width: (image.extent.width >> m).max(1), height: (image.extent.height >> m).max(1), depth: 1 };
+            let r = vk::BufferImageCopy::default()
+                .buffer_offset(at)
+                .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(aspect).mip_level(m).base_array_layer(first).layer_count(count))
+                .image_extent(extent);
+            regions.push((aspect, twin, r));
+            at += (u64::from(extent.width) * u64::from(extent.height) * u64::from(count) * bytes).next_multiple_of(256);
+        }
+    }
+    let Some(buffer) = scratch(gpu, at) else { return };
+    let d = &gpu.device;
+    ready(gpu, cb, image);
+    for (_, t, _) in &planes {
+        ready(gpu, cb, t);
+    }
+    let colour = |r: &vk::BufferImageCopy| {
+        let mut r = *r;
+        r.image_subresource.aspect_mask = vk::ImageAspectFlags::COLOR;
+        r
+    };
+    super::record::full_barrier(gpu, cb);
+    // SAFETY: recording copies between our GENERAL images and the scratch
+    // buffer, each region inside both.
+    unsafe {
+        for (_, t, r) in &regions {
+            if to_twins {
+                d.cmd_copy_image_to_buffer(cb, image.image, vk::ImageLayout::GENERAL, buffer, &[*r]);
+            } else {
+                d.cmd_copy_image_to_buffer(cb, t.image, vk::ImageLayout::GENERAL, buffer, &[colour(r)]);
+            }
+        }
+        super::record::full_barrier(gpu, cb);
+        for (_, t, r) in &regions {
+            if to_twins {
+                d.cmd_copy_buffer_to_image(cb, buffer, t.image, vk::ImageLayout::GENERAL, &[colour(r)]);
+            } else {
+                d.cmd_copy_buffer_to_image(cb, buffer, image.image, vk::ImageLayout::GENERAL, &[*r]);
+            }
+        }
+    }
+    super::record::full_barrier(gpu, cb);
+}
+
+/// Images by resource object.
+static BY_RESOURCE: Mutex<Option<HashMap<usize, (u64, Arc<Image>)>>> = Mutex::new(None);
+/// Images of placed memory by address and shape.
+static BY_ADDRESS: Mutex<Option<HashMap<(u64, [u32; 6]), Arc<Image>>>> = Mutex::new(None);
+
+/// Every image by the title memory it stands for and its shape without the
+/// format (address, width, height, depth, mips, dimension), with the
+/// format's texel size: a placed view and a resource of the same memory
+/// (a glyph cache rendered as a target, then read through a view) are one
+/// image, so what the GPU wrote is what is read.
+/// The mip count is in the key: the console stores a texture's mips
+/// smallest first (mip 0 last), so another count puts every mip elsewhere
+/// in the same memory.
+static BY_MEMORY: Mutex<Option<HashMap<(u64, [u32; 5]), (u32, std::sync::Weak<Image>)>>> = Mutex::new(None);
+
+fn memory_key(address: u64, desc: &ResourceDesc) -> ((u64, [u32; 5]), u32) {
+    let s = shape(desc);
+    ((address, [s[0], s[1], s[2], s[3], s[5]]), super::formats::element_bytes(s[4]).unwrap_or(0))
+}
+
+/// The image already standing for this memory with this shape and texel
+/// size, if any.
+/// `XCL_VK_ADDR_LOG=<hex>[,<hex>...]`: each image made for, or looked up
+/// at, those addresses, with its shape (diagnostics).
+fn addr_log(address: u64, desc: &ResourceDesc, what: &str) {
+    static WANT: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
+    let want = WANT.get_or_init(|| {
+        std::env::var("XCL_VK_ADDR_LOG")
+            .unwrap_or_default()
+            .split(',')
+            .filter_map(|v| u64::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok())
+            .collect()
+    });
+    // `XCL_VK_ADDR_SHAPE=<W>x<H>`: every address with an image of that
+    // size, once per address, format and what.
+    static SHAPE: std::sync::OnceLock<Option<(u32, u32)>> = std::sync::OnceLock::new();
+    static SEEN: Mutex<Option<std::collections::HashSet<(u64, [u32; 6], String)>>> = Mutex::new(None);
+    let size = SHAPE.get_or_init(|| {
+        let v = std::env::var("XCL_VK_ADDR_SHAPE").ok()?;
+        let (w, h) = v.split_once('x')?;
+        Some((w.trim().parse().ok()?, h.trim().parse().ok()?))
+    });
+    let s = shape(desc);
+    let by_size = size.is_some_and(|(w, h)| s[0] == w && s[1] == h)
+        && SEEN.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert((address, s, what.to_string()));
+    if by_size || want.iter().any(|&w| w == address) {
+        tracing::warn!(address = format_args!("{address:#x}"), shape = ?shape(desc), flags = desc.flags(), frame = crate::queue::frames_now(), "vulkan: address log: {what}");
+    }
+}
+
+fn same_memory(address: u64, desc: &ResourceDesc) -> Option<Arc<Image>> {
+    if address == 0 {
+        return None;
+    }
+    addr_log(address, desc, "looked up");
+    let (key, bytes) = memory_key(address, desc);
+    let g = BY_MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+    let (b, w) = g.as_ref()?.get(&key)?;
+    let i = w.upgrade()?;
+    if *b == bytes && bytes != 0 {
+        return Some(i);
+    }
+    // Two images of the same memory: what the GPU writes into one the
+    // other does not see.
+    super::once(
+        &format!("alias {address:#x} {bytes}"),
+        format_args!(
+            "memory at {address:#x} is viewed with another texel size ({bytes} bytes, dxgi {}, shape {:?}; the image there: {b} bytes, dxgi {:?}, {}x{}, written by the GPU: {}): two images",
+            desc.format(),
+            shape(desc),
+            i.dxgi(),
+            i.extent.width,
+            i.extent.height,
+            i.written.load(Ordering::Relaxed)
+        ),
+    );
+    None
+}
+
+fn note_memory(address: u64, desc: &ResourceDesc, i: &Arc<Image>) {
+    if address == 0 {
+        return;
+    }
+    addr_log(address, desc, "image made for memory");
+    let (key, bytes) = memory_key(address, desc);
+    let mut g = BY_MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+    g.get_or_insert_with(HashMap::new).insert(key, (bytes, Arc::downgrade(i)));
+}
+
+fn shape(desc: &ResourceDesc) -> [u32; 6] {
+    let (w, h, d, _) = desc.size();
+    [w as u32, h, u32::from(d), crate::resource::mip_count(desc), desc.format(), desc.dimension()]
+}
+
+/// The image of texture resource `resource`, made on first use.
+pub(crate) fn of_resource(gpu: &Gpu, resource: This) -> Option<Arc<Image>> {
+    let (data, desc) = crate::resource::texture_memory(resource)?;
+    // The memory and the whole shape: a resource released and another made
+    // at the same object address (transient targets: same memory, same
+    // width, another format or height) is another image.
+    let key = {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (data as u64, shape(&desc)).hash(&mut h);
+        h.finish()
+    };
+    let mut all = BY_RESOURCE.lock().unwrap_or_else(|e| e.into_inner());
+    let all = all.get_or_insert_with(HashMap::new);
+    if let Some((k, i)) = all.get(&(resource as usize))
+        && *k == key
+    {
+        i.used.store(crate::queue::frames_now(), Ordering::Relaxed);
+        return Some(i.clone());
+    }
+    if let Some(i) = same_memory(data as u64, &desc) {
+        i.used.store(crate::queue::frames_now(), Ordering::Relaxed);
+        all.insert(resource as usize, (key, i.clone()));
+        return Some(i);
+    }
+    match make(gpu, &desc, data as u64) {
+        Ok(i) => {
+            let i = Arc::new(i);
+            all.insert(resource as usize, (key, i.clone()));
+            note_memory(data as u64, &desc, &i);
+            remember(&i);
+            Some(i)
+        }
+        Err(e) => {
+            super::once(&format!("image {}", desc.format()), format_args!("no image for a texture: {e:#}"));
+            None
+        }
+    }
+}
+
+/// Lets go of the images of textures placed at `address`, as [`evict`]
+/// does of images not used for a while.
+#[cfg(test)]
+pub(crate) fn let_go_placed(address: u64) {
+    if let Some(m) = BY_ADDRESS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        m.retain(|k, _| k.0 != address);
+    }
+}
+
+/// The image of a texture placed at `address` with description `desc`.
+pub(crate) fn of_placed(gpu: &Gpu, address: u64, desc: &ResourceDesc) -> Option<Arc<Image>> {
+    let key = (address, shape(desc));
+    let mut all = BY_ADDRESS.lock().unwrap_or_else(|e| e.into_inner());
+    let all = all.get_or_insert_with(HashMap::new);
+    if let Some(i) = all.get(&key) {
+        i.used.store(crate::queue::frames_now(), Ordering::Relaxed);
+        return Some(i.clone());
+    }
+    if let Some(i) = same_memory(address, desc) {
+        i.used.store(crate::queue::frames_now(), Ordering::Relaxed);
+        all.insert(key, i.clone());
+        return Some(i);
+    }
+    match make(gpu, desc, address) {
+        Ok(i) => {
+            let i = Arc::new(i);
+            all.insert(key, i.clone());
+            note_memory(address, desc, &i);
+            remember(&i);
+            Some(i)
+        }
+        Err(e) => {
+            super::once(&format!("image {}", desc.format()), format_args!("no image for placed memory: {e:#}"));
+            None
+        }
+    }
+}
+
+/// Records the first transition of `image` to `GENERAL` (and clears it
+/// to zero) if it has not had one.
+pub(crate) fn ready(gpu: &Gpu, cb: vk::CommandBuffer, image: &Image) {
+    if image.ready.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        return;
+    }
+    let barrier = vk::ImageMemoryBarrier2::default()
+        .src_stage_mask(vk::PipelineStageFlags2::NONE)
+        .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+        .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)
+        .old_layout(vk::ImageLayout::UNDEFINED)
+        .new_layout(vk::ImageLayout::GENERAL)
+        .image(image.image)
+        .subresource_range(image.range());
+    let barriers = [barrier];
+    // SAFETY: recording into `cb`.
+    unsafe {
+        gpu.device.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().image_memory_barriers(&barriers));
+        let range = [image.range()];
+        if image.aspect().contains(vk::ImageAspectFlags::COLOR) {
+            gpu.device.cmd_clear_color_image(cb, image.image, vk::ImageLayout::GENERAL, &vk::ClearColorValue::default(), &range);
+        } else {
+            gpu.device.cmd_clear_depth_stencil_image(cb, image.image, vk::ImageLayout::GENERAL, &vk::ClearDepthStencilValue::default(), &range);
+        }
+    }
+    super::record::full_barrier(gpu, cb);
+}
+
+/// Images whose contents come from title memory, checked for new contents
+/// a few at a time ([`recheck`]).
+static LOADED: Mutex<Vec<std::sync::Weak<Image>>> = Mutex::new(Vec::new());
+
+/// Images remembered since the last [`recheck`] (their tracking starts there).
+static NEW: Mutex<Vec<std::sync::Weak<Image>>> = Mutex::new(Vec::new());
+/// Images the GPU writes (checked by fingerprint once a frame).
+static FED: Mutex<Vec<std::sync::Weak<Image>>> = Mutex::new(Vec::new());
+/// The images over each kernel watch, by the watch's id.
+#[cfg(not(windows))]
+static WATCHERS: Mutex<Option<HashMap<usize, Vec<std::sync::Weak<Image>>>>> = Mutex::new(None);
+
+fn remember(i: &Arc<Image>) {
+    if i.source.is_some() && i.aspect() == vk::ImageAspectFlags::COLOR {
+        LOADED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(i));
+        NEW.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(i));
+    }
+}
+
+/// Loads images whose title memory changed since the last call: those
+/// the kernel saw written (by the watches written, not by looking at every
+/// image: tens of thousands while loading, a hundred submissions a frame),
+/// and new ones. Once a frame, those the GPU writes (by fingerprint) and
+/// `budget` of all of them in turn (for GPU writes to images not yet known
+/// to be GPU-fed).
+/// Title memory the GPU's copies wrote, by the timeline value of their
+/// submission: the textures over it are loaded again once that has run.
+/// The title streams texture pages in with GPU copies; seen only by a
+/// sampled fingerprint once a frame, pages of them stayed stale (blocks
+/// of the wrong picture all over the jail, run 44).
+static GPU_WROTE: Mutex<std::collections::VecDeque<(u64, Vec<(u64, u64)>)>> = Mutex::new(std::collections::VecDeque::new());
+
+/// `XCL_VK_GPU_WROTE=0` turns it off.
+pub(crate) fn gpu_wrote_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("XCL_VK_GPU_WROTE").map_or(true, |v| v != "0"))
+}
+
+pub(crate) fn gpu_wrote(value: u64, ranges: Vec<(u64, u64)>) {
+    GPU_WROTE.lock().unwrap_or_else(|e| e.into_inner()).push_back((value, ranges));
+}
+
+/// The last submission not yet handed to the watches whose writes reach
+/// `[start, end)` of title memory, if any.
+fn gpu_write_over(start: u64, end: u64) -> Option<u64> {
+    let q = GPU_WROTE.lock().unwrap_or_else(|e| e.into_inner());
+    q.iter().filter(|(_, ranges)| ranges.iter().any(|&(a, b)| a < end && start < b)).map(|(v, _)| *v).max()
+}
+
+/// `XCL_VK_LOAD_WAIT=0`: a texture is read without waiting for the GPU's
+/// writes to its memory (as before: read again once they have run).
+fn load_waits() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("XCL_VK_LOAD_WAIT").map_or(true, |v| v.trim() != "0"))
+}
+
+/// Before the CPU reads `[start, end)` of title memory for a texture: the
+/// GPU's writes to it that were submitted have run. The read is the one
+/// place our CPU side depends on GPU work, so it alone waits: read
+/// before, the texture held what was there before the copy until the
+/// next recheck after the copy ran (and whatever sampled it meanwhile saw
+/// the old picture, or half of the new one). True if it waited.
+fn settle_gpu_writes(gpu: &Gpu, start: u64, end: u64) -> bool {
+    if !load_waits() {
+        return false;
+    }
+    let Some(value) = gpu_write_over(start, end) else { return false };
+    if value == u64::MAX || super::record::completed(gpu) >= value {
+        return false;
+    }
+    super::timing::counted("load waited for gpu writes", 0);
+    super::record::wait_for(gpu, value);
+    true
+}
+
+/// Hands the GPU's writes that have run to the write watches.
+fn gpu_writes_done(gpu: &Gpu) {
+    let done = super::record::completed(gpu);
+    let mut ranges = Vec::new();
+    {
+        let mut q = GPU_WROTE.lock().unwrap_or_else(|e| e.into_inner());
+        while q.front().is_some_and(|(v, _)| *v <= done) {
+            ranges.extend(q.pop_front().expect("front").1);
+        }
+    }
+    if !ranges.is_empty() {
+        #[cfg(not(windows))]
+        crate::dirty::written(&ranges);
+    }
+}
+
+pub(crate) fn recheck(gpu: &Gpu, budget: usize) {
+    // The uploads asked for here are filled by the time it returns.
+    let _fills = super::ahead::fills();
+    // What the scan begun at the last present found, before it is used.
+    #[cfg(not(windows))]
+    crate::dirty::settle();
+    gpu_writes_done(gpu);
+    let kernel = super::timing::part_guard(super::timing::Part::KernelCheck);
+    let check = |i: &Arc<Image>| {
+        if i.written.load(Ordering::Relaxed) {
+            return;
+        }
+        // (Also those the GPU writes: a write the kernel saw is loaded at
+        // once, whenever their next fingerprint is due.)
+        check_kernel(gpu, i);
+    };
+    let new = std::mem::take(&mut *NEW.lock().unwrap_or_else(|e| e.into_inner()));
+    for i in new.iter().filter_map(std::sync::Weak::upgrade) {
+        check(&i);
+        // Pages mapped at another address too: fingerprinted once a frame
+        // from the start, as an image the GPU writes, the kernel's tracking
+        // of this address seeing none of the writes through the other.
+        if let Some((at, size, desc)) = range_of(&i)
+            && aliased(&i, at, size, &desc)
+            && !i.gpu_fed.swap(true, Ordering::Relaxed)
+        {
+            fed_checked(&i, crate::queue::frames_now(), true);
+            FED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&i));
+        }
+        // From now on looked at when the kernel sees its memory written.
+        #[cfg(not(windows))]
+        if let Some((at, size, _)) = range_of(&i)
+            && let Some((_, watch)) = written_generation(at, size)
+        {
+            WATCHERS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default().entry(watch).or_default().push(Arc::downgrade(&i));
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let changed = crate::dirty::changed();
+        if !changed.is_empty() {
+            let images: Vec<Arc<Image>> = {
+                let watchers = WATCHERS.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(map) = watchers.as_ref() else { return };
+                changed.iter().filter_map(|w| map.get(&w.id())).flatten().filter_map(std::sync::Weak::upgrade).collect()
+            };
+            for i in &images {
+                check(i);
+            }
+        }
+    }
+    drop(kernel);
+    static FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+    let frame = crate::queue::frames_now();
+    if FRAME.swap(frame, Ordering::Relaxed) == frame {
+        return;
+    }
+    // Once a frame from here.
+    let _prints = super::timing::part_guard(super::timing::Part::Fingerprint);
+    let fed: Vec<Arc<Image>> = {
+        let mut fed = FED.lock().unwrap_or_else(|e| e.into_inner());
+        fed.retain(|w| w.strong_count() > 0);
+        fed.iter().filter_map(std::sync::Weak::upgrade).collect()
+    };
+    // The most recently shown first: the budget below ran out on a
+    // backlog of thousands of small aliased textures flagged when the intro
+    // began, before reaching the video's planes, made last (green at its
+    // start, run movie6).
+    let mut fed = fed;
+    fed.sort_by_key(|i| std::cmp::Reverse(i.used.load(Ordering::Relaxed)));
+    let mut bytes = 0u64;
+    // Those no slot was given for [`FED_USED_WITHIN`] frames are left to
+    // their next look-up ([`load`] fingerprints them then): in the world
+    // scene the title's render-size targets of frame 38 (five, 60-76 MB)
+    // were read and loaded again every frame, 2,000 frames after anything
+    // last showed them (runs 72-74: 110 to 75 ms a frame, the same
+    // picture). `XCL_VK_FED_USED=<frames>` (0: all of them, as before).
+    static USED: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    let used_within = *USED.get_or_init(|| match std::env::var("XCL_VK_FED_USED").ok().and_then(|v| v.trim().parse::<u64>().ok()) {
+        Some(0) => None,
+        Some(n) => Some(n),
+        None => Some(FED_USED_WITHIN),
+    });
+    // Chosen first, then fingerprinted at once ([`check_prints`]): which
+    // are due does not depend on the others' fingerprints.
+    let mut chosen: Vec<Arc<Image>> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for i in &fed {
+        if !fed_due(i, frame) {
+            continue;
+        }
+        if used_within.is_some_and(|n| i.used.load(Ordering::Relaxed) + n < frame) {
+            continue;
+        }
+        // (Listed twice, it was no longer due the second time.)
+        if !seen.insert(Arc::as_ptr(i) as usize) {
+            continue;
+        }
+        bytes += i.range.get().copied().flatten().map_or(0, |(_, n)| n);
+        chosen.push(i.clone());
+        if bytes > 64 << 20 {
+            break;
+        }
+    }
+    check_prints(gpu, &chosen);
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let (some, counts) = {
+        let mut all = LOADED.lock().unwrap_or_else(|e| e.into_inner());
+        // Let go of the images gone, now and then.
+        if frame % 64 == 0 {
+            all.retain(|w| w.strong_count() > 0);
+        }
+        let n = all.len();
+        let start = NEXT.fetch_add(budget as u64, Ordering::Relaxed) as usize;
+        let some: Vec<Arc<Image>> = if n == 0 { Vec::new() } else { (0..budget.min(n)).filter_map(|k| all[(start + k) % n].upgrade()).collect() };
+        (some, n)
+    };
+    let mut bytes = 0u64;
+    let mut chosen: Vec<(Arc<Image>, bool)> = Vec::new();
+    for i in &some {
+        if i.written.load(Ordering::Relaxed) {
+            continue;
+        }
+        bytes += i.range.get().copied().flatten().map_or(0, |(_, n)| n.min(WHOLE));
+        chosen.push((i.clone(), i.gpu_fed.load(Ordering::Relaxed)));
+        if bytes > 16 << 20 {
+            break;
+        }
+    }
+    check_prints(gpu, &chosen.iter().map(|c| c.0.clone()).collect::<Vec<_>>());
+    for (i, was) in &chosen {
+        if !was && i.gpu_fed.load(Ordering::Relaxed) {
+            FED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(i));
+        }
+    }
+    count_tracking(counts, fed.len());
+}
+
+/// Says once a minute how many loaded textures the kernel tracks and how
+/// many are fingerprinted.
+fn count_tracking(loaded: usize, gpu_fed: usize) {
+    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if last.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(60)) {
+        *last = Some(std::time::Instant::now());
+        #[cfg(not(windows))]
+        let watched = WATCHERS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |m| m.values().map(Vec::len).sum::<usize>());
+        #[cfg(windows)]
+        let watched = 0;
+        tracing::info!(loaded, watched, gpu_fed, "textures loaded from title memory: all / tracked by the kernel / written by the GPU");
+    }
+}
+
+/// Bytes of title memory at `va`, zero where it cannot be read (not
+/// committed yet).
+fn read_title(va: u64, out: &mut [u8]) {
+    const CHUNK: usize = 1 << 16;
+    for (k, part) in out.chunks_mut(CHUNK).enumerate() {
+        if !crate::host::read_into((va as usize + k * CHUNK) as *const u8, part) {
+            part.fill(0);
+        }
+    }
+}
+
+/// Title memory ranges of textures the kernel tracks writes to, by
+/// (start, end): images over the same range share the watch, and compare
+/// its generation with the one they last loaded. Watches may share pages
+/// (textures packed together, aliases of other sizes): [`crate::dirty`]
+/// hands each its own writes.
+#[cfg(not(windows))]
+static TRACKED: Mutex<std::collections::BTreeMap<(u64, u64), std::sync::Arc<crate::dirty::Watch>>> = Mutex::new(std::collections::BTreeMap::new());
+
+/// What [`load`] compares in place of a fingerprint when the kernel tracks
+/// the memory: the range's write generation as of the last
+/// [`crate::dirty::poll`] (top bit set, so it never equals a fingerprint
+/// or the 0 of an image never loaded). `None`: not tracked, fingerprint it.
+fn written_generation(va: u64, size: u64) -> Option<(u64, usize)> {
+    #[cfg(windows)]
+    return None;
+    #[cfg(not(windows))]
+    {
+        crate::dirty::available().ok()?;
+        let mut all = TRACKED.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(w) = all.get(&(va, va + size)) {
+            return Some((w.generation() | 1 << 63, w.id()));
+        }
+        // Tracked from before the first read of it.
+        let w = crate::dirty::watch(va, size)?;
+        let g = w.generation();
+        let id = w.id();
+        all.insert((va, va + size), w);
+        Some((g | 1 << 63, id))
+    }
+}
+
+/// Textures up to this size are fingerprinted whole; larger ones by samples.
+const WHOLE: u64 = 32 << 20;
+
+/// A fingerprint of `size` bytes at `va`: every byte for textures up to
+/// [`WHOLE`] (a title adds glyphs to a font atlas a few at a time), else
+/// 64 samples of 64 bytes spread over it and its first and last 256.
+fn fingerprint(va: u64, size: u64) -> u64 {
+    print_of(va, size, true)
+}
+
+/// A fingerprint of `size` bytes at `va`: every byte when `whole` and the
+/// texture is at most [`WHOLE`], else samples (64 of 64 bytes, and the
+/// first and last 256).
+/// Mixes `bytes` into `h`, 8 at a time (the last ones padded with 0s).
+fn mix_into(h: &mut u64, bytes: &[u8]) {
+    const P: u64 = 0x0100_0000_01b3;
+    // Four words at a time, each into a state of its own, while there are
+    // 32 bytes: one state's multiply waited for the one before (the
+    // fingerprints of a frame, 80 MB, went no faster than that chain).
+    // Every step is one-to-one in its word, so a changed byte still
+    // changes the result.
+    let mut blocks = bytes.chunks_exact(32);
+    if blocks.len() > 0 {
+        let mut s = [*h, *h ^ 0x9e37_79b9_7f4a_7c15, h.rotate_left(21) ^ 0xc2b2_ae3d_27d4_eb4f, h.rotate_left(42) ^ 0x1656_67b1_9e37_79f9];
+        for b in &mut blocks {
+            for (k, s) in s.iter_mut().enumerate() {
+                let w = u64::from_le_bytes(b[k * 8..k * 8 + 8].try_into().expect("8 bytes"));
+                *s = (*s ^ w).wrapping_mul(P).rotate_left(29);
+            }
+        }
+        for s in s {
+            *h = (*h ^ s).wrapping_mul(P).rotate_left(29);
+        }
+    }
+    let mut words = blocks.remainder().chunks_exact(8);
+    for c in &mut words {
+        let w = u64::from_le_bytes(c.try_into().expect("8 bytes"));
+        *h = (*h ^ w).wrapping_mul(P).rotate_left(29);
+    }
+    let rest = words.remainder();
+    if !rest.is_empty() {
+        let mut w = [0u8; 8];
+        w[..rest.len()].copy_from_slice(rest);
+        *h = (*h ^ u64::from_le_bytes(w)).wrapping_mul(P).rotate_left(29);
+    }
+}
+
+/// Bytes from which a whole fingerprint is taken in parts at once.
+const PRINT_PARTS_FROM: u64 = 1 << 20;
+/// How many parts.
+const PRINT_PARTS: u64 = 4;
+
+/// Bytes of fingerprinting a worker thread is handed at once, at least.
+const PRINTS_AT_ONCE: u64 = 512 << 10;
+
+/// The fingerprint of the `n` bytes at `at`, read as they are now.
+fn part_print(at: u64, n: u64) -> u64 {
+    let mut h: u64 = 0x9e37_79b9_7f4a_7c15;
+    // (This thread's scratch: a fresh zeroed allocation for each, 80 MB of
+    // them a frame, cost as much as the reading.)
+    with_scratch(n as usize, |buf| {
+        read_title(at, buf);
+        mix_into(&mut h, buf);
+    });
+    h
+}
+
+/// The parts (address, bytes) a whole fingerprint of `[va, va + size)` is
+/// taken in: one, or [`PRINT_PARTS`] from [`PRINT_PARTS_FROM`] bytes.
+fn print_parts(va: u64, size: u64) -> Vec<(u64, u64)> {
+    if size < PRINT_PARTS_FROM {
+        return vec![(va, size)];
+    }
+    let each = size.div_ceil(PRINT_PARTS).next_multiple_of(8);
+    (0..PRINT_PARTS).map(|k| (k * each, (size.min((k + 1) * each)).saturating_sub(k * each))).filter(|&(_, n)| n > 0).map(|(off, n)| (va + off, n)).collect()
+}
+
+/// The whole fingerprint of `size` bytes whose parts ([`print_parts`])
+/// have the fingerprints `parts`.
+fn print_of_parts(size: u64, parts: &[u64]) -> u64 {
+    if size < PRINT_PARTS_FROM {
+        return parts[0];
+    }
+    let mut h: u64 = 0x9e37_79b9_7f4a_7c15;
+    for p in parts {
+        h = (h ^ p).wrapping_mul(0x0100_0000_01b3).rotate_left(29);
+    }
+    h
+}
+
+/// The fingerprint of `[va, va + size)` taken whole, in [`PRINT_PARTS`]
+/// parts at once when large (each part's own, mixed in order), on the
+/// worker threads (it started as many threads of its own each time).
+fn whole_print(va: u64, size: u64) -> u64 {
+    let parts = print_parts(va, size);
+    let prints = if parts.len() == 1 {
+        vec![part_print(parts[0].0, parts[0].1)]
+    } else {
+        super::workers::map(parts.len(), move |k| part_print(parts[k].0, parts[k].1))
+    };
+    print_of_parts(size, &prints)
+}
+
+/// [`print_of`] (whole) of each of `ranges` (address, bytes), their parts
+/// taken on the worker threads at once: what [`recheck`] fingerprints once
+/// a frame, up to 80 MB, was read and mixed on the submitting thread one
+/// texture after the other (15-18 ms of a frame while a scene streams in).
+/// Each is the print [`print_of`] gives of the same bytes.
+fn prints_of(ranges: &[(u64, u64)]) -> Vec<u64> {
+    // (range, first task, tasks); no tasks: by samples, taken here.
+    let mut tasks = Vec::new();
+    let spans: Vec<(usize, usize)> = ranges
+        .iter()
+        .map(|&(va, size)| {
+            let first = tasks.len();
+            if size <= WHOLE {
+                tasks.extend(print_parts(va, size));
+            }
+            (first, tasks.len() - first)
+        })
+        .collect();
+    // Handed out some [`PRINTS_AT_ONCE`] bytes at a time: thousands of
+    // 4 KiB textures one by one would cost more in the handing out.
+    let mut jobs: Vec<(usize, usize)> = Vec::new();
+    let (mut from, mut bytes) = (0, 0u64);
+    for (k, t) in tasks.iter().enumerate() {
+        bytes += t.1;
+        if bytes >= PRINTS_AT_ONCE || k + 1 == tasks.len() {
+            jobs.push((from, k + 1));
+            (from, bytes) = (k + 1, 0);
+        }
+    }
+    let n = jobs.len();
+    let prints: Vec<u64> = super::workers::map(n, move |j| tasks[jobs[j].0..jobs[j].1].iter().map(|t| part_print(t.0, t.1)).collect::<Vec<u64>>()).into_iter().flatten().collect();
+    ranges
+        .iter()
+        .zip(spans)
+        .map(|(&(va, size), (first, n))| if n == 0 { print_of(va, size, true) } else { print_of_parts(size, &prints[first..first + n]) | 1 })
+        .collect()
+}
+
+fn print_of(va: u64, size: u64, whole: bool) -> u64 {
+    let mut h: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut mix = |bytes: &[u8]| mix_into(&mut h, bytes);
+    if whole && size <= WHOLE {
+        // Never 0 (that is "not loaded").
+        return whole_print(va, size) | 1;
+    } else {
+        let mut buf = [0u8; 256];
+        let mut at = |offset: u64, n: usize| {
+            let n = n.min((size.saturating_sub(offset)) as usize);
+            read_title(va + offset, &mut buf[..n]);
+            mix(&buf[..n]);
+        };
+        at(0, 256);
+        for k in 1..64 {
+            at(size * k / 64 & !63, 64);
+        }
+        at(size.saturating_sub(256), 256);
+    }
+    // Never 0 (that is "not loaded").
+    h | 1
+}
+
+/// A descriptor slot shows `image` again through a view made before: what
+/// [`super::record::texture_view`] does besides making the view (it counts
+/// as used; unordered access is the GPU's writing, else it is loaded if
+/// its memory changed).
+pub(crate) fn shown(gpu: &Gpu, image: &Image, unordered: bool) {
+    image.used.store(crate::queue::frames_now(), Ordering::Relaxed);
+    if unordered {
+        image.mark_written();
+    } else {
+        load(gpu, image);
+    }
+}
+
+/// Loads the image from its title memory when that changed since the last
+/// load: every mip of every slice detiled into a staging buffer, copied in.
+pub(crate) fn load(gpu: &Gpu, image: &Image) {
+    let tracked = check_kernel(gpu, image);
+    if !tracked || (image.gpu_fed.load(Ordering::Relaxed) && fed_due(image, crate::queue::frames_now())) {
+        check_print(gpu, image);
+    }
+}
+
+/// Frames since its last look-up after which an image the GPU writes is
+/// no longer fingerprinted at each frame (but at its next look-up).
+const FED_USED_WITHIN: u64 = 60;
+
+/// Frames between the fingerprints of an image the GPU writes, at most.
+const FED_EVERY_MOST: u32 = 32;
+
+/// Whether the next fingerprint of `image` (one the GPU writes) is due in
+/// `frame`.
+fn fed_due(image: &Image, frame: u64) -> bool {
+    frame >= image.due.load(Ordering::Relaxed)
+}
+
+/// Frames to the next fingerprint after `quiet` in a row found no change.
+/// `XCL_VK_FED_BACKOFF=0`: every frame, however long it stayed the same.
+fn fed_every(quiet: u32) -> u32 {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("XCL_VK_FED_BACKOFF").map_or(true, |v| v != "0")) {
+        return 1;
+    }
+    1u32.checked_shl(quiet).unwrap_or(FED_EVERY_MOST).min(FED_EVERY_MOST)
+}
+
+/// A fingerprint of `image` (one the GPU writes) was taken in `frame`:
+/// the next is due the frame after if it had `changed`, else after twice
+/// as many frames as the last time, up to [`FED_EVERY_MOST`].
+fn fed_checked(image: &Image, frame: u64, changed: bool) {
+    let every = if changed {
+        image.quiet.store(0, Ordering::Relaxed);
+        1
+    } else {
+        fed_every(image.quiet.fetch_add(1, Ordering::Relaxed).saturating_add(1))
+    };
+    image.due.store(frame + u64::from(every), Ordering::Relaxed);
+}
+
+/// The title memory `image` loads from, worked out once (`None`: none).
+fn range_of(image: &Image) -> Option<(u64, u64, ResourceDesc)> {
+    let (va, desc) = image.source?;
+    if image.written.load(Ordering::Relaxed) || image.aspect() != vk::ImageAspectFlags::COLOR {
+        return None;
+    }
+    let range = *image.range.get_or_init(|| match crate::resource::texture_layout(&desc) {
+        Some(t) => t.planes.first().map(|p| (va + p.offset, p.layout.size)),
+        None => {
+            super::once(&format!("layout {}", desc.format()), format_args!("no console layout for a texture of format {}: it is not loaded", desc.format()));
+            None
+        }
+    });
+    range.map(|(at, size)| (at, size, desc))
+}
+
+/// With `XCL_VK_COUNTS=1` (diagnostics): how much of what an upload reads
+/// differs from what the last upload of the same memory read, counted by
+/// the share of 4 KiB pages changed ("upload again, pages changed %").
+fn count_same_pages(at: u64, size: u64) {
+    if !super::timing::counts_on() || size == 0 || size > 64 << 20 {
+        return;
+    }
+    static PRINTS: Mutex<Option<HashMap<(u64, u64), Vec<u64>>>> = Mutex::new(None);
+    let mut bytes = vec![0u8; size as usize];
+    read_title(at, &mut bytes);
+    let now: Vec<u64> = bytes
+        .chunks(4096)
+        .map(|c| {
+            let mut h = 0x9e37_79b9_7f4a_7c15u64;
+            mix_into(&mut h, c);
+            h
+        })
+        .collect();
+    let mut all = PRINTS.lock().unwrap_or_else(|e| e.into_inner());
+    match all.get_or_insert_default().insert((at, size), now.clone()) {
+        None => super::timing::counted("upload first", 0),
+        Some(old) => {
+            let changed = old.iter().zip(&now).filter(|(a, b)| a != b).count();
+            let percent = (changed * 100).div_ceil(now.len().max(1)) as u32;
+            let bucket = match percent {
+                0 => 0,
+                1..=10 => 10,
+                11..=50 => 50,
+                51..=99 => 99,
+                _ => 100,
+            };
+            super::timing::counted("upload again, pages changed %", bucket);
+        }
+    }
+}
+
+fn upload_now(gpu: &Gpu, image: &Image, desc: &ResourceDesc) {
+    let Some((va, _)) = image.source else { return };
+    let Some(texture) = crate::resource::texture_layout(desc) else { return };
+    let Some(plane) = texture.planes.first() else { return };
+    settle_gpu_writes(gpu, va + plane.offset, va + plane.offset + plane.layout.size);
+    count_same_pages(va + plane.offset, plane.layout.size);
+    if let Err(e) = upload(gpu, image, va + plane.offset, &plane.layout) {
+        super::once(&format!("upload {}", desc.format()), format_args!("a texture upload failed: {e:#}"));
+    }
+}
+
+/// `XCL_VK_UPLOADS=<frame>`: the uploads from that frame on (the first
+/// 400), each with its texture and why (diagnostics).
+fn say_upload(image: &Image, at: u64, size: u64, desc: &ResourceDesc, why: &str) {
+    static FROM: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    let Some(from) = *FROM.get_or_init(|| std::env::var("XCL_VK_UPLOADS").ok().and_then(|v| v.trim().parse().ok())) else { return };
+    let frame = crate::queue::frames_now();
+    if frame < from || SAID.fetch_add(1, Ordering::Relaxed) >= 400 {
+        return;
+    }
+    let (w, h, d, mips) = desc.size();
+    tracing::info!(frame, format = desc.format(), w, h, d, mips, bytes = size, address = format_args!("{at:#x}"), fed = image.gpu_fed.load(Ordering::Relaxed), used = image.used.load(Ordering::Relaxed), "an upload: {why}");
+    if size >= 1 << 20 && SAID.load(Ordering::Relaxed) < 60 {
+        // The other images over its memory, and the GPU's copies into it.
+        for other in all_of_resources() {
+            let Some((va, od)) = other.source else { continue };
+            let bytes = crate::resource::texture_layout(&od).and_then(|t| t.planes.first().map(|p| p.layout.size)).unwrap_or(0);
+            if std::ptr::eq(&*other, image) || va >= at + size || va + bytes.max(1) <= at {
+                continue;
+            }
+            let (w, h, _, mips) = od.size();
+            tracing::info!(format = od.format(), w, h, mips, address = format_args!("{va:#x}"), bytes, written = other.written.load(Ordering::Relaxed), used = other.used.load(Ordering::Relaxed), "  another image over its memory");
+        }
+        let copies = COPIED.lock().unwrap_or_else(|e| e.into_inner());
+        for &(dst, len, f) in copies.iter().filter(|&&(dst, len, _)| dst < at + size && dst + len > at) {
+            tracing::info!(dst = format_args!("{dst:#x}"), len, frame = f, "  a GPU memory copy into it");
+        }
+    }
+}
+
+/// The GPU's last memory copies: (destination, bytes, frame), for
+/// [`say_upload`].
+static COPIED: Mutex<std::collections::VecDeque<(u64, u64, u64)>> = Mutex::new(std::collections::VecDeque::new());
+
+/// Notes a GPU memory copy (`XCL_VK_UPLOADS`, diagnostics).
+pub(crate) fn note_copy(dst: u64, len: u64) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("XCL_VK_UPLOADS").is_some()) {
+        return;
+    }
+    let mut c = COPIED.lock().unwrap_or_else(|e| e.into_inner());
+    if c.len() >= 4096 {
+        c.pop_front();
+    }
+    c.push_back((dst, len, crate::queue::frames_now()));
+}
+
+/// Loads `image` again if the kernel saw its memory written since; false
+/// if the kernel does not track it (nothing done).
+fn check_kernel(gpu: &Gpu, image: &Image) -> bool {
+    let Some((at, size, desc)) = range_of(image) else { return false };
+    let Some((generation, watch)) = written_generation(at, size) else { return false };
+    let _ = watch;
+    image.tracked.store(true, Ordering::Relaxed);
+    if image.print.swap(generation, Ordering::Relaxed) != generation {
+        say_upload(image, at, size, &desc, "the kernel saw a write");
+        upload_now(gpu, image, &desc);
+        // Not known until the next fingerprint.
+        image.fp.store(0, Ordering::Relaxed);
+    }
+    true
+}
+
+/// Whether `image`'s pages are also mapped at another address (worked out
+/// when it is first rechecked): then it is GPU-fed from the start
+/// (fingerprinted once a frame while used), the kernel's tracking of its
+/// own address seeing none of the writes through the other. The intro's
+/// video planes were green until the audit happened on each (runs
+/// movie1-4); fingerprinting them at each load instead cost 116 ms a frame
+/// while loading the world (run 89). `XCL_VK_ALIASED=track`: as before.
+#[cfg(not(windows))]
+fn aliased(image: &Image, at: u64, size: u64, desc: &ResourceDesc) -> bool {
+    static TRACK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *TRACK.get_or_init(|| std::env::var("XCL_VK_ALIASED").is_ok_and(|v| v == "track")) {
+        return false;
+    }
+    *image.aliased.get_or_init(|| {
+        let yes = xl_nt::um::shown_elsewhere(at as usize, size as usize);
+        // Logged for the big ones (a video's planes); 16,146 small ones in the intro alone.
+        if yes && size >= 1 << 20 {
+            let (w, h, _, mips) = desc.size();
+            tracing::info!(format = desc.format(), w, h, mips, bytes = size, address = format_args!("{at:#x}"), "a texture's pages are mapped at another address too: fingerprinted, not tracked by the kernel");
+        }
+        yes
+    })
+}
+
+#[cfg(windows)]
+fn aliased(_: &Image, _: u64, _: u64, _: &ResourceDesc) -> bool {
+    false
+}
+
+/// Loads `image` again if its memory's fingerprint changed (or it was
+/// never loaded). A tracked image changed with no write the kernel saw is
+/// fed by the GPU from then on.
+fn check_print(gpu: &Gpu, image: &Image) {
+    let Some((at, size, _)) = range_of(image) else { return };
+    // Tracked images are fingerprinted for what the GPU writes (a video's
+    // frames change all over): samples are enough. Untracked ones whole (a
+    // font atlas gains a few glyphs at a time).
+    check_print_is(gpu, image, print_of(at, size, true));
+}
+
+/// [`check_print`] of each of `images`, in order, their fingerprints taken
+/// at once ([`prints_of`]).
+fn check_prints(gpu: &Gpu, images: &[Arc<Image>]) {
+    let with: Vec<(usize, (u64, u64))> = images.iter().enumerate().filter_map(|(k, i)| range_of(i).map(|(at, size, _)| (k, (at, size)))).collect();
+    let ranges: Vec<(u64, u64)> = with.iter().map(|w| w.1).collect();
+    for (&(k, _), print) in with.iter().zip(prints_of(&ranges)) {
+        check_print_is(gpu, &images[k], print);
+    }
+}
+
+/// [`check_print`], the fingerprint of its memory taken: `print`.
+fn check_print_is(gpu: &Gpu, image: &Image, print: u64) {
+    let Some((at, size, desc)) = range_of(image) else { return };
+    let old = image.fp.swap(print, Ordering::Relaxed);
+    let never = image.print.load(Ordering::Relaxed) == 0;
+    if image.gpu_fed.load(Ordering::Relaxed) {
+        // (A load after a write the kernel saw left no fingerprint: that
+        // was a change too.)
+        fed_checked(image, crate::queue::frames_now(), old != print);
+    }
+    if old == print && !never {
+        return;
+    }
+    if old != 0 || never {
+        if old != 0 && image.tracked.load(Ordering::Relaxed) && !image.gpu_fed.swap(true, Ordering::Relaxed) {
+            let (w, h, _, mips) = desc.size();
+            tracing::info!(format = desc.format(), w, h, mips, bytes = size, address = format_args!("{at:#x}"), "a texture's memory changed with no write the kernel saw (the GPU writes it): fingerprinted from now on");
+            fed_checked(image, crate::queue::frames_now(), true);
+        }
+        say_upload(image, at, size, &desc, if never { "never loaded" } else { "its fingerprint changed" });
+        upload_now(gpu, image, &desc);
+        if never {
+            image.print.store(1 << 62, Ordering::Relaxed);
+        }
+    }
+}
+
+fn upload(gpu: &Gpu, image: &Image, va: u64, layout: &xl_formats::texture::Layout) -> Result<()> {
+    super::timing::uploaded(layout.size);
+    super::timing::part(super::timing::Part::Upload, || upload_timed(gpu, image, va, layout))
+}
+
+/// When an upload's bytes are read and detiled, `XCL_VK_UPLOAD_LATER`:
+/// * `0`: in the call, by the caller, as before;
+/// * not set (2 here): by the worker threads when the caller is in a heap
+///   sync or a texture recheck, which returns once they are done
+///   ([`super::ahead::fills`]): the title's memory is read during the same
+///   call as before, by several threads at once;
+/// * `1`: by the worker threads always, done by the time the copy is
+///   submitted ([`super::ahead::upload_later`]): the title's memory is
+///   read up to a submission later than the load that asked. (A write in
+///   between is still seen by the next poll or fingerprint, as one during
+///   the read was.) Not the default: not yet run in the game.
+///
+/// -1: not read yet.
+static LATER: std::sync::atomic::AtomicI8 = std::sync::atomic::AtomicI8::new(-1);
+
+fn later() -> bool {
+    let mode = match LATER.load(Ordering::Relaxed) {
+        -1 => {
+            let mode = match std::env::var("XCL_VK_UPLOAD_LATER").as_deref().map(str::trim) {
+                Ok("0") => 0,
+                Ok("1") => 1,
+                _ => 2,
+            };
+            LATER.store(mode, Ordering::Relaxed);
+            mode
+        }
+        v => v,
+    };
+    mode == 1 || (mode == 2 && super::ahead::filling())
+}
+
+/// Bytes a thread's scratch buffer keeps between uses, at most.
+const SCRATCH_KEPT: usize = 64 << 20;
+
+/// Runs `f` with `size` scratch bytes of this thread's (their contents
+/// whatever the last use left: `f` writes before it reads). An upload read
+/// the texture into a fresh zeroed allocation each time, 200-600 MB a
+/// frame while a scene streams in: the zeroing and the page faults of new
+/// memory cost as much as the read itself (`upload_cost`).
+fn with_scratch<T>(size: usize, f: impl FnOnce(&mut [u8]) -> T) -> T {
+    thread_local! {
+        static SCRATCH: std::cell::Cell<Vec<u8>> = const { std::cell::Cell::new(Vec::new()) };
+    }
+    // Taken out while in use (a nested use gets its own).
+    let mut v = SCRATCH.with(std::cell::Cell::take);
+    if v.len() < size {
+        // (Cleared first: nothing to carry over if it moves.)
+        v.clear();
+        v.resize(size, 0);
+    }
+    let r = f(&mut v[..size]);
+    if v.capacity() <= SCRATCH_KEPT {
+        SCRATCH.with(|s| s.set(v));
+    }
+    r
+}
+
+/// A (mip, slice) of an upload: where its linear bytes are in staging,
+/// and their shape.
+#[derive(Clone, Copy)]
+struct Part {
+    mip: u32,
+    slice: u32,
+    offset: usize,
+    row: usize,
+    bytes: usize,
+    width: u32,
+    height: u32,
+    depth: usize,
+}
+
+fn upload_timed(gpu: &Gpu, image: &Image, va: u64, layout: &xl_formats::texture::Layout) -> Result<()> {
+    let n = layout.desc.element_bytes as usize;
+    let block = layout.desc.block.max(1);
+    let is3d = image.kind == vk::ImageType::TYPE_3D;
+    let slices = if is3d { 1 } else { image.layers };
+    let mips = image.mips.min(layout.mips.len() as u32);
+    // Linear sizes of every (mip, slice).
+    let mut parts = Vec::new();
+    let mut total = 0usize;
+    for mip in 0..mips {
+        let m = &layout.mips[mip as usize];
+        let row = m.width as usize * n;
+        let depth = if is3d { m.depth.max(1) as usize } else { 1 };
+        let bytes = row * m.height as usize * depth;
+        for slice in 0..slices {
+            parts.push(Part { mip, slice, offset: total, row, bytes, width: m.width, height: m.height, depth });
+            total += bytes.next_multiple_of(16);
+        }
+    }
+    if total == 0 {
+        return Ok(());
+    }
+    let extent = image.extent;
+    let copy_of = move |p: &Part| {
+        let texels = |e: u32, full: u32| (e * block).min((full >> p.mip).max(1));
+        vk::BufferImageCopy::default()
+            .buffer_offset(p.offset as u64)
+            .buffer_row_length(p.width * block)
+            .buffer_image_height(p.height * block)
+            .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).mip_level(p.mip).base_array_layer(p.slice).layer_count(1))
+            .image_extent(vk::Extent3D { width: texels(p.width, extent.width), height: texels(p.height, extent.height), depth: if is3d { p.depth as u32 } else { 1 } })
+    };
+    let record = |cb: vk::CommandBuffer, buffer: vk::Buffer, base: u64, mut copies: Vec<vk::BufferImageCopy>| {
+        for c in &mut copies {
+            c.buffer_offset += base;
+        }
+        super::record::full_barrier(gpu, cb);
+        // SAFETY: recording a copy into our image, in GENERAL layout.
+        unsafe { gpu.device.cmd_copy_buffer_to_image(cb, buffer, image.image, vk::ImageLayout::GENERAL, &copies) };
+        super::record::full_barrier(gpu, cb);
+    };
+    if later() {
+        // What detiles is known without the bytes (a detile fails before
+        // it copies anything): those are copied, as when detiled here.
+        parts.retain(|p| layout.detile_fits(layout.size as usize, p.mip, p.slice, p.bytes, p.row, p.row * p.height as usize).is_ok());
+        if parts.is_empty() {
+            return Ok(());
+        }
+        let copies: Vec<vk::BufferImageCopy> = parts.iter().map(copy_of).collect();
+        let layout = layout.clone();
+        return super::ahead::upload_later(
+            gpu,
+            total as u64,
+            |cb, buffer, base| record(cb, buffer, base, copies),
+            move |staging| {
+                with_scratch(layout.size as usize, |tiled| {
+                    super::timing::part(super::timing::Part::UploadRead, || read_title(va, tiled));
+                    for p in &parts {
+                        let out = &mut staging[p.offset..p.offset + p.bytes];
+                        if layout.detile(tiled, p.mip, p.slice, out, p.row, p.row * p.height as usize).is_err() {
+                            // (Not reached: it fits.)
+                            out.fill(0);
+                        }
+                    }
+                });
+            },
+        );
+    }
+    with_scratch(layout.size as usize, |tiled| {
+        super::timing::part(super::timing::Part::UploadRead, || read_title(va, tiled));
+        let tiled = &*tiled;
+        // Detiled straight into staging, ahead of the next submission (the
+        // one that reads it, or before it).
+        super::ahead::upload(
+            gpu,
+            total as u64,
+            |staging| {
+                let mut copies = Vec::new();
+                for p in &parts {
+                    let out = &mut staging[p.offset..p.offset + p.bytes];
+                    if layout.detile(tiled, p.mip, p.slice, out, p.row, p.row * p.height as usize).is_err() {
+                        continue;
+                    }
+                    copies.push(copy_of(p));
+                }
+                (!copies.is_empty()).then_some(copies)
+            },
+            |cb, buffer, base, copies| record(cb, buffer, base, copies),
+        )
+    })
+}
+
+/// Every image of a resource object (diagnostics).
+pub(crate) fn all_of_resources() -> Vec<Arc<Image>> {
+    let mut all: Vec<Arc<Image>> = BY_RESOURCE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or_else(Vec::new, |m| m.values().map(|(_, i)| i.clone()).collect());
+    all.extend(BY_ADDRESS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or_else(Vec::new, |m| m.values().cloned().collect::<Vec<_>>()));
+    all
+}
+
+/// The kinds of texture the GPU writes and the title's CPU reads back, as
+/// VIctoria's `texback`: (width, height, format). The water's four
+/// compute-written maps (the CPU samples them for what floats; read as
+/// zeros, boats sank) and the phone camera's 960x536 RGBA8 photo target
+/// (the title encodes its JPEG from title memory). `XCL_VK_TEXBACK` gives
+/// another list (`WxHfF,...`; empty: none).
+fn texback_kinds() -> &'static [(u32, u32, u32)] {
+    static KINDS: std::sync::OnceLock<Vec<(u32, u32, u32)>> = std::sync::OnceLock::new();
+    KINDS.get_or_init(|| {
+        let list = std::env::var("XCL_VK_TEXBACK").unwrap_or_else(|_| "256x256f41,256x256f16,64x64f16,128x128f36,960x536f28".into());
+        list.split(',')
+            .filter_map(|k| {
+                let (size, format) = k.trim().split_once('f')?;
+                let (w, h) = size.split_once('x')?;
+                Some((w.parse().ok()?, h.parse().ok()?, format.parse().ok()?))
+            })
+            .collect()
+    })
+}
+
+/// Where `image` goes back to and its description, if it is of `kinds` and
+/// the GPU wrote it since the last time (taken: once per write).
+fn due(image: &Image, kinds: &[(u32, u32, u32)]) -> Option<(u64, ResourceDesc)> {
+    let (va, desc) = image.source?;
+    let (w, h, _, _) = desc.size();
+    if image.aspect() != vk::ImageAspectFlags::COLOR || !kinds.contains(&(w as u32, h, desc.format())) {
+        return None;
+    }
+    image.unsent.swap(false, Ordering::Relaxed).then_some((va, desc))
+}
+
+/// Copies the textures of [`texback_kinds`] the GPU has written back into
+/// their title memory, tiled the console's way (at each present: the CPU
+/// sees what the last frame left, as before the console's GPU has run).
+pub(crate) fn write_back(gpu: &Gpu) {
+    let kinds = texback_kinds();
+    if kinds.is_empty() {
+        return;
+    }
+    static SCAN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *SCAN.get_or_init(|| std::env::var("XCL_VK_TEXBACK_SCAN").map_or(true, |v| v.trim() != "0")) {
+        for (image, va, desc) in all_due(kinds) {
+            if let Err(e) = write_back_one(gpu, &image, va, &desc) {
+                super::once(&format!("texback {}", desc.format()), format_args!("a texture was not copied back: {e:#}"));
+            }
+        }
+        return;
+    }
+    for image in all_of_resources() {
+        let Some((va, desc)) = due(&image, kinds) else { continue };
+        if let Err(e) = write_back_one(gpu, &image, va, &desc) {
+            super::once(&format!("texback {}", desc.format()), format_args!("a texture was not copied back: {e:#}"));
+        }
+    }
+}
+
+/// The images that are [`due`], in the order [`all_of_resources`] lists
+/// them, each taken as there: found in the maps without a reference to
+/// every image first (tens of thousands at each present, for the few of
+/// [`texback_kinds`]: 2 ms of the title's present in the cutscenes, run
+/// fps-tl5). `XCL_VK_TEXBACK_SCAN=0`: every image listed first, as before.
+fn all_due(kinds: &[(u32, u32, u32)]) -> Vec<(Arc<Image>, u64, ResourceDesc)> {
+    let mut out = Vec::new();
+    if let Some(m) = BY_RESOURCE.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        out.extend(m.values().filter_map(|(_, i)| due(i, kinds).map(|(va, desc)| (i.clone(), va, desc))));
+    }
+    if let Some(m) = BY_ADDRESS.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        out.extend(m.values().filter_map(|i| due(i, kinds).map(|(va, desc)| (i.clone(), va, desc))));
+    }
+    out
+}
+
+fn write_back_one(gpu: &Gpu, image: &Image, va: u64, desc: &ResourceDesc) -> Result<()> {
+    let Some(texture) = crate::resource::texture_layout(desc) else { return Ok(()) };
+    let Some(plane) = texture.planes.first() else { return Ok(()) };
+    let layout = &plane.layout;
+    let n = layout.desc.element_bytes as usize;
+    let m = layout.mips.first().ok_or_else(|| anyhow::anyhow!("no mip"))?;
+    let row = m.width as usize * n;
+    let bytes = row * m.height as usize;
+    // Uploads to it not yet submitted come first.
+    super::record::flush_ahead(gpu)?;
+    let host = gpu.host_buffer(bytes as u64, vk::BufferUsageFlags::TRANSFER_DST)?;
+    let block = layout.desc.block.max(1);
+    let copy = vk::BufferImageCopy::default()
+        .buffer_row_length(m.width * block)
+        .buffer_image_height(m.height * block)
+        .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1))
+        .image_extent(vk::Extent3D { width: (m.width * block).min(image.extent.width), height: (m.height * block).min(image.extent.height), depth: 1 });
+    let ran = gpu.run_once(|cb| {
+        super::record::full_barrier(gpu, cb);
+        // SAFETY: recording a copy out of our image, in GENERAL layout.
+        unsafe { gpu.device.cmd_copy_image_to_buffer(cb, image.image, vk::ImageLayout::GENERAL, host.buffer, &[copy]) };
+        super::record::full_barrier(gpu, cb);
+    });
+    if ran.is_ok() {
+        let mut tiled = vec![0u8; layout.size as usize];
+        let at = va + plane.offset;
+        read_title(at, &mut tiled);
+        // SAFETY: the mapping holds `bytes`.
+        let linear = unsafe { std::slice::from_raw_parts(host.ptr, bytes) };
+        if layout.tile(&mut tiled, 0, 0, linear, row, bytes).is_ok() {
+            crate::host::write_from(at as *mut u8, &tiled);
+        }
+    }
+    host.destroy(gpu);
+    ran
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The lane records a submission while the title's thread presents and
+    /// collects: an image let go of meanwhile is named by a command buffer
+    /// no submission counts yet, and stays until that one has run too.
+    #[test]
+    fn an_image_let_go_of_outlives_the_submission_being_recorded() {
+        assert_eq!(gone_after(40, false, false), 40);
+        assert_eq!(gone_after(40, true, false), 41);
+        assert_eq!(gone_after(40, false, true), 41);
+        // Work ahead may be flushed alone before the recording is submitted.
+        assert_eq!(gone_after(40, true, true), 42);
+    }
+
+    fn shared(pages: u64) -> u64 {
+        // On its own 64 KiB pieces with a free one each side, so tests at
+        // once never share the pieces write tracking splits by.
+        const PIECE: u64 = 64 << 10;
+        let len = (pages * 4096).next_multiple_of(PIECE);
+        // SAFETY: fresh mappings, ours alone; the reserve is never unmapped.
+        unsafe {
+            let reserve = libc::mmap(std::ptr::null_mut(), (len + 4 * PIECE) as usize, libc::PROT_NONE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0);
+            assert_ne!(reserve, libc::MAP_FAILED);
+            let at = (reserve as u64 + PIECE).next_multiple_of(PIECE) + PIECE;
+            let fd = libc::memfd_create(c"images-test".as_ptr(), libc::MFD_CLOEXEC);
+            assert_eq!(libc::ftruncate(fd, len as i64), 0);
+            let p = libc::mmap(at as *mut _, len as usize, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED | libc::MAP_FIXED, fd, 0);
+            libc::close(fd);
+            assert_eq!(p as u64, at);
+            at
+        }
+    }
+
+    /// A texture's generation stays while its memory is not written and
+    /// grows when a poll finds it written; textures sharing its pages
+    /// (an alias of another size, a neighbour in the same page) are tracked
+    /// too, and each sees the writes to its own bytes.
+    /// Only what the GPU wrote since the last write-back goes back, once:
+    /// an image is kept after the title releases its resource, and its
+    /// memory may hold the title's other data by then (copying every image
+    /// ever written, each frame, put stale pixels over live pointers).
+    /// What the GPU's copies wrote reaches the textures' write watches once
+    /// the GPU has run the copy, not before, and only the watches over it.
+    #[test]
+    fn a_gpu_copy_into_texture_memory_counts_as_a_write_once_it_ran() {
+        let name = "a_gpu_copy_into_texture_memory_counts_as_a_write_once_it_ran";
+        let gpu = match xl_vk::gpu() {
+            Ok(g) => g,
+            Err(e) => return xl_vk::skip_test(name, e),
+        };
+        if let Err(why) = crate::dirty::available() {
+            return xl_vk::skip_test(name, why);
+        }
+        // Title-like memory: a memfd mapped shared, 64 KiB aligned.
+        let len = 256u64 << 10;
+        // SAFETY: fresh mappings of our own.
+        let at = unsafe {
+            let reserve = libc::mmap(std::ptr::null_mut(), (len * 2) as usize, libc::PROT_NONE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0);
+            assert_ne!(reserve, libc::MAP_FAILED);
+            let at = (reserve as u64).next_multiple_of(64 << 10);
+            let fd = libc::memfd_create(c"gpu-wrote-test".as_ptr(), libc::MFD_CLOEXEC);
+            assert_eq!(libc::ftruncate(fd, len as i64), 0);
+            let p = libc::mmap(at as *mut _, len as usize, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED | libc::MAP_FIXED, fd, 0);
+            libc::close(fd);
+            assert_eq!(p as u64, at);
+            at
+        };
+        let texture = crate::dirty::watch(at, 64 << 10).expect("watched");
+        let other = crate::dirty::watch(at + (128 << 10), 64 << 10).expect("watched");
+        let (t0, o0) = (texture.generation(), other.generation());
+        // Not run yet: a value the GPU has not reached.
+        gpu_wrote(u64::MAX, vec![(at + 0x100, at + 0x200)]);
+        gpu_writes_done(gpu);
+        assert_eq!(texture.generation(), t0, "the copy has not run");
+        // A read of that memory has it to wait for; one elsewhere has not.
+        assert_eq!(gpu_write_over(at, at + 0x180), Some(u64::MAX));
+        assert_eq!(gpu_write_over(at + 0x200, at + 0x1000), None, "ranges end before their end");
+        assert_eq!(gpu_write_over(at + (128 << 10), at + (192 << 10)), None);
+        GPU_WROTE.lock().unwrap().retain(|(v, _)| *v != u64::MAX);
+        assert_eq!(gpu_write_over(at, at + 0x180), None);
+        // Run (a value already reached).
+        gpu_wrote(0, vec![(at + 0x100, at + 0x200)]);
+        gpu_writes_done(gpu);
+        assert!(texture.generation() > t0, "the texture under the copy is due again");
+        assert_eq!(other.generation(), o0, "a texture elsewhere is not");
+        // Run: nothing left to wait for.
+        assert!(!settle_gpu_writes(gpu, at, at + 0x1000));
+    }
+
+    /// Image memory given back is handed out again: first fit, aligned,
+    /// ranges merged with their neighbours.
+    #[test]
+    fn image_memory_given_back_is_used_again() {
+        let mut free = vec![(0u64, 1000u64)];
+        assert_eq!(fit(&mut free, 100, 64), Some(0));
+        assert_eq!(fit(&mut free, 100, 64), Some(128));
+        assert_eq!(free, vec![(100, 28), (228, 772)]);
+        assert_eq!(fit(&mut free, 50, 1), Some(228), "28 bytes is too small");
+        unfit(&mut free, 0, 100);
+        assert_eq!(free, vec![(0, 128), (278, 722)]);
+        unfit(&mut free, 128, 100);
+        unfit(&mut free, 228, 50);
+        assert_eq!(free, vec![(0, 1000)], "all of it back as one range");
+        assert_eq!(fit(&mut free, 1001, 1), None);
+    }
+
+    #[test]
+    fn a_texture_is_written_back_once_per_gpu_write() {
+        let name = "a_texture_is_written_back_once_per_gpu_write";
+        let gpu = match xl_vk::gpu() {
+            Ok(g) => g,
+            Err(e) => return xl_vk::skip_test(name, e),
+        };
+        let mut w = [0u32; 14];
+        // dimension 3 (2D), 64x64, depth 1, mips 1, format 16 (R32G32_FLOAT).
+        w[0] = 3;
+        w[4] = 64;
+        w[6] = 64;
+        w[7] = 1 | 1 << 16;
+        w[8] = 16;
+        w[9] = 1;
+        let desc = crate::resource::ResourceDesc::from_words(&w);
+        let image = make(gpu, &desc, 0x7_0000).expect("an image");
+        let kinds = [(64, 64, 16)];
+        assert!(due(&image, &kinds).is_none(), "never written by the GPU");
+        image.mark_written();
+        assert_eq!(due(&image, &kinds).map(|d| d.0), Some(0x7_0000));
+        assert!(due(&image, &kinds).is_none(), "nothing written since");
+        assert!(image.written.load(Ordering::Relaxed), "still the GPU's");
+        image.mark_written();
+        assert!(due(&image, &[(64, 64, 41)]).is_none(), "not of the kinds");
+        // Found among the images of the maps the same way ([`all_due`]):
+        // once per write, and only of the kinds.
+        let at = 0x7_3000_0000u64;
+        let placed = of_placed(gpu, at, &desc).expect("a placed image");
+        let mine = |all: Vec<(Arc<Image>, u64, ResourceDesc)>| all.iter().filter(|d| Arc::ptr_eq(&d.0, &placed)).map(|d| d.1).collect::<Vec<_>>();
+        // (Kinds of its own, so no other test's images are taken.)
+        assert_eq!(mine(all_due(&[(64, 64, 41)])), [0u64; 0], "not of the kinds");
+        placed.mark_written();
+        assert_eq!(mine(all_due(&[(64, 64, 41)])), [0u64; 0], "not of the kinds, and not taken");
+        let listed = all_of_resources().iter().filter(|i| Arc::ptr_eq(i, &placed)).count();
+        assert_eq!(listed, 1, "listed as before");
+        let found = mine(all_due(&[(7, 7, 7)]));
+        assert!(found.is_empty());
+        assert_eq!(placed.unsent.load(Ordering::Relaxed), true, "still due");
+        assert_eq!(due(&placed, &kinds).map(|d| d.0), placed.source.map(|s| s.0), "as one by one");
+        placed.mark_written();
+        // (Other tests' images of 64x64 format 16 may be taken with it:
+        // none of them is written back in a test.)
+        assert_eq!(mine(all_due(&kinds)), [placed.source.expect("its memory").0]);
+        assert!(mine(all_due(&kinds)).is_empty(), "nothing written since");
+        let_go_placed(at);
+    }
+
+    /// A present's eviction asked for on our thread runs, once for those
+    /// asked before it began.
+    #[test]
+    fn evictions_asked_for_run_behind() {
+        let name = "evictions_asked_for_run_behind";
+        let gpu = match xl_vk::gpu() {
+            Ok(g) => g,
+            Err(e) => return xl_vk::skip_test(name, e),
+        };
+        let before = EVICT_ASKED.lock().unwrap().1;
+        for _ in 0..3 {
+            evict_later(gpu);
+        }
+        if !evict_behind() {
+            // (`XCL_VK_EVICT_BEHIND=0`: each ran in its call.)
+            return;
+        }
+        let began = std::time::Instant::now();
+        let mut a = EVICT_ASKED.lock().unwrap();
+        while (a.0 || a.1 == before) && began.elapsed() < std::time::Duration::from_secs(20) {
+            a = EVICT_CHANGED.wait_timeout(a, std::time::Duration::from_millis(50)).unwrap().0;
+        }
+        assert!(!a.0 && a.1 > before, "it ran");
+        assert!(a.1 - before <= 3, "no more often than asked");
+    }
+
+    /// Integer targets are cleared to the clear color made integers.
+    #[test]
+    fn integer_targets_clear_to_integers() {
+        // SAFETY: reading the union the format chose.
+        unsafe {
+            assert_eq!(super::super::formats::clear_color(vk::Format::R32_UINT, [3.0, 7.9, -1.0, 0.0]).uint32, [3, 7, 0, 0]);
+            assert_eq!(super::super::formats::clear_color(vk::Format::R16G16_SINT, [-2.0, 5.0, 0.0, 0.0]).int32, [-2, 5, 0, 0]);
+            assert_eq!(super::super::formats::clear_color(vk::Format::R8G8B8A8_UNORM, [0.5, 1.0, 0.0, 1.0]).float32, [0.5, 1.0, 0.0, 1.0]);
+        }
+    }
+
+    /// A texture described with 0 mips has the full chain, and is the image
+    /// of a description naming that chain; one of fewer mips is not; a 3D
+    /// image is viewed one depth slice at a time as a 2D target.
+    #[test]
+    fn mips_aliases_and_3d_slices() {
+        let name = "mips_aliases_and_3d_slices";
+        let gpu = match xl_vk::gpu() {
+            Ok(g) => g,
+            Err(e) => return xl_vk::skip_test(name, e),
+        };
+        let desc_of = |dim: u32, depth: u32, mips: u32, format: u32| {
+            let mut w = [0u32; 14];
+            w[0] = dim;
+            w[4] = 64;
+            w[6] = 64;
+            w[7] = depth | mips << 16;
+            w[8] = format;
+            w[9] = 1;
+            crate::resource::ResourceDesc::from_words(&w)
+        };
+        let desc = |dim, depth, mips| desc_of(dim, depth, mips, 28);
+        let full = desc(3, 1, 0);
+        let i = std::sync::Arc::new(make(gpu, &full, 0).expect("an image"));
+        assert_eq!(i.mips, 7, "64x64 with 0 mips: the full chain");
+        let at = 0x7_1230_0000;
+        note_memory(at, &full, &i);
+        let same = same_memory(at, &desc(3, 1, 7)).expect("the full chain spelled out: the same image");
+        assert!(std::sync::Arc::ptr_eq(&same, &i));
+        // Mip 0 of a 3-mip texture is elsewhere (smallest mips first).
+        assert!(same_memory(at, &desc(3, 1, 3)).is_none(), "fewer mips: not that image");
+        // R16G16B16A16_FLOAT: 8 bytes a texel.
+        assert!(same_memory(at, &desc_of(3, 1, 1, 10)).is_none(), "another texel size: not that image");
+        // 3D, 8 deep: slice 5 of mip 0, slice 1 of mip 2 (2 deep there).
+        let v = make(gpu, &desc(4, 8, 3), 0).expect("a 3D image");
+        let five = v.view(gpu, vk::Format::UNDEFINED, Some(vk::ImageViewType::TYPE_2D), 0, 1, 5, 1, false).expect("slice 5");
+        let zero = v.view(gpu, vk::Format::UNDEFINED, Some(vk::ImageViewType::TYPE_2D), 0, 1, 0, 1, false).expect("slice 0");
+        assert_ne!(five, zero, "slice 5 is its own view, not clamped to slice 0");
+        assert!(v.view(gpu, vk::Format::UNDEFINED, Some(vk::ImageViewType::TYPE_2D), 2, 1, 1, 1, false).is_some());
+        // Slices 2..6 at once (a clear of a 3D target's W slices).
+        assert!(v.view(gpu, vk::Format::UNDEFINED, Some(vk::ImageViewType::TYPE_2D_ARRAY), 0, 1, 2, 4, false).is_some());
+    }
+
+    /// A depth image read through a color format (a shadow map as
+    /// R32_FLOAT, its stencil as R8_UINT) is viewed by aspect in its own
+    /// format: each a view, and distinct ones.
+    #[test]
+    fn depth_images_are_read_by_aspect() {
+        let name = "depth_images_are_read_by_aspect";
+        let gpu = match xl_vk::gpu() {
+            Ok(g) => g,
+            Err(e) => return xl_vk::skip_test(name, e),
+        };
+        let mut w = [0u32; 14];
+        // 2D 64x64, 1 mip, D32_FLOAT_S8X24_UINT (20), depth-stencil allowed.
+        (w[0], w[4], w[6], w[7], w[8], w[9], w[12]) = (3, 64, 64, 1 | 1 << 16, 20, 1, 2);
+        let i = make(gpu, &crate::resource::ResourceDesc::from_words(&w), 0).expect("a depth image");
+        assert!(super::super::formats::has_stencil(i.format), "{:?}", i.format);
+        let depth = i.view(gpu, vk::Format::R32_SFLOAT, None, 0, 1, 0, 1, true).expect("depth through R32_FLOAT");
+        let stencil = i.view(gpu, vk::Format::R8_UINT, None, 0, 1, 0, 1, true).expect("stencil through R8_UINT");
+        let own = i.view(gpu, vk::Format::UNDEFINED, None, 0, 1, 0, 1, true).expect("its own view");
+        assert_eq!(depth, own, "a depth read is the image's own depth view");
+        assert_ne!(depth, stencil);
+    }
+
+    /// A depth image's twins take its depth and stencil, and give them back.
+    #[test]
+    fn depth_twins_hold_what_the_image_holds() {
+        let name = "depth_twins_hold_what_the_image_holds";
+        let gpu = match xl_vk::gpu() {
+            Ok(g) => g,
+            Err(e) => return xl_vk::skip_test(name, e),
+        };
+        let mut w = [0u32; 14];
+        // 2D 64x64, 1 mip, D32_FLOAT_S8X24_UINT (20), depth-stencil allowed.
+        (w[0], w[4], w[6], w[7], w[8], w[9], w[12]) = (3, 64, 64, 1 | 1 << 16, 20, 1, 2);
+        let i = Arc::new(make(gpu, &crate::resource::ResourceDesc::from_words(&w), 0).expect("a depth image"));
+        let twins = i.twins(gpu).clone();
+        let (d, s) = (twins[0].clone().expect("a depth twin"), twins[1].clone().expect("a stencil twin"));
+        assert_eq!((d.format, s.format), (vk::Format::R32_SFLOAT, vk::Format::R8_UINT));
+        // Made ready here, on this test's own command buffers (the work
+        // queued ahead of a submission is not submitted in a test).
+        for x in [&i, &d, &s] {
+            x.ready.store(false, Ordering::Relaxed);
+        }
+        let texels = 64 * 64;
+        let out = gpu.host_buffer(texels * 5, vk::BufferUsageFlags::TRANSFER_DST).expect("a buffer");
+        let region = |aspect, offset| {
+            vk::BufferImageCopy::default()
+                .buffer_offset(offset)
+                .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(aspect).layer_count(1))
+                .image_extent(vk::Extent3D { width: 64, height: 64, depth: 1 })
+        };
+        let range = |aspect| vk::ImageSubresourceRange::default().aspect_mask(aspect).level_count(1).layer_count(1);
+        let read = |out: &xl_vk::HostBuffer| -> (f32, u8) {
+            let b = out.bytes();
+            let f = f32::from_le_bytes(b[4 * 100..4 * 101].try_into().expect("4 bytes"));
+            (f, b[texels as usize * 4 + 100])
+        };
+        let dv = &gpu.device;
+        // Into the twins.
+        gpu.run_once(|cb| unsafe {
+            for x in [&i, &d, &s] {
+                ready(gpu, cb, x);
+            }
+            let ds = vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL;
+            dv.cmd_clear_depth_stencil_image(cb, i.image, vk::ImageLayout::GENERAL, &vk::ClearDepthStencilValue { depth: 0.25, stencil: 7 }, &[range(ds)]);
+            super::super::record::full_barrier(gpu, cb);
+            twin_copy(gpu, cb, &i, &twins, true, None);
+            dv.cmd_copy_image_to_buffer(cb, d.image, vk::ImageLayout::GENERAL, out.buffer, &[region(vk::ImageAspectFlags::COLOR, 0)]);
+            dv.cmd_copy_image_to_buffer(cb, s.image, vk::ImageLayout::GENERAL, out.buffer, &[region(vk::ImageAspectFlags::COLOR, texels * 4)]);
+        })
+        .expect("a run");
+        assert_eq!(read(&out), (0.25, 7), "the twins hold the image's depth and stencil");
+        // And back.
+        gpu.run_once(|cb| unsafe {
+            dv.cmd_clear_color_image(cb, d.image, vk::ImageLayout::GENERAL, &vk::ClearColorValue { float32: [0.75; 4] }, &[range(vk::ImageAspectFlags::COLOR)]);
+            dv.cmd_clear_color_image(cb, s.image, vk::ImageLayout::GENERAL, &vk::ClearColorValue { uint32: [3; 4] }, &[range(vk::ImageAspectFlags::COLOR)]);
+            super::super::record::full_barrier(gpu, cb);
+            twin_copy(gpu, cb, &i, &twins, false, Some((0, 0, 1)));
+            dv.cmd_copy_image_to_buffer(cb, i.image, vk::ImageLayout::GENERAL, out.buffer, &[region(vk::ImageAspectFlags::DEPTH, 0)]);
+            dv.cmd_copy_image_to_buffer(cb, i.image, vk::ImageLayout::GENERAL, out.buffer, &[region(vk::ImageAspectFlags::STENCIL, texels * 4)]);
+        })
+        .expect("a run");
+        assert_eq!(read(&out), (0.75, 3), "the image takes back what shaders wrote to its twins");
+        out.destroy(gpu);
+    }
+
+    /// A view reads channels as the title's mapping says, over A8's own.
+    #[test]
+    fn views_read_channels_as_mapped() {
+        use vk::ComponentSwizzle as S;
+        assert_eq!(swizzle(IDENTITY, false) & 0xfff, IDENTITY & 0xfff);
+        assert_eq!(swizzle(0, false) & 0xfff, IDENTITY & 0xfff, "no mapping given: identity");
+        // 0x1000: red everywhere (a grayscale read), not identity.
+        let c = components(swizzle(0x1000, false));
+        assert_eq!((c.r, c.g, c.b, c.a), (S::R, S::R, S::R, S::R));
+        let id = components(swizzle(IDENTITY, false));
+        assert_eq!((id.r, id.g, id.b, id.a), (S::IDENTITY, S::IDENTITY, S::IDENTITY, S::IDENTITY));
+        // A8: (0, 0, 0, r).
+        let a8 = components(swizzle(IDENTITY, true));
+        assert_eq!((a8.r, a8.g, a8.b, a8.a), (S::ZERO, S::ZERO, S::ZERO, S::R));
+        // (b, g, r, 1): a BGRX read.
+        let m = 0x1000 | 2 | 1 << 3 | 0 << 6 | 5 << 9;
+        let c = components(swizzle(m, false));
+        assert_eq!((c.r, c.g, c.b, c.a), (S::B, S::G, S::R, S::ONE));
+        // (a, a, a, a) over A8: r of the image everywhere.
+        let c = components(swizzle(0x1000 | 3 | 3 << 3 | 3 << 6 | 3 << 9, true));
+        assert_eq!((c.r, c.g, c.b, c.a), (S::R, S::R, S::R, S::R));
+    }
+
+    /// Images of formats the GPU cannot store to are still written through
+    /// views of others of their size (the title's lighting writes its
+    /// R11G11B10 target through R32_UINT views), and an image made for
+    /// storage is still viewed in formats that cannot be (sRGB).
+    #[test]
+    fn images_are_written_and_viewed_through_other_formats() {
+        let name = "images_are_written_and_viewed_through_other_formats";
+        let gpu = match xl_vk::gpu() {
+            Ok(g) => g,
+            Err(e) => return xl_vk::skip_test(name, e),
+        };
+        let image = |dxgi: u32| {
+            let mut w = [0u32; 14];
+            w[0] = 3;
+            w[4] = 64;
+            w[6] = 64;
+            w[7] = 1 | 1 << 16;
+            w[8] = dxgi;
+            w[9] = 1;
+            make(gpu, &crate::resource::ResourceDesc::from_words(&w), 0).expect("an image")
+        };
+        // R11G11B10_FLOAT, R10G10B10A2_UNORM, R8G8B8A8_UNORM_SRGB, B8G8R8A8_UNORM, R9G9B9E5.
+        for dxgi in [26, 24, 29, 87, 67, 28, 10] {
+            let i = image(dxgi);
+            let own = features(gpu, i.format).contains(vk::FormatFeatureFlags::STORAGE_IMAGE);
+            eprintln!("{name}: dxgi {dxgi} as {:?}: storage by itself {own}, made for {:?}", i.format, i.usage);
+            assert!(i.usage.contains(vk::ImageUsageFlags::STORAGE), "dxgi {dxgi} ({:?}) can be written", i.format);
+            let same = super::super::formats::same_size(i.format);
+            assert!(i.view_as(gpu, same[0], None, 0, 1, 0, 1, false, IDENTITY).is_some(), "a {:?} view of dxgi {dxgi}", same[0]);
+            assert!(i.view_as(gpu, vk::Format::UNDEFINED, None, 0, 1, 0, 1, false, IDENTITY).is_some(), "its own view of dxgi {dxgi}");
+        }
+        // An R8G8B8A8_UNORM image (storage) viewed as sRGB (no storage).
+        let i = image(28);
+        assert!(i.view_as(gpu, vk::Format::R8G8B8A8_SRGB, None, 0, 1, 0, 1, false, IDENTITY).is_some(), "an sRGB view of a storage image");
+    }
+
+    /// Tests that choose how uploads run, one at a time.
+    static UPLOAD_MODE: Mutex<()> = Mutex::new(());
+
+    fn texture_desc(width: u32, height: u32, slices: u32, mips: u32, dxgi: u32) -> ResourceDesc {
+        let mut w = [0u32; 14];
+        (w[0], w[4], w[6], w[7], w[8], w[9]) = (3, width, height, slices | mips << 16, dxgi, 1);
+        ResourceDesc::from_words(&w)
+    }
+
+    /// Bytes that differ everywhere (a texture's stand-in).
+    fn noise(bytes: usize, seed: u64) -> Vec<u8> {
+        let mut x = seed | 1;
+        let mut v = Vec::with_capacity(bytes + 8);
+        while v.len() < bytes {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            v.extend_from_slice(&x.to_le_bytes());
+        }
+        v.truncate(bytes);
+        v
+    }
+
+    /// The upload as it was: the texture read into a fresh zeroed
+    /// allocation, detiled under the staging lock (`upload_cost` compares).
+    fn upload_as_before(gpu: &Gpu, image: &Image, va: u64, layout: &xl_formats::texture::Layout) {
+        let mut tiled = vec![0u8; layout.size as usize];
+        read_title(va, &mut tiled);
+        let n = layout.desc.element_bytes as usize;
+        let block = layout.desc.block.max(1);
+        let mut parts = Vec::new();
+        let mut total = 0usize;
+        for mip in 0..image.mips.min(layout.mips.len() as u32) {
+            let m = &layout.mips[mip as usize];
+            let row = m.width as usize * n;
+            let bytes = row * m.height as usize;
+            for slice in 0..image.layers {
+                parts.push((mip, slice, total, row, bytes, m.width, m.height));
+                total += bytes.next_multiple_of(16);
+            }
+        }
+        super::super::ahead::upload(
+            gpu,
+            total as u64,
+            |staging| {
+                let mut copies = Vec::new();
+                for &(mip, slice, offset, row, bytes, w, h) in &parts {
+                    if layout.detile(&tiled, mip, slice, &mut staging[offset..offset + bytes], row, row * h as usize).is_err() {
+                        continue;
+                    }
+                    let texels = |e: u32, full: u32| (e * block).min((full >> mip).max(1));
+                    copies.push(
+                        vk::BufferImageCopy::default()
+                            .buffer_offset(offset as u64)
+                            .buffer_row_length(w * block)
+                            .buffer_image_height(h * block)
+                            .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).mip_level(mip).base_array_layer(slice).layer_count(1))
+                            .image_extent(vk::Extent3D { width: texels(w, image.extent.width), height: texels(h, image.extent.height), depth: 1 }),
+                    );
+                }
+                (!copies.is_empty()).then_some(copies)
+            },
+            |cb, buffer, base, mut copies| {
+                for c in &mut copies {
+                    c.buffer_offset += base;
+                }
+                super::super::record::full_barrier(gpu, cb);
+                // SAFETY: recording a copy into our image, in GENERAL layout.
+                unsafe { gpu.device.cmd_copy_buffer_to_image(cb, buffer, image.image, vk::ImageLayout::GENERAL, &copies) };
+                super::super::record::full_barrier(gpu, cb);
+            },
+        )
+        .expect("an upload");
+    }
+
+    /// Every mip of every slice of `image`, read back from the GPU.
+    fn texels_of(gpu: &Gpu, image: &Image, layout: &xl_formats::texture::Layout) -> Vec<u8> {
+        let n = layout.desc.element_bytes as usize;
+        let block = layout.desc.block.max(1);
+        let mut copies = Vec::new();
+        let mut total = 0u64;
+        for mip in 0..image.mips.min(layout.mips.len() as u32) {
+            let m = &layout.mips[mip as usize];
+            let bytes = (m.width as usize * n * m.height as usize) as u64;
+            let texels = |e: u32, full: u32| (e * block).min((full >> mip).max(1));
+            for slice in 0..image.layers {
+                copies.push(
+                    vk::BufferImageCopy::default()
+                        .buffer_offset(total)
+                        .buffer_row_length(m.width * block)
+                        .buffer_image_height(m.height * block)
+                        .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).mip_level(mip).base_array_layer(slice).layer_count(1))
+                        .image_extent(vk::Extent3D { width: texels(m.width, image.extent.width), height: texels(m.height, image.extent.height), depth: 1 }),
+                );
+                total += bytes.next_multiple_of(16);
+            }
+        }
+        let out = gpu.host_buffer(total, vk::BufferUsageFlags::TRANSFER_DST).expect("a buffer");
+        gpu.run_once(|cb| {
+            super::super::record::full_barrier(gpu, cb);
+            // SAFETY: recording a copy out of our image, in GENERAL layout.
+            unsafe { gpu.device.cmd_copy_image_to_buffer(cb, image.image, vk::ImageLayout::GENERAL, out.buffer, &copies) };
+        })
+        .expect("a run");
+        let v = out.bytes().to_vec();
+        out.destroy(gpu);
+        v
+    }
+
+    /// An upload whose bytes the worker threads read and detile
+    /// (`XCL_VK_UPLOAD_LATER=1`) puts the same texels in the image as one
+    /// done at once, and as the upload did before: block-compressed with
+    /// mips, an array, plain texels; many at once in one batch.
+    #[test]
+    fn uploads_put_the_same_texels_however_they_run() {
+        let name = "uploads_put_the_same_texels_however_they_run";
+        let gpu = match xl_vk::gpu() {
+            Ok(g) => g,
+            Err(e) => return xl_vk::skip_test(name, e),
+        };
+        let _one = UPLOAD_MODE.lock().unwrap_or_else(|e| e.into_inner());
+        // BC7 2048x256 with 7 mips (the streamed kind), BC1 with a full
+        // chain, RGBA8 array of 3 with mips, R8 single.
+        let kinds = [(2048, 256, 1, 7, 98), (512, 512, 1, 10, 71), (64, 64, 3, 4, 28), (1024, 1024, 1, 1, 61), (256, 256, 1, 7, 98)];
+        let mut made = Vec::new();
+        for (k, &(w, h, slices, mips, dxgi)) in kinds.iter().enumerate() {
+            let desc = texture_desc(w, h, slices, mips, dxgi);
+            let texture = crate::resource::texture_layout(&desc).expect("a console layout");
+            let layout = texture.planes[0].layout.clone();
+            let memory = noise(layout.size as usize, 0x9e37_79b9 + k as u64);
+            // Four images of the same memory: as before, at once, later, during the call.
+            let images: Vec<Image> = (0..4).map(|_| make(gpu, &desc, 0).expect("an image")).collect();
+            made.push((layout, memory, images));
+        }
+        for (layout, memory, images) in &made {
+            let va = memory.as_ptr() as u64;
+            upload_as_before(gpu, &images[0], va, layout);
+            LATER.store(0, Ordering::Relaxed);
+            upload(gpu, &images[1], va, layout).expect("an upload");
+            LATER.store(1, Ordering::Relaxed);
+            upload(gpu, &images[2], va, layout).expect("an upload later");
+            LATER.store(2, Ordering::Relaxed);
+            assert!(!later(), "by default not later outside a sync or recheck");
+            let fills = super::super::ahead::fills();
+            assert!(later(), "by the worker threads inside one");
+            upload(gpu, &images[3], va, layout).expect("an upload filled meanwhile");
+            drop(fills);
+        }
+        LATER.store(-1, Ordering::Relaxed);
+        // The submission waits for the bytes.
+        super::super::record::flush_ahead(gpu).expect("submitted");
+        for (k, (layout, _, images)) in made.iter().enumerate() {
+            let before = texels_of(gpu, &images[0], layout);
+            assert!(before.iter().any(|&b| b != 0), "kind {k}: something was uploaded");
+            assert!(before == texels_of(gpu, &images[1], layout), "kind {k}: read into this thread's scratch, the same texels");
+            assert!(before == texels_of(gpu, &images[2], layout), "kind {k}: read and detiled by a worker thread, the same texels");
+            assert!(before == texels_of(gpu, &images[3], layout), "kind {k}: by a worker thread during the call, the same texels");
+        }
+    }
+
+    /// An image let go of while work recorded ahead of the next submission
+    /// still writes it stays until that submission has run, however many
+    /// frames go by first.
+    #[test]
+    fn an_image_outlives_the_upload_recorded_ahead() {
+        let name = "an_image_outlives_the_upload_recorded_ahead";
+        let gpu = match xl_vk::gpu() {
+            Ok(g) => g,
+            Err(e) => return xl_vk::skip_test(name, e),
+        };
+        let _one = UPLOAD_MODE.lock().unwrap_or_else(|e| e.into_inner());
+        let desc = texture_desc(64, 64, 1, 1, 28);
+        let layout = crate::resource::texture_layout(&desc).expect("a console layout").planes[0].layout.clone();
+        let memory = noise(layout.size as usize, 77);
+        let image = make(gpu, &desc, 0).expect("an image");
+        let handle = image.image;
+        let before = super::super::record::submitted();
+        LATER.store(0, Ordering::Relaxed);
+        upload(gpu, &image, memory.as_ptr() as u64, &layout).expect("an upload");
+        LATER.store(-1, Ordering::Relaxed);
+        drop(image);
+        let waiting = || GONE.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|g| g.2 == handle);
+        assert!(waiting());
+        let now = crate::queue::frames_now();
+        for frame in 2..6 {
+            collect_at(gpu, now + frame);
+            // (Another test's submission may have carried the upload.)
+            assert!(waiting() || super::super::record::submitted() > before, "destroyed with its upload not yet submitted");
+        }
+        super::super::record::flush_ahead(gpu).expect("submitted");
+        collect_at(gpu, now + 6);
+        collect_at(gpu, now + 7);
+        assert!(!waiting(), "gone once the upload has run");
+    }
+
+    /// Uploads asked for by several threads at once, their bytes read and
+    /// detiled by the worker threads, most images let go of right after;
+    /// meanwhile frames go by, the batches are submitted and the images
+    /// let go of are destroyed. The device survives, and the images kept
+    /// hold their texels.
+    #[test]
+    fn uploads_evictions_and_submissions_at_once() {
+        let name = "uploads_evictions_and_submissions_at_once";
+        let gpu = match xl_vk::gpu() {
+            Ok(g) => g,
+            Err(e) => return xl_vk::skip_test(name, e),
+        };
+        let _one = UPLOAD_MODE.lock().unwrap_or_else(|e| e.into_inner());
+        const THREADS: usize = 4;
+        const ROUNDS: usize = 60;
+        let kinds = [(256, 256, 1, 7, 98), (64, 64, 3, 4, 28), (512, 512, 1, 10, 71), (1024, 512, 1, 1, 61)];
+        // (desc, layout, memory, what the upload as it was puts in an image)
+        let made: Vec<_> = kinds
+            .iter()
+            .enumerate()
+            .map(|(k, &(w, h, slices, mips, dxgi))| {
+                let desc = texture_desc(w, h, slices, mips, dxgi);
+                let layout = crate::resource::texture_layout(&desc).expect("a console layout").planes[0].layout.clone();
+                let memory = noise(layout.size as usize, 0x51ed_270b + k as u64);
+                let image = make(gpu, &desc, 0).expect("an image");
+                upload_as_before(gpu, &image, memory.as_ptr() as u64, &layout);
+                (desc, layout, memory, image)
+            })
+            .collect();
+        super::super::record::flush_ahead(gpu).expect("submitted");
+        let expected: Vec<Vec<u8>> = made.iter().map(|(_, layout, _, image)| texels_of(gpu, image, layout)).collect();
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let kept: Mutex<Vec<(usize, Image)>> = Mutex::new(Vec::new());
+        let now = crate::queue::frames_now();
+        LATER.store(1, Ordering::Relaxed);
+        std::thread::scope(|s| {
+            let submitter = s.spawn(|| {
+                let (mut frame, mut submissions) = (now + 2, 0u32);
+                while !stop.load(Ordering::Relaxed) {
+                    super::super::record::flush_ahead(gpu).expect("submitted");
+                    frame += 1;
+                    submissions += 1;
+                    collect_at(gpu, frame);
+                }
+                submissions
+            });
+            let uploaders: Vec<_> = (0..THREADS)
+                .map(|t| {
+                    let (made, kept) = (&made, &kept);
+                    s.spawn(move || {
+                        for round in 0..ROUNDS {
+                            let k = (t + round) % made.len();
+                            let (desc, layout, memory, _) = &made[k];
+                            let image = make(gpu, desc, 0).expect("an image");
+                            if round % 2 == 0 {
+                                // As a heap sync does: filled by the time it returns.
+                                let _fills = super::super::ahead::fills();
+                                upload(gpu, &image, memory.as_ptr() as u64, layout).expect("an upload");
+                            } else {
+                                upload(gpu, &image, memory.as_ptr() as u64, layout).expect("an upload");
+                            }
+                            if round % 5 == 4 {
+                                kept.lock().unwrap_or_else(|e| e.into_inner()).push((k, image));
+                            }
+                            // (Else let go of here, its upload perhaps not submitted yet.)
+                        }
+                    })
+                })
+                .collect();
+            for u in uploaders {
+                u.join().expect("an uploader");
+            }
+            stop.store(true, Ordering::Relaxed);
+            assert!(submitter.join().expect("the submitter") > 0);
+        });
+        LATER.store(-1, Ordering::Relaxed);
+        super::super::record::flush_ahead(gpu).expect("submitted");
+        let kept = kept.into_inner().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(kept.len(), THREADS * (ROUNDS / 5));
+        for (k, image) in &kept {
+            assert!(texels_of(gpu, image, &made[*k].1) == expected[*k], "kind {k}: the texels of an image uploaded meanwhile");
+        }
+        drop(kept);
+        for frame in 0..4 {
+            collect_at(gpu, now + 1000 + frame);
+        }
+    }
+
+    /// What a frame's uploads cost the submitting thread while a scene
+    /// streams in (`--nocapture` prints it): some 215 MB in ~560 uploads,
+    /// most of them a few hundred KiB, as in the slow frames of the run of
+    /// 2026-12-09 (33 ms of uploads a frame).
+    #[test]
+    fn upload_cost() {
+        let name = "upload_cost";
+        let gpu = match xl_vk::gpu() {
+            Ok(g) => g,
+            Err(e) => return xl_vk::skip_test(name, e),
+        };
+        let _one = UPLOAD_MODE.lock().unwrap_or_else(|e| e.into_inner());
+        // (count, width, height, mips, dxgi)
+        let kinds = [(250, 2048, 256, 7, 98), (280, 256, 256, 7, 98), (20, 1024, 1024, 11, 98), (8, 2048, 2048, 12, 98)];
+        let mut textures = Vec::new();
+        let mut bytes = 0u64;
+        for &(count, w, h, mips, dxgi) in &kinds {
+            let desc = texture_desc(w, h, 1, mips, dxgi);
+            let layout = crate::resource::texture_layout(&desc).expect("a console layout").planes[0].layout.clone();
+            for k in 0..count {
+                let memory = noise(layout.size as usize, 77 + k);
+                bytes += layout.size;
+                textures.push((make(gpu, &desc, 0).expect("an image"), memory, layout.clone()));
+            }
+        }
+        let mb = bytes as f64 / 1e6;
+        let mut best = [f64::MAX; 5];
+        // The first round makes the staging chunks.
+        for _round in 0..4 {
+            // As before; in the call (`=0`); during a sync (the default);
+            // later (`=1`).
+            for mode in 0..4 {
+                LATER.store([0, 0, 2, 1][mode], Ordering::Relaxed);
+                let t = std::time::Instant::now();
+                let fills = (mode == 2).then(super::super::ahead::fills);
+                for (image, memory, layout) in &textures {
+                    let va = memory.as_ptr() as u64;
+                    if mode == 0 {
+                        upload_as_before(gpu, image, va, layout);
+                    } else {
+                        upload(gpu, image, va, layout).expect("an upload");
+                    }
+                }
+                drop(fills);
+                let calls = t.elapsed().as_secs_f64() * 1e3;
+                super::super::ahead::wait_fills();
+                let all = t.elapsed().as_secs_f64() * 1e3;
+                best[mode] = best[mode].min(calls);
+                if mode == 3 {
+                    best[4] = best[4].min(all);
+                }
+                super::super::record::flush_ahead(gpu).expect("submitted");
+            }
+        }
+        LATER.store(-1, Ordering::Relaxed);
+        eprintln!(
+            "{name}: {} uploads, {mb:.0} MB, on the calling thread: as before {:.1} ms; XCL_VK_UPLOAD_LATER=0 (scratch reused) {:.1} ms; default (filled by {} worker threads during the sync, waited for at its end) {:.1} ms; XCL_VK_UPLOAD_LATER=1 {:.1} ms in the calls, the bytes in staging after {:.1} ms",
+            textures.len(),
+            best[0],
+            best[1],
+            super::super::workers::threads(),
+            best[2],
+            best[3],
+            best[4]
+        );
+        assert!(best[1] < best[0] * 1.15, "reusing the scratch is no slower");
+    }
+
+    /// An image the GPU writes is fingerprinted less and less often while
+    /// it does not change, never less than once in [`FED_EVERY_MOST`].
+    #[test]
+    fn quiet_fed_images_are_checked_less_often() {
+        assert_eq!((1..=7).map(fed_every).collect::<Vec<_>>(), [2, 4, 8, 16, 32, 32, 32]);
+        assert_eq!(fed_every(40), FED_EVERY_MOST);
+        assert_eq!(fed_every(u32::MAX), FED_EVERY_MOST);
+    }
+
+    /// Fingerprints taken together on the worker threads are those taken
+    /// one by one: small textures, one of several parts, one over
+    /// [`WHOLE`] (by samples), and none at all.
+    #[test]
+    fn prints_taken_together_are_those_taken_alone() {
+        let sizes = [0usize, 1, 100, 4096, 65536 + 3, (1 << 20) - 1, 1 << 20, (3 << 20) + 5, 700_000, 12, (WHOLE as usize) + 4096, 90_112];
+        let buffers: Vec<Vec<u8>> = sizes.iter().enumerate().map(|(k, &n)| noise(n, 5 + k as u64)).collect();
+        let ranges: Vec<(u64, u64)> = buffers.iter().map(|b| (b.as_ptr() as u64, b.len() as u64)).collect();
+        let alone: Vec<u64> = ranges.iter().map(|&(va, size)| print_of(va, size, true)).collect();
+        assert_eq!(prints_of(&ranges), alone);
+        assert_eq!(prints_of(&ranges[3..4]), alone[3..4]);
+        assert!(prints_of(&[]).is_empty());
+        // Many small ones (handed out in groups).
+        let many: Vec<(u64, u64)> = (0..3000).map(|k| ranges[3 + k % 3]).collect();
+        let prints = prints_of(&many);
+        assert!(prints.iter().enumerate().all(|(k, &p)| p == alone[3 + k % 3]));
+    }
+
+    /// What a frame's fingerprints cost the submitting thread
+    /// (`--nocapture` prints it): 80 MB, the most [`recheck`] takes in a
+    /// frame, in textures of the streamed sizes, one by one as before and
+    /// together.
+    #[test]
+    fn fingerprint_cost() {
+        let sizes: Vec<usize> = (0..80).map(|k| [720_896, 90_112, 24_576, 3 << 20][k % 4]).collect();
+        let total: usize = sizes.iter().sum();
+        let memory = noise(total, 99);
+        let mut at = memory.as_ptr() as u64;
+        let ranges: Vec<(u64, u64)> = sizes
+            .iter()
+            .map(|&n| {
+                at += n as u64;
+                (at - n as u64, n as u64)
+            })
+            .collect();
+        // As before: a fresh zeroed buffer for each, four threads started
+        // for each of 1 MiB and more.
+        let before = |va: u64, size: u64| {
+            let part = |at: u64, n: u64| {
+                let mut h: u64 = 0x9e37_79b9_7f4a_7c15;
+                let mut buf = vec![0u8; n as usize];
+                read_title(at, &mut buf);
+                // One word at a time into one state.
+                let mut words = buf.chunks_exact(8);
+                for c in &mut words {
+                    h = (h ^ u64::from_le_bytes(c.try_into().expect("8 bytes"))).wrapping_mul(0x0100_0000_01b3).rotate_left(29);
+                }
+                let mut w = [0u8; 8];
+                w[..words.remainder().len()].copy_from_slice(words.remainder());
+                h = (h ^ u64::from_le_bytes(w)).wrapping_mul(0x0100_0000_01b3).rotate_left(29);
+                h
+            };
+            let parts = print_parts(va, size);
+            let prints: Vec<u64> = if parts.len() == 1 {
+                vec![part(va, size)]
+            } else {
+                std::thread::scope(|s| {
+                    let threads: Vec<_> = parts.iter().map(|&(a, n)| s.spawn(move || part(a, n))).collect();
+                    threads.into_iter().map(|t| t.join().expect("a part")).collect()
+                })
+            };
+            print_of_parts(size, &prints) | 1
+        };
+        let mut best = [f64::MAX; 3];
+        let mut prints = [Vec::new(), Vec::new(), Vec::new()];
+        for _ in 0..5 {
+            let t = std::time::Instant::now();
+            prints[0] = ranges.iter().map(|&(va, size)| before(va, size)).collect();
+            best[0] = best[0].min(t.elapsed().as_secs_f64() * 1e3);
+            let t = std::time::Instant::now();
+            prints[1] = ranges.iter().map(|&(va, size)| print_of(va, size, true)).collect();
+            best[1] = best[1].min(t.elapsed().as_secs_f64() * 1e3);
+            let t = std::time::Instant::now();
+            prints[2] = prints_of(&ranges);
+            best[2] = best[2].min(t.elapsed().as_secs_f64() * 1e3);
+        }
+        assert!(prints[1] == prints[2], "the same fingerprints one by one and together");
+        assert_eq!(prints[0].len(), prints[1].len());
+        eprintln!("fingerprint_cost: {} textures, {:.0} MB: as before {:.1} ms, one by one now {:.1} ms, together {:.1} ms ({} worker threads)", ranges.len(), total as f64 / 1e6, best[0], best[1], best[2], super::super::workers::threads());
+    }
+
+    /// A whole fingerprint taken in parts sees a byte changed in any part,
+    /// and is the same when nothing changed.
+    #[test]
+    fn whole_prints_in_parts_see_every_byte() {
+        let mut buf = vec![7u8; (2 << 20) + 13];
+        let (va, size) = (buf.as_ptr() as u64, buf.len() as u64);
+        assert!(size >= PRINT_PARTS_FROM, "taken in parts");
+        let p = print_of(va, size, true);
+        assert_eq!(print_of(va, size, true), p, "the same bytes, the same print");
+        for at in [0, (1 << 20) + 5, buf.len() - 1] {
+            buf[at] ^= 1;
+            assert_ne!(print_of(va, size, true), p, "byte {at} changed");
+            buf[at] ^= 1;
+        }
+        assert_eq!(print_of(va, size, true), p);
+    }
+
+    #[test]
+    fn texture_generations_follow_writes() {
+        if let Err(why) = crate::dirty::available() {
+            return eprintln!("SKIPPED texture_generations_follow_writes: {why}");
+        }
+        let base = shared(64);
+        let size = 16 * 4096;
+        let g1 = written_generation(base, size).map(|g| g.0).expect("tracked");
+        crate::dirty::poll();
+        assert_eq!(written_generation(base, size).map(|g| g.0), Some(g1), "unchanged");
+        // SAFETY: our mapping.
+        unsafe { *((base + 5 * 4096 + 3) as *mut u8) = 9 };
+        crate::dirty::poll();
+        let g2 = written_generation(base, size).map(|g| g.0).expect("tracked");
+        assert_ne!(g2, g1, "a write is seen");
+        crate::dirty::poll();
+        assert_eq!(written_generation(base, size).map(|g| g.0), Some(g2), "once");
+        assert_ne!(g2 & 1 << 63, 0, "never a fingerprint's or 0");
+        // An alias of another size over the same pages, and a neighbour
+        // sharing the last page.
+        let alias = written_generation(base + 4096, 4096).map(|g| g.0).expect("alias tracked");
+        let next = written_generation(base + size - 100, 4096).map(|g| g.0).expect("neighbour tracked");
+        // SAFETY: our mapping.
+        unsafe { *((base + 4096) as *mut u8) = 1 };
+        crate::dirty::poll();
+        assert_ne!(written_generation(base + 4096, 4096).map(|g| g.0), Some(alias), "the alias sees it");
+        assert_ne!(written_generation(base, size).map(|g| g.0), Some(g2), "the first sees it too");
+        assert_eq!(written_generation(base + size - 100, 4096).map(|g| g.0), Some(next), "not the neighbour's bytes");
+    }
+}

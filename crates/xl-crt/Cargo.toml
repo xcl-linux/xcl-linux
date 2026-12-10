@@ -1,0 +1,15 @@
+[package]
+name = "xl-crt"
+description = "The Universal C Runtime (ucrtbase / api-ms-win-crt-*) for console titles, on glibc."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+xl-nt.workspace = true
+libc = "0.2"
+
+[lints]
+workspace = true

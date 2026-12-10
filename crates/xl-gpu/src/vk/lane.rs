@@ -1,0 +1,317 @@
+//! Submissions in order, without holding up the thread that submits.
+//!
+//! On the console `ExecuteCommandLists` returns at once, and a list may
+//! wait on the GPU for a value in memory that the submitting thread writes
+//! afterwards (the title's streaming does: a table of values, one per list,
+//! written once the lists are submitted). Waiting for it inside the call
+//! can never be met: the title only writes it once the call returns.
+//!
+//! So a submission runs at once while nothing of its queue is behind; at a
+//! wait not met it is cut: what came before goes to the GPU, and the rest
+//! of it, with every submission and signal made on that queue after it,
+//! goes into the lane, in order, for a thread of ours to run once the value
+//! is there. Other queues go on meanwhile (the title's copy queue signals
+//! the fence it waits for before writing the value).
+
+use std::collections::VecDeque;
+use std::sync::{Condvar, Mutex};
+
+use xl_vk::Gpu;
+
+use super::record::{Recording, run_part};
+use crate::list::ValueWait;
+use crate::object::This;
+
+enum Work {
+    /// Lists, from (list, command) on, behind `wait` when it is given.
+    Run { lists: Vec<Recording>, from: (usize, usize), wait: Option<(ValueWait, std::time::Instant)> },
+    /// A queue's fence signal, after the work before it.
+    Signal { fence: usize, value: u64 },
+    /// A queue operation done on the CPU (`CopyPageMappings`' page moves),
+    /// once the GPU has run every submission made before it; the queue's
+    /// later work waits for it.
+    Call(Box<dyn FnOnce() + Send>),
+    /// A present, once everything given before it has been submitted
+    /// (but queues held behind a value not there yet).
+    Present(Box<dyn FnOnce() + Send>),
+}
+
+/// Whether every submission goes into the lane (`XCL_VK_DEFER=1`; off:
+/// only those cut at a wait). Off by default: the title waits for its own
+/// fences each frame, so it barely ran ahead (16-17 fps against 15.5 in
+/// the world, run *-xcl-lane) and loading took twice as long): the title's thread only hands its lists over, and
+/// ours translates and submits them while the title makes its next frame.
+pub(crate) fn deferring() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("XCL_VK_DEFER").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Presents the title may be ahead of ours by (`XCL_VK_LATENCY`, 1-4; 2).
+fn latency() -> u64 {
+    static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("XCL_VK_LATENCY").ok().and_then(|v| v.trim().parse().ok()).filter(|n| (1..=4).contains(n)).unwrap_or(2))
+}
+
+/// Presents in the lane not yet run.
+static PRESENTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Wakes a title thread held in [`present`].
+static PRESENTED: Condvar = Condvar::new();
+
+/// Work of one queue (the queue object's address).
+struct Job {
+    queue: usize,
+    work: Work,
+}
+
+struct Lane {
+    jobs: VecDeque<Job>,
+    /// The queue whose job our thread is running (taken out of `jobs`).
+    busy: Option<usize>,
+}
+
+impl Lane {
+    /// Whether work of `queue` is in the lane (new work of it goes behind).
+    fn holds(&self, queue: usize) -> bool {
+        self.busy == Some(queue) || self.jobs.iter().any(|j| j.queue == queue)
+    }
+
+    fn empty(&self) -> bool {
+        self.busy.is_none() && self.jobs.is_empty()
+    }
+
+    /// Whether the first job of `queue` waits for a value not there yet.
+    fn stuck(&self, queue: usize) -> bool {
+        self.busy != Some(queue)
+            && self.jobs.iter().find(|j| j.queue == queue).is_some_and(|j| matches!(&j.work, Work::Run { wait: Some((w, _)), .. } if !met(w)))
+    }
+
+    /// The first job free to run: the oldest of its queue, not behind a
+    /// value not there yet. Nothing after a present runs before it.
+    fn next(&mut self) -> Option<Job> {
+        let mut seen: Vec<usize> = Vec::new();
+        for i in 0..self.jobs.len() {
+            let j = &self.jobs[i];
+            if matches!(j.work, Work::Present(_)) {
+                let free = self.busy.is_none() && self.jobs.iter().take(i).all(|o| self.stuck(o.queue));
+                return if free { self.jobs.remove(i) } else { None };
+            }
+            if seen.contains(&j.queue) || self.busy == Some(j.queue) {
+                continue;
+            }
+            seen.push(j.queue);
+            if let Work::Run { wait: Some((w, _)), .. } = &j.work
+                && !met(w)
+            {
+                continue;
+            }
+            return self.jobs.remove(i);
+        }
+        None
+    }
+}
+
+/// Whether what `w` waits for is in memory, or will be when the GPU has
+/// run what was submitted so far ([`super::record::met_by_order`]).
+fn met(w: &ValueWait) -> bool {
+    w.met() || super::gpu().is_some_and(|gpu| super::record::met_by_order(gpu, w, &[]))
+}
+
+static LANE: Mutex<Lane> = Mutex::new(Lane { jobs: VecDeque::new(), busy: None });
+static WAKE: Condvar = Condvar::new();
+/// Wakes [`drain`] when the lane empties.
+static IDLE: Condvar = Condvar::new();
+
+fn lane() -> std::sync::MutexGuard<'static, Lane> {
+    LANE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Runs `lists` on the GPU, in order after what of `queue` is in the
+/// lane, without waiting for any value they wait for.
+pub(crate) fn submit(gpu: &'static Gpu, queue: usize, lists: &[&Recording]) {
+    if deferring() {
+        start(gpu);
+    }
+    {
+        let mut l = lane();
+        if l.holds(queue) || deferring() {
+            l.jobs.push_back(Job { queue, work: Work::Run { lists: lists.iter().map(|r| (*r).clone()).collect(), from: (0, 0), wait: None } });
+            WAKE.notify_all();
+            return;
+        }
+    }
+    match run_part(gpu, lists, (0, 0)) {
+        Ok(None) => {}
+        Ok(Some((list, cmd, wait))) => {
+            let rest: Vec<Recording> = lists[list..].iter().map(|r| (*r).clone()).collect();
+            start(gpu);
+            let mut l = lane();
+            // In front of anything of the queue put behind it meanwhile.
+            l.jobs.push_front(Job { queue, work: Work::Run { lists: rest, from: (0, cmd + 1), wait: Some((wait, std::time::Instant::now())) } });
+            WAKE.notify_all();
+        }
+        Err(e) => super::once("run", format_args!("a submission failed: {e:#}")),
+    }
+}
+
+/// Sets `fence` to `value` once the work submitted before it has run
+/// (behind what of `queue` is in the lane).
+pub(crate) fn signal(queue: usize, fence: This, value: u64) {
+    let mut l = lane();
+    if l.holds(queue) {
+        l.jobs.push_back(Job { queue, work: Work::Signal { fence: fence as usize, value } });
+        WAKE.notify_all();
+        return;
+    }
+    drop(l);
+    super::completion::signal(fence, value);
+}
+
+/// Runs `f` once the GPU has run every submission made before it (behind
+/// what of `queue` is in the lane), and holds the queue's later work until
+/// it has: the title's page moves, which the work queued before them must
+/// not see and the work after them must.
+pub(crate) fn call(gpu: &'static Gpu, queue: usize, f: Box<dyn FnOnce() + Send>) {
+    start(gpu);
+    lane().jobs.push_back(Job { queue, work: Work::Call(f) });
+    WAKE.notify_all();
+}
+
+/// Runs `f` (the present of a frame) once what was given before it has
+/// been submitted; the title goes on unless it is more than [`latency`]
+/// presents ahead.
+pub(crate) fn present(gpu: &'static Gpu, f: Box<dyn FnOnce() + Send>) {
+    if !deferring() {
+        return f();
+    }
+    use std::sync::atomic::Ordering::AcqRel;
+    start(gpu);
+    let mut l = lane();
+    l.jobs.push_back(Job { queue: usize::MAX, work: Work::Present(f) });
+    PRESENTS.fetch_add(1, AcqRel);
+    WAKE.notify_all();
+    let held = std::time::Instant::now();
+    // Not for ever: a queue the lane holds may wait for a value the title
+    // writes only later (then the lane is let to fall behind).
+    while PRESENTS.load(std::sync::atomic::Ordering::Acquire) > latency() && held.elapsed() < std::time::Duration::from_millis(250) {
+        l = PRESENTED.wait_timeout(l, std::time::Duration::from_millis(5)).unwrap_or_else(|e| e.into_inner()).0;
+    }
+    drop(l);
+    super::timing::held(held.elapsed());
+}
+
+/// Whether nothing is in the lane.
+pub(crate) fn idle() -> bool {
+    lane().empty()
+}
+
+/// Waits until the lane is empty (tests; things that must see all work).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn drain() {
+    let mut l = lane();
+    while !l.empty() {
+        l = IDLE.wait(l).unwrap_or_else(|e| e.into_inner());
+    }
+}
+
+fn start(gpu: &'static Gpu) {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        std::thread::Builder::new().name("xcl-lane".into()).spawn(move || serve(gpu)).expect("the lane's thread");
+    });
+}
+
+fn serve(gpu: &'static Gpu) {
+    let mut said = 0;
+    loop {
+        let job = {
+            let mut l = lane();
+            loop {
+                if let Some(j) = l.next() {
+                    l.busy = Some(j.queue);
+                    break j;
+                }
+                if l.jobs.is_empty() {
+                    IDLE.notify_all();
+                    said = 0;
+                    l = WAKE.wait(l).unwrap_or_else(|e| e.into_inner());
+                } else {
+                    // Behind values not there yet: look again shortly (the
+                    // CPU writes them without telling us).
+                    // One wait of a queue that has lasted long (each queue
+                    // waits every frame for a value the title writes then:
+                    // the lane is seldom empty, and that is no stall).
+                    let mut seen: Vec<usize> = Vec::new();
+                    for j in &l.jobs {
+                        if seen.contains(&j.queue) {
+                            continue;
+                        }
+                        seen.push(j.queue);
+                        if let Work::Run { wait: Some((w, began)), lists, .. } = &j.work {
+                            let s = began.elapsed().as_secs() / 10;
+                            if s > said && !met(w) {
+                                said = s;
+                                let behind = l.jobs.iter().filter(|o| o.queue == j.queue).count() - 1;
+                                tracing::warn!(seconds = s * 10, queue = format_args!("{:#x}", j.queue), lists = lists.len(), behind, "vulkan: a queue still waits for a value in memory: {}", w.describe());
+                            }
+                        }
+                    }
+                    if seen.is_empty() {
+                        said = 0;
+                    }
+                    l = WAKE.wait_timeout(l, std::time::Duration::from_micros(200)).unwrap_or_else(|e| e.into_inner()).0;
+                }
+            }
+        };
+        let queue = job.queue;
+        match job.work {
+            Work::Signal { fence, value } => super::completion::signal(fence as This, value),
+            Work::Call(f) => {
+                super::timing::event("lane: a call begins, queue", queue as u64, 0);
+                super::record::wait_for(gpu, super::record::submitted());
+                super::timing::event("lane: a call's wait for the GPU ends, queue", queue as u64, 0);
+                f();
+                super::timing::event("lane: a call ends, queue", queue as u64, 0);
+            }
+            Work::Present(f) => {
+                f();
+                PRESENTS.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+                PRESENTED.notify_all();
+            }
+            Work::Run { lists, mut from, wait } => {
+                if let Some((w, began)) = wait {
+                    waited(&w, began, queue);
+                }
+                let refs: Vec<&Recording> = lists.iter().collect();
+                let began = std::time::Instant::now();
+                super::timing::event("lane: a run begins, queue, lists", queue as u64, refs.len() as u64);
+                let ran = run_part(gpu, &refs, from);
+                super::timing::lane_run(began.elapsed());
+                super::timing::event("lane: a run ends, queue, cut", queue as u64, u64::from(matches!(ran, Ok(Some(_)))));
+                match ran {
+                    Ok(Some((list, cmd, w))) => {
+                        // Cut again: back in front of the queue's work.
+                        from = (list, cmd + 1);
+                        let rest = Job { queue, work: Work::Run { lists, from, wait: Some((w, std::time::Instant::now())) } };
+                        lane().jobs.push_front(rest);
+                    }
+                    Ok(None) => {}
+                    Err(e) => super::once("run", format_args!("a submission failed: {e:#}")),
+                }
+            }
+        }
+        lane().busy = None;
+    }
+}
+
+/// Says how long the lane's waits for values took (the first ones).
+fn waited(w: &ValueWait, began: std::time::Instant, queue: usize) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static WAITS: AtomicU64 = AtomicU64::new(0);
+    static TOTAL_US: AtomicU64 = AtomicU64::new(0);
+    let n = WAITS.fetch_add(1, Relaxed);
+    let took = began.elapsed();
+    let total = TOTAL_US.fetch_add(took.as_micros() as u64, Relaxed) + took.as_micros() as u64;
+    if n < 8 || n.is_power_of_two() || took.as_millis() >= 500 {
+        tracing::info!(waits = n + 1, this_ms = took.as_secs_f64() * 1e3, all_s = total as f64 / 1e6, queue = format_args!("{queue:#x}"), "vulkan: the lane went on past a value in memory: {}", w.describe());
+    }
+}

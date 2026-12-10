@@ -1,0 +1,66 @@
+// The indirect arguments of a whole run of draws bounded in one pass (as
+// VIctoria's indirect/batch.rs): one job a record, the same checks as
+// clamp.comp. One dispatch a draw (bind, constants, dispatch: 5,043 a
+// frame in the world) cost most of the frame's GPU time.
+// Compiled with: glslc --target-env=vulkan1.3 -O clamp_batch.comp -o clamp_batch.spv
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(local_size_x = 64) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer Words {
+    uint w[];
+};
+
+struct Job {
+    uint64_t src;    // the title's record
+    uint64_t dst;    // ours
+    uint64_t count;  // the title's count (0: none)
+    uint index;      // the record's place in its command (against the count)
+    uint shape;      // dwords of the argument, and the kind << 8 (as clamp.comp)
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer Jobs {
+    Job j[];
+};
+
+layout(push_constant) uniform Push {
+    uint64_t jobs;
+    uint n;
+    uint groups;  // the most groups along any dimension
+} p;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= p.n) {
+        return;
+    }
+    Job job = Jobs(p.jobs).j[i];
+    uint words = job.shape & 0xffu;
+    uint kind = job.shape >> 8;
+    bool live = true;
+    if (job.count != 0) {
+        live = job.index < Words(job.count).w[0];
+    }
+    uint v[5] = uint[5](0, 0, 0, 0, 0);
+    if (live) {
+        Words src = Words(job.src);
+        for (uint k = 0; k < words; k++) {
+            v[k] = src.w[k];
+        }
+        bool bad = false;
+        if (kind >= 2) {
+            bad = v[0] > p.groups || v[1] > p.groups || v[2] > p.groups;
+        } else {
+            bad = v[0] > (1u << 26) || v[1] > (1u << 20);
+        }
+        if (bad) {
+            v = uint[5](0, 0, 0, 0, 0);
+        }
+    }
+    Words dst = Words(job.dst);
+    for (uint k = 0; k < words; k++) {
+        dst.w[k] = v[k];
+    }
+}

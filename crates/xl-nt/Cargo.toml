@@ -1,0 +1,18 @@
+[package]
+name = "xl-nt"
+description = "The Windows process environment for console titles, natively on Linux: PE loading, TEB/PEB, TLS, threads, exceptions and the kernel32 surface."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+xl-pe.workspace = true
+libc = "0.2"
+
+[dev-dependencies]
+xl-testpe.workspace = true
+
+[lints]
+workspace = true

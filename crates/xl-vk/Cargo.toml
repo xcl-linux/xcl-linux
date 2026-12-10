@@ -1,0 +1,17 @@
+[package]
+name = "xl-vk"
+description = "The Vulkan device under D3D12.X: instance, device, the title's memory on the GPU."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ash.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+libc = "0.2"
+
+[lints]
+workspace = true

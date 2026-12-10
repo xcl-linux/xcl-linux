@@ -1,0 +1,15 @@
+[package]
+name = "xl-net"
+description = "Winsock, WinHTTP, bcrypt/crypt32, BSTRs and Media Foundation stubs for an offline console, on Linux."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+xl-nt.workspace = true
+libc = "0.2"
+
+[lints]
+workspace = true

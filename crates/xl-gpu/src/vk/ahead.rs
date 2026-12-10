@@ -1,0 +1,293 @@
+//! Work that goes ahead of the next submission: texture clears and
+//! uploads, recorded whenever they are asked for (often in the middle of
+//! recording a submission, from a descriptor write) into one command
+//! buffer that is submitted in front of the next submission's, in the
+//! same `vkQueueSubmit`. Nothing waits for the GPU: the staging buffers are
+//! freed once the timeline passes the submission that read them.
+//!
+//! This replaced a submission and a fence wait per clear and per upload,
+//! which drained the queue (every submission in flight) each time.
+
+use std::collections::VecDeque;
+use std::sync::Mutex;
+
+use xl_vk::ash::vk;
+use xl_vk::{Gpu, HostBuffer};
+
+use anyhow::Result;
+
+/// A command buffer being recorded, its pool, and what it reads from:
+/// staging buffers of its own, and chunks of the shared staging (with the
+/// bytes of the last one used).
+struct Batch {
+    pool: vk::CommandPool,
+    cb: vk::CommandBuffer,
+    keep: Vec<HostBuffer>,
+    chunks: Vec<HostBuffer>,
+    used: u64,
+    /// The staging fills handed to the worker threads ([`upload_later`]):
+    /// all done before the batch is submitted ([`take`]).
+    fills: std::sync::Arc<super::workers::Group>,
+    /// With `XCL_VK_PROFILE`, in its frame: the batch's GPU time.
+    marks: Option<(super::profile::Marks, u32)>,
+    /// Bytes of staging its uploads took (the profile's label).
+    bytes: u64,
+}
+
+/// Staging is handed out of chunks this big (an upload over it gets a
+/// buffer of its own): allocating a buffer per upload made the driver's
+/// address allocator the cost of loading (thousands of live allocations).
+const CHUNK: u64 = 32 << 20;
+/// Where in a chunk an upload starts (any texel block, any copy).
+const ALIGN: u64 = 256;
+
+/// Chunks free for batches to take.
+static CHUNKS: Mutex<Vec<Chunk>> = Mutex::new(Vec::new());
+struct Chunk(HostBuffer);
+// SAFETY: a mapping and handles used by whoever holds the chunk only.
+unsafe impl Send for Chunk {}
+
+// SAFETY: the handles and mappings are used under the mutexes below only.
+unsafe impl Send for Batch {}
+
+static PENDING: Mutex<Option<Batch>> = Mutex::new(None);
+/// Batches submitted, with the timeline value after which they are free.
+static RETIRED: Mutex<VecDeque<(u64, Batch)>> = Mutex::new(VecDeque::new());
+static FREE: Mutex<Vec<Batch>> = Mutex::new(Vec::new());
+
+/// Records `work` ahead of the next submission; `keep` (what it reads) is
+/// freed when that has run.
+pub(crate) fn record(gpu: &Gpu, work: impl FnOnce(vk::CommandBuffer), keep: Option<HostBuffer>) -> Result<()> {
+    let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+    if pending.is_none() {
+        *pending = Some(batch(gpu)?);
+    }
+    let b = pending.as_mut().expect("pending");
+    work(b.cb);
+    b.keep.extend(keep);
+    Ok(())
+}
+
+/// Stages `size` bytes ahead of the next submission: `fill` writes them
+/// (and says what to copy, or `None`: nothing), then `record` records the
+/// copy from (buffer, offset of the bytes in it). The bytes live until
+/// that submission has run.
+pub(crate) fn upload<T>(
+    gpu: &Gpu,
+    size: u64,
+    fill: impl FnOnce(&mut [u8]) -> Option<T>,
+    record: impl FnOnce(vk::CommandBuffer, vk::Buffer, u64, T),
+) -> Result<()> {
+    let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+    if pending.is_none() {
+        *pending = Some(batch(gpu)?);
+    }
+    let b = pending.as_mut().expect("pending");
+    let (buffer, offset, ptr) = reserve(gpu, b, size)?;
+    // SAFETY: `size` bytes of our mapping, this upload's alone.
+    let bytes = unsafe { std::slice::from_raw_parts_mut(ptr, size as usize) };
+    if let Some(what) = fill(bytes) {
+        record(b.cb, buffer, offset, what);
+    }
+    Ok(())
+}
+
+/// `size` bytes of `b`'s staging: (buffer, offset in it, mapping).
+fn reserve(gpu: &Gpu, b: &mut Batch, size: u64) -> Result<(vk::Buffer, u64, *mut u8)> {
+    b.bytes += size;
+    if size > CHUNK {
+        let host = gpu.host_buffer(size, vk::BufferUsageFlags::TRANSFER_SRC)?;
+        let at = (host.buffer, 0, host.ptr);
+        b.keep.push(host);
+        return Ok(at);
+    }
+    let at = b.used.next_multiple_of(ALIGN);
+    if b.chunks.is_empty() || at + size > CHUNK {
+        let chunk = match CHUNKS.lock().unwrap_or_else(|e| e.into_inner()).pop() {
+            Some(c) => c.0,
+            None => gpu.host_buffer(CHUNK, vk::BufferUsageFlags::TRANSFER_SRC)?,
+        };
+        b.chunks.push(chunk);
+        b.used = 0;
+    }
+    let at = b.used.next_multiple_of(ALIGN);
+    b.used = at + size;
+    let chunk = b.chunks.last().expect("a chunk");
+    // SAFETY: inside the chunk's mapping (at + size <= CHUNK).
+    Ok((chunk.buffer, at, unsafe { chunk.ptr.add(at as usize) }))
+}
+
+/// Staging bytes a worker thread fills.
+struct Staging(*mut u8, usize);
+// SAFETY: the bytes of one upload, written by its fill alone; the mapping
+// lives until the batch has run on the GPU, which is after the fill
+// ([`take`] waits for it).
+unsafe impl Send for Staging {}
+
+/// [`upload`], the bytes written by a worker thread: `record` records the
+/// copy now (from (buffer, offset of the bytes in it)), `fill` writes the
+/// bytes some time before the submission ([`take`] waits for it). The
+/// caller says now what is copied, so `fill` must write all of it.
+pub(crate) fn upload_later(
+    gpu: &Gpu,
+    size: u64,
+    record: impl FnOnce(vk::CommandBuffer, vk::Buffer, u64),
+    fill: impl FnOnce(&mut [u8]) + Send + 'static,
+) -> Result<()> {
+    let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+    if pending.is_none() {
+        *pending = Some(batch(gpu)?);
+    }
+    let b = pending.as_mut().expect("pending");
+    let (buffer, offset, ptr) = reserve(gpu, b, size)?;
+    record(b.cb, buffer, offset);
+    let staging = Staging(ptr, size as usize);
+    super::workers::spawn(&b.fills, move || {
+        let staging = staging;
+        // SAFETY: see [`Staging`].
+        fill(unsafe { std::slice::from_raw_parts_mut(staging.0, staging.1) });
+    });
+    Ok(())
+}
+
+/// Whether work is recorded ahead of the next submission and not yet
+/// submitted (what it writes and reads must live until that has run).
+pub(crate) fn pending() -> bool {
+    PENDING.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+}
+
+/// Waits for the fills of the pending batch (what [`take`] does before a
+/// submission).
+pub(crate) fn wait_fills() {
+    let fills = PENDING.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|b| b.fills.clone());
+    if let Some(f) = fills
+        && f.left() > 0
+    {
+        super::timing::part(super::timing::Part::UploadWait, || super::workers::wait(&f));
+    }
+}
+
+thread_local! {
+    /// [`Fills`] alive on this thread.
+    static FILLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// While one lives on a thread, the uploads that thread asks for may have
+/// their bytes written by the worker threads ([`upload_later`]); when the
+/// last is dropped, the bytes are all in staging. A heap sync or a texture
+/// recheck asks for hundreds of uploads while a scene streams in: the
+/// title's memory is read during the same call as before, by several
+/// threads, while the caller goes on with the slots.
+pub(crate) struct Fills(());
+
+pub(crate) fn fills() -> Fills {
+    FILLS.with(|n| n.set(n.get() + 1));
+    Fills(())
+}
+
+/// Whether a [`Fills`] lives on this thread.
+pub(crate) fn filling() -> bool {
+    FILLS.with(std::cell::Cell::get) > 0
+}
+
+impl Drop for Fills {
+    fn drop(&mut self) {
+        let left = FILLS.with(|n| {
+            n.set(n.get() - 1);
+            n.get()
+        });
+        if left == 0 {
+            wait_fills();
+        }
+    }
+}
+
+/// The pending command buffer, ended, if anything was recorded: the caller
+/// submits it in front of its own (and then calls [`submitted`]).
+pub(crate) fn take(gpu: &Gpu) -> Option<Taken> {
+    let b = PENDING.lock().unwrap_or_else(|e| e.into_inner()).take()?;
+    // What it copies is all in staging before it is submitted.
+    if b.fills.left() > 0 {
+        super::timing::part(super::timing::Part::UploadWait, || super::workers::wait(&b.fills));
+    }
+    let mut b = b;
+    if let Some((m, at)) = &mut b.marks {
+        m.end(gpu, b.cb, *at, format!("{} MB of staging", b.bytes >> 20), "ahead");
+    }
+    // SAFETY: our command buffer, recorded under the lock and done with.
+    if let Err(e) = unsafe { gpu.device.end_command_buffer(b.cb) } {
+        tracing::error!("vulkan: ending the work ahead of a submission failed: {e}");
+        std::process::exit(3);
+    }
+    Some(Taken(b))
+}
+
+/// The work ahead of a submission, taken.
+pub(crate) struct Taken(Batch);
+
+impl Taken {
+    pub(crate) fn cb(&self) -> vk::CommandBuffer {
+        self.0.cb
+    }
+
+    /// Submitted with timeline `value`: freed once that is reached.
+    pub(crate) fn submitted(mut self, value: u64) {
+        if let Some((m, _)) = self.0.marks.take() {
+            // (The profiled frame waits for each of its submissions.)
+            super::record::wait_for(gpu_of(), value);
+            m.read(gpu_of());
+        }
+        RETIRED.lock().unwrap_or_else(|e| e.into_inner()).push_back((value, self.0));
+    }
+}
+
+/// A batch to record into: a free one (its staging buffers freed, its
+/// pool reset), or a new one.
+fn batch(gpu: &Gpu) -> Result<Batch> {
+    let done = super::record::completed(gpu);
+    {
+        let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
+        let mut free = FREE.lock().unwrap_or_else(|e| e.into_inner());
+        while retired.front().is_some_and(|(v, _)| *v <= done) {
+            let (_, mut b) = retired.pop_front().expect("front");
+            for h in b.keep.drain(..) {
+                h.destroy(gpu);
+            }
+            CHUNKS.lock().unwrap_or_else(|e| e.into_inner()).extend(b.chunks.drain(..).map(Chunk));
+            b.used = 0;
+            b.bytes = 0;
+            // SAFETY: the pool's command buffer has run (its value reached).
+            unsafe { gpu.device.reset_command_pool(b.pool, vk::CommandPoolResetFlags::empty())? };
+            free.push(b);
+        }
+    }
+    let b = match FREE.lock().unwrap_or_else(|e| e.into_inner()).pop() {
+        Some(b) => b,
+        None => {
+            let d = &gpu.device;
+            // SAFETY: plain object creation on our device.
+            unsafe {
+                let pool = d.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(gpu.family), None)?;
+                let cb = d.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1))?[0];
+                Batch { pool, cb, keep: Vec::new(), chunks: Vec::new(), used: 0, fills: super::workers::Group::new(), marks: None, bytes: 0 }
+            }
+        }
+    };
+    // SAFETY: a reset (or new) command buffer of ours.
+    unsafe { gpu.device.begin_command_buffer(b.cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))? };
+    // After everything submitted before.
+    super::record::full_barrier(gpu, b.cb);
+    let mut b = b;
+    if super::profile::on()
+        && let Some(mut m) = super::profile::Marks::new(gpu, b.cb)
+        && let Some(at) = m.begin(gpu, b.cb)
+    {
+        b.marks = Some((m, at));
+    }
+    Ok(b)
+}
+
+/// The device (a batch exists only once there is one).
+fn gpu_of() -> &'static Gpu {
+    xl_vk::gpu().expect("device")
+}

@@ -1,0 +1,15 @@
+[package]
+name = "xl-window"
+description = "The title's window and input devices, on SDL3."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+sdl3-sys = "0.7.4"
+tracing.workspace = true
+
+[lints]
+workspace = true

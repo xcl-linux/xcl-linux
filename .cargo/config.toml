@@ -1,0 +1,3 @@
+[env]
+# Tests make temporary folders here, not in /tmp.
+TMPDIR = { value = "target/tmp", relative = true }

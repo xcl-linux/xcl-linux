@@ -1,0 +1,383 @@
+//! The Vulkan device under D3D12.X.
+//!
+//! * [`Gpu`]: the instance, the device and its one queue (graphics, compute,
+//!   transfer and sparse binding: RADV's and NVIDIA's first family has them
+//!   all), with the features the console's work needs.
+//! * [`space::Space`]: the title's address space on the GPU, a sparse buffer
+//!   whose offset `va - SPACE_START` is the title's address `va`; pool
+//!   chunks are imported as dma-bufs and bound into it page by page.
+//!
+//! Tests that need a device call [`skip_test`] and return when there is none.
+
+pub mod space;
+
+use std::ffi::{CStr, c_char};
+use std::sync::{Mutex, OnceLock};
+
+use anyhow::{Context, Result, anyhow, bail};
+use ash::vk;
+
+pub use ash;
+
+/// A device test with no device prints why and passes.
+pub fn skip_test(test: &str, reason: &str) {
+    eprintln!("SKIPPED {test}: {reason}");
+}
+
+pub struct Gpu {
+    pub entry: ash::Entry,
+    pub instance: ash::Instance,
+    pub physical: vk::PhysicalDevice,
+    pub device: ash::Device,
+    pub family: u32,
+    /// The queue, for submissions and sparse binds alike (one at a time).
+    pub queue: Mutex<vk::Queue>,
+    pub properties: vk::PhysicalDeviceProperties,
+    pub memory: vk::PhysicalDeviceMemoryProperties,
+    pub subgroup: (u32, u32),
+    pub mesh_shaders: bool,
+    pub dma_buf: ash::khr::external_memory_fd::Device,
+    pub descriptors: ash::ext::descriptor_buffer::Device,
+    pub descriptor_props: vk::PhysicalDeviceDescriptorBufferPropertiesEXT<'static>,
+    pub mesh: Option<ash::ext::mesh_shader::Device>,
+    pub name: String,
+}
+
+// SAFETY: the Vulkan handles and loaders are plain values; the queue is
+// behind its lock. The properties' `p_next` is null.
+unsafe impl Send for Gpu {}
+unsafe impl Sync for Gpu {}
+
+/// Whether buffer accesses are to be bounds-checked (`XCL_VK_ROBUST`, on
+/// unless `0`).
+fn robust_wanted() -> bool {
+    std::env::var("XCL_VK_ROBUST").map_or(true, |v| v.trim() != "0")
+}
+
+const DEVICE_EXTENSIONS: &[&CStr] = &[
+    ash::khr::external_memory_fd::NAME,
+    ash::ext::external_memory_dma_buf::NAME,
+    ash::ext::descriptor_buffer::NAME,
+    ash::ext::robustness2::NAME,
+];
+const OPTIONAL_EXTENSIONS: &[&CStr] = &[
+    ash::khr::swapchain::NAME,
+    ash::ext::mesh_shader::NAME,
+    // The console's wave operations inside divergent loops (the ray-tracing
+    // structure builder's node allocator: a whole-wave sum, then a prefix,
+    // under the same lanes) need the lanes that diverged to come back
+    // together as they would on the console: dxil-spirv asks for that
+    // (`MaximalReconvergesKHR`, quad control), which the driver honours only
+    // with these turned on.
+    ash::khr::shader_maximal_reconvergence::NAME,
+    ash::khr::shader_quad_control::NAME,
+    ash::khr::shader_subgroup_uniform_control_flow::NAME,
+];
+
+static INSTANCE_EXTENSIONS: Mutex<Vec<std::ffi::CString>> = Mutex::new(Vec::new());
+
+/// Instance extensions the device's instance gets (the window system's, for
+/// presenting): call before the first [`gpu`].
+pub fn want_instance_extensions(names: Vec<std::ffi::CString>) {
+    INSTANCE_EXTENSIONS.lock().unwrap_or_else(|e| e.into_inner()).extend(names);
+}
+
+/// The one device of the process, made on first use; `None` (and why) when
+/// there is none that can run the console's work.
+pub fn gpu() -> std::result::Result<&'static Gpu, &'static str> {
+    static GPU: OnceLock<std::result::Result<Gpu, String>> = OnceLock::new();
+    GPU.get_or_init(|| {
+        let names = INSTANCE_EXTENSIONS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let ptrs: Vec<*const c_char> = names.iter().map(|n| n.as_ptr()).collect();
+        Gpu::new(&ptrs).map_err(|e| {
+            tracing::warn!("no Vulkan device: {e:#}");
+            format!("{e:#}")
+        })
+    })
+    .as_ref()
+    .map_err(|e| e.as_str())
+}
+
+impl Gpu {
+    /// A device; `instance_extensions` are added for presenting (from the
+    /// window system).
+    pub fn new(instance_extensions: &[*const c_char]) -> Result<Gpu> {
+        // SAFETY: loading the system's Vulkan loader.
+        let entry = unsafe { ash::Entry::load() }.context("no Vulkan loader")?;
+        let app = vk::ApplicationInfo::default()
+            .application_name(c"xcl-linux")
+            .engine_name(c"xcl-linux")
+            .api_version(vk::API_VERSION_1_3);
+        // Every window system's surface extension the loader has, besides
+        // those asked for: the window system SDL picks is known only later.
+        // SAFETY: a plain query of the loader.
+        let have = unsafe { entry.enumerate_instance_extension_properties(None) }.unwrap_or_default();
+        let mut names: Vec<*const c_char> = instance_extensions.to_vec();
+        for want in [
+            c"VK_KHR_surface",
+            c"VK_KHR_wayland_surface",
+            c"VK_KHR_xlib_surface",
+            c"VK_KHR_xcb_surface",
+            c"VK_EXT_headless_surface",
+        ] {
+            let listed = have.iter().any(|e| e.extension_name_as_c_str().is_ok_and(|n| n == want));
+            // SAFETY: the asked-for names are NUL-terminated strings.
+            let already = names.iter().any(|&n| unsafe { std::ffi::CStr::from_ptr(n) } == want);
+            if listed && !already {
+                names.push(want.as_ptr());
+            }
+        }
+        let info = vk::InstanceCreateInfo::default().application_info(&app).enabled_extension_names(&names);
+        // SAFETY: valid create info.
+        let instance = unsafe { entry.create_instance(&info, None) }.context("vkCreateInstance")?;
+        // SAFETY: a live instance.
+        let devices = unsafe { instance.enumerate_physical_devices() }?;
+        let pick = |want: vk::PhysicalDeviceType| devices.iter().copied().find(|&d| {
+            // SAFETY: a device of the instance.
+            let p = unsafe { instance.get_physical_device_properties(d) };
+            p.device_type == want && p.api_version >= vk::API_VERSION_1_3
+        });
+        let physical = std::env::var("XCL_GPU")
+            .ok()
+            .and_then(|i| i.parse::<usize>().ok())
+            .and_then(|i| devices.get(i).copied())
+            .or_else(|| pick(vk::PhysicalDeviceType::DISCRETE_GPU))
+            .or_else(|| pick(vk::PhysicalDeviceType::INTEGRATED_GPU))
+            .ok_or_else(|| anyhow!("no Vulkan 1.3 GPU"))?;
+        // SAFETY: as above.
+        let (properties, memory, families, available) = unsafe {
+            (
+                instance.get_physical_device_properties(physical),
+                instance.get_physical_device_memory_properties(physical),
+                instance.get_physical_device_queue_family_properties(physical),
+                instance.enumerate_device_extension_properties(physical)?,
+            )
+        };
+        let name = properties.device_name_as_c_str().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let want = vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE | vk::QueueFlags::SPARSE_BINDING;
+        let family = families
+            .iter()
+            .position(|f| f.queue_flags.contains(want))
+            .ok_or_else(|| anyhow!("{name}: no queue with graphics, compute and sparse binding"))? as u32;
+        let has = |e: &CStr| available.iter().any(|a| a.extension_name_as_c_str() == Ok(e));
+        for e in DEVICE_EXTENSIONS {
+            if !has(e) {
+                bail!("{name}: no {}", e.to_string_lossy());
+            }
+        }
+        let mut extensions: Vec<*const c_char> = DEVICE_EXTENSIONS.iter().map(|e| e.as_ptr()).collect();
+        extensions.extend(OPTIONAL_EXTENSIONS.iter().filter(|e| has(e)).map(|e| e.as_ptr()));
+        let mesh_shaders = has(ash::ext::mesh_shader::NAME);
+        let reconverge = has(ash::khr::shader_maximal_reconvergence::NAME) && std::env::var("XCL_VK_RECONVERGE").map_or(true, |v| v.trim() != "0");
+        let quad = has(ash::khr::shader_quad_control::NAME) && reconverge;
+        let uniform_cf = has(ash::khr::shader_subgroup_uniform_control_flow::NAME);
+        if !reconverge {
+            extensions.retain(|e| {
+                // SAFETY: the names are static C strings.
+                let n = unsafe { CStr::from_ptr(*e) };
+                n != ash::khr::shader_maximal_reconvergence::NAME && n != ash::khr::shader_quad_control::NAME
+            });
+        }
+
+        // What the device has, then what we turn on.
+        let mut v11 = vk::PhysicalDeviceVulkan11Features::default();
+        let mut v12 = vk::PhysicalDeviceVulkan12Features::default();
+        let mut v13 = vk::PhysicalDeviceVulkan13Features::default();
+        let mut mesh = vk::PhysicalDeviceMeshShaderFeaturesEXT::default();
+        let mut dbuf = vk::PhysicalDeviceDescriptorBufferFeaturesEXT::default();
+        let mut rob2 = vk::PhysicalDeviceRobustness2FeaturesEXT::default();
+        let mut all = vk::PhysicalDeviceFeatures2::default()
+            .push_next(&mut v11)
+            .push_next(&mut v12)
+            .push_next(&mut v13)
+            .push_next(&mut dbuf)
+            .push_next(&mut rob2);
+        if mesh_shaders {
+            all = all.push_next(&mut mesh);
+        }
+        // SAFETY: a chain of feature structures.
+        unsafe { instance.get_physical_device_features2(physical, &mut all) };
+        let core = all.features;
+        let needed = [
+            ("sparseBinding", core.sparse_binding),
+            ("sparseResidencyBuffer", core.sparse_residency_buffer),
+            ("shaderInt64", core.shader_int64),
+            ("bufferDeviceAddress", v12.buffer_device_address),
+            ("timelineSemaphore", v12.timeline_semaphore),
+            ("descriptorIndexing", v12.descriptor_indexing),
+            ("runtimeDescriptorArray", v12.runtime_descriptor_array),
+            ("synchronization2", v13.synchronization2),
+            ("dynamicRendering", v13.dynamic_rendering),
+            ("subgroupSizeControl", v13.subgroup_size_control),
+            ("descriptorBuffer", dbuf.descriptor_buffer),
+            ("nullDescriptor", rob2.null_descriptor),
+        ];
+        for (n, on) in needed {
+            if on == 0 {
+                bail!("{name}: no {n}");
+            }
+        }
+        let (mesh_on, task_on) = (mesh.mesh_shader, mesh.task_shader);
+        let mut v11 = vk::PhysicalDeviceVulkan11Features { p_next: std::ptr::null_mut(), ..v11 };
+        let mut v12 = vk::PhysicalDeviceVulkan12Features { p_next: std::ptr::null_mut(), ..v12 };
+        let mut v13 = vk::PhysicalDeviceVulkan13Features { p_next: std::ptr::null_mut(), ..v13 };
+        let mut mesh = vk::PhysicalDeviceMeshShaderFeaturesEXT::default().mesh_shader(mesh_on != 0).task_shader(task_on != 0);
+        let mut dbuf = vk::PhysicalDeviceDescriptorBufferFeaturesEXT::default().descriptor_buffer(true);
+        // Bounds-checked buffer access, as the console's buffer descriptors
+        // give (a store past a view's end is dropped, a load reads 0) and
+        // D3D12 promises (vkd3d-proton, which VIctoria ran on, enables it).
+        // Without it a store past a view's end lands on what follows in the
+        // title's memory: during the world's load pointers of the title's
+        // read as floats (+inf/-inf, half floats). `XCL_VK_ROBUST=0`: off.
+        let robust = robust_wanted() && core.robust_buffer_access != 0 && rob2.robust_buffer_access2 != 0;
+        let mut rob2 = vk::PhysicalDeviceRobustness2FeaturesEXT::default().null_descriptor(true).robust_buffer_access2(robust);
+        // Everything the device offers of these (the console's shaders use
+        // a wide set).
+        let mut features = vk::PhysicalDeviceFeatures2::default()
+            .features(vk::PhysicalDeviceFeatures { robust_buffer_access: u32::from(robust), ..core })
+            .push_next(&mut v11)
+            .push_next(&mut v12)
+            .push_next(&mut v13)
+            .push_next(&mut dbuf)
+            .push_next(&mut rob2);
+        if mesh_shaders {
+            features = features.push_next(&mut mesh);
+        }
+        let mut maximal = vk::PhysicalDeviceShaderMaximalReconvergenceFeaturesKHR::default().shader_maximal_reconvergence(true);
+        let mut quad_control = vk::PhysicalDeviceShaderQuadControlFeaturesKHR::default().shader_quad_control(true);
+        let mut uniform = vk::PhysicalDeviceShaderSubgroupUniformControlFlowFeaturesKHR::default().shader_subgroup_uniform_control_flow(true);
+        if reconverge {
+            features = features.push_next(&mut maximal);
+        }
+        if quad {
+            features = features.push_next(&mut quad_control);
+        }
+        if uniform_cf {
+            features = features.push_next(&mut uniform);
+        }
+        tracing::info!(reconverge, quad, uniform_cf, "vulkan: wave reconvergence features");
+        let priorities = [1.0f32];
+        let queues = [vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&priorities)];
+        let info = vk::DeviceCreateInfo::default()
+            .queue_create_infos(&queues)
+            .enabled_extension_names(&extensions)
+            .push_next(&mut features);
+        // SAFETY: valid create info for this physical device.
+        let device = unsafe { instance.create_device(physical, &info, None) }.with_context(|| format!("{name}: vkCreateDevice"))?;
+        // SAFETY: the queue we asked for.
+        let queue = unsafe { device.get_device_queue(family, 0) };
+        let mut sub = vk::PhysicalDeviceSubgroupSizeControlProperties::default();
+        let mut dprops = vk::PhysicalDeviceDescriptorBufferPropertiesEXT::default();
+        let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut sub).push_next(&mut dprops);
+        // SAFETY: a properties chain.
+        unsafe { instance.get_physical_device_properties2(physical, &mut p2) };
+        let subgroup = (sub.min_subgroup_size, sub.max_subgroup_size);
+        let dma_buf = ash::khr::external_memory_fd::Device::new(&instance, &device);
+        let descriptors = ash::ext::descriptor_buffer::Device::new(&instance, &device);
+        let mesh = mesh_shaders.then(|| ash::ext::mesh_shader::Device::new(&instance, &device));
+        let descriptor_props = vk::PhysicalDeviceDescriptorBufferPropertiesEXT { p_next: std::ptr::null_mut(), ..dprops };
+        tracing::info!(device = %name, family, ?subgroup, mesh_shaders, robust, "Vulkan device");
+        Ok(Gpu { entry, instance, physical, device, family, queue: Mutex::new(queue), properties, memory, subgroup, mesh_shaders, dma_buf, descriptors, descriptor_props, mesh, name })
+    }
+
+    /// The first memory type in `bits` with `flags`.
+    pub fn memory_type(&self, bits: u32, flags: vk::MemoryPropertyFlags) -> Option<u32> {
+        (0..self.memory.memory_type_count).find(|&i| bits & (1 << i) != 0 && self.memory.memory_types[i as usize].property_flags.contains(flags))
+    }
+
+    /// Runs `record` on a one-time command buffer and waits for it.
+    pub fn run_once(&self, record: impl FnOnce(vk::CommandBuffer)) -> Result<()> {
+        let d = &self.device;
+        // SAFETY: plain object creation, use and destruction on our device.
+        unsafe {
+            let pool = d.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(self.family), None)?;
+            let cb = d.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1))?[0];
+            d.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))?;
+            record(cb);
+            d.end_command_buffer(cb)?;
+            let fence = d.create_fence(&vk::FenceCreateInfo::default(), None)?;
+            let cbs = [cb];
+            {
+                let q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+                d.queue_submit(*q, &[vk::SubmitInfo::default().command_buffers(&cbs)], fence)?;
+            }
+            d.wait_for_fences(&[fence], true, u64::MAX)?;
+            d.destroy_fence(fence, None);
+            d.destroy_command_pool(pool, None);
+        }
+        Ok(())
+    }
+
+    /// A host-visible, coherent buffer of `size` bytes and its mapping.
+    pub fn host_buffer(&self, size: u64, usage: vk::BufferUsageFlags) -> Result<HostBuffer> {
+        self.host_buffer_in(size, usage, false)
+    }
+
+    /// [`host_buffer`](Self::host_buffer), in the card's own memory where
+    /// it can be mapped (`card`): for what the CPU only writes and the GPU
+    /// reads at every draw, which from the PC's memory comes over the bus.
+    /// The CPU must not read it (uncached, write-combined).
+    pub fn host_buffer_in(&self, size: u64, usage: vk::BufferUsageFlags, card: bool) -> Result<HostBuffer> {
+        let d = &self.device;
+        // SAFETY: creation, allocation and mapping of our own objects.
+        unsafe {
+            let buffer = d.create_buffer(&vk::BufferCreateInfo::default().size(size).usage(usage), None)?;
+            let req = d.get_buffer_memory_requirements(buffer);
+            let visible = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+            let ty = card
+                .then(|| self.memory_type(req.memory_type_bits, visible | vk::MemoryPropertyFlags::DEVICE_LOCAL))
+                .flatten()
+                .or_else(|| self.memory_type(req.memory_type_bits, visible))
+                .ok_or_else(|| anyhow!("no host-visible memory"))?;
+            let mut flags = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+            let mut info = vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(ty);
+            if usage.contains(vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS) {
+                info = info.push_next(&mut flags);
+            }
+            let memory = d.allocate_memory(&info, None)?;
+            d.bind_buffer_memory(buffer, memory, 0)?;
+            let ptr = d.map_memory(memory, 0, size, vk::MemoryMapFlags::empty())? as *mut u8;
+            Ok(HostBuffer { buffer, memory, ptr, size })
+        }
+    }
+}
+
+pub struct HostBuffer {
+    pub buffer: vk::Buffer,
+    pub memory: vk::DeviceMemory,
+    pub ptr: *mut u8,
+    pub size: u64,
+}
+
+impl HostBuffer {
+    pub fn bytes(&self) -> &[u8] {
+        // SAFETY: our mapping of `size` bytes.
+        unsafe { std::slice::from_raw_parts(self.ptr, self.size as usize) }
+    }
+
+    pub fn destroy(self, gpu: &Gpu) {
+        // SAFETY: our objects, no longer in use.
+        unsafe {
+            gpu.device.destroy_buffer(self.buffer, None);
+            gpu.device.free_memory(self.memory, None);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_device_with_what_the_console_needs() {
+        let gpu = match gpu() {
+            Ok(g) => g,
+            Err(e) => return skip_test("a_device_with_what_the_console_needs", e),
+        };
+        assert!(gpu.subgroup.0 <= 32 && gpu.subgroup.1 >= 32, "{:?}", gpu.subgroup);
+        let b = gpu.host_buffer(4096, vk::BufferUsageFlags::TRANSFER_DST).unwrap();
+        gpu.run_once(|cb| unsafe { gpu.device.cmd_fill_buffer(cb, b.buffer, 0, 4096, 0xabcd_1234) }).unwrap();
+        assert_eq!(&b.bytes()[..4], &0xabcd_1234u32.to_le_bytes());
+        b.destroy(gpu);
+    }
+}

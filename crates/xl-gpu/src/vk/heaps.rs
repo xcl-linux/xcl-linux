@@ -1,0 +1,1818 @@
+//! The title's shader-visible descriptor heaps as Vulkan descriptor buffers.
+//!
+//! Translated shaders index `ResourceDescriptorHeap[]` and
+//! `SamplerDescriptorHeap[]` at the title's slot; `xl-spirv` makes each
+//! descriptor type its own unsized array (sets 0–8, [`xl_spirv::sets`]).
+//! So a title view heap of `n` slots is a descriptor buffer with eight
+//! arrays of `n` (one per type: uniform buffers, sampled images, texel
+//! buffers, storage buffers, ...), and slot `i` of each array is made from
+//! what the title wrote at slot `i`: a view of the kind of that array, or a
+//! null descriptor. A sampler heap is one array of samplers.
+//!
+//! The title writes records (`crate::descriptor`: a tag, an index and a
+//! generation per slot) and copies them as bytes, so the heap is compared
+//! with what was mirrored last, slot by slot, before work that uses it.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
+
+use xl_spirv::sets;
+use xl_vk::ash::vk;
+use xl_vk::{Gpu, HostBuffer};
+
+use crate::descriptor::View;
+use crate::object::This;
+
+/// Sets 0–8: the heap arrays (set 7, acceleration structures, has none yet).
+pub(crate) const HEAP_SETS: usize = 9;
+/// Slots of every view heap's arrays: the title's, then the windows title
+/// memory by address is read through ([`VkHeap::memory_base`]), then a null
+/// slot at [`NULL_SLOT`]. The translator clamps every heap index a shader
+/// computes to the null slot (`set_view_heap_limit`), as on VIctoria: an
+/// index past the arrays would read outside the descriptor buffer and
+/// fault (VIctoria saw view slot 0xffff80 of a 1.5M heap on entering the
+/// world). The title's view heap has 1,245,184.
+pub(crate) const VIEW_SLOTS: u32 = 1 << 21;
+/// The last view slot, kept null; heap indices are clamped to it.
+pub(crate) const NULL_SLOT: u32 = VIEW_SLOTS - 1;
+/// Descriptors an array may hold in the layout.
+const MAX_SLOTS: u32 = VIEW_SLOTS;
+/// Slots of every sampler heap's array, at least: the translator clamps a
+/// sampler index a shader computes to 2,047 (`xl_shader::emit`'s
+/// `heap_handle_at`), not to the bound heap's count, so every sampler
+/// buffer that may be bound holds that many (the title's has 128: an index
+/// read from a table not set, or of the other heap, clamps to 2,047 and
+/// read 30 KiB past a 2 KiB buffer, into whatever the driver had mapped
+/// after it, or nothing: a GPU page fault, the device lost). Those past
+/// the title's are the null (linear) sampler.
+pub(crate) const SAMPLER_SLOTS: u32 = 2048;
+
+/// A heap's (title slots mirrored, slots in its arrays, memory windows'
+/// first slot).
+fn slots_for(gpu: &Gpu, samplers: bool, title: u32) -> (u32, u32, u32) {
+    if samplers {
+        let n = title.min(MAX_SLOTS);
+        return (n, n.max(SAMPLER_SLOTS), 0);
+    }
+    let base = NULL_SLOT - 1 - memory_windows(gpu).1;
+    (title.min(base), VIEW_SLOTS, base)
+}
+
+fn set_type(set: u32) -> Option<vk::DescriptorType> {
+    Some(match set {
+        sets::SAMPLER_HEAP => vk::DescriptorType::SAMPLER,
+        sets::CBV_HEAP => vk::DescriptorType::UNIFORM_BUFFER,
+        sets::SRV_IMAGE_HEAP => vk::DescriptorType::SAMPLED_IMAGE,
+        sets::SRV_TEXEL_HEAP => vk::DescriptorType::UNIFORM_TEXEL_BUFFER,
+        sets::SSBO_HEAP => vk::DescriptorType::STORAGE_BUFFER,
+        sets::UAV_IMAGE_HEAP => vk::DescriptorType::STORAGE_IMAGE,
+        sets::UAV_TEXEL_HEAP | sets::UAV_COUNTER_HEAP => vk::DescriptorType::STORAGE_TEXEL_BUFFER,
+        _ => return None,
+    })
+}
+
+/// The set layouts of the heap arrays, shared by every pipeline.
+pub(crate) struct Layouts {
+    pub sets: [vk::DescriptorSetLayout; HEAP_SETS],
+    /// Bytes of one descriptor of each set's type (0: none).
+    pub size: [u64; HEAP_SETS],
+    /// Descriptor bytes that are a null descriptor of each set's type.
+    null: [Vec<u8>; HEAP_SETS],
+    /// Buffer offsets must be multiples of this.
+    pub align: u64,
+}
+
+pub(crate) fn layouts(gpu: &Gpu) -> &'static Layouts {
+    static L: OnceLock<Layouts> = OnceLock::new();
+    L.get_or_init(|| {
+        let p = &gpu.descriptor_props;
+        let mut sets = [vk::DescriptorSetLayout::null(); HEAP_SETS];
+        let mut size = [0u64; HEAP_SETS];
+        let mut null: [Vec<u8>; HEAP_SETS] = Default::default();
+        for set in 0..HEAP_SETS {
+            let ty = set_type(set as u32);
+            let bindings: Vec<vk::DescriptorSetLayoutBinding> = ty
+                .map(|t| {
+                    vk::DescriptorSetLayoutBinding::default()
+                        .binding(0)
+                        .descriptor_type(t)
+                        .descriptor_count(MAX_SLOTS)
+                        .stage_flags(vk::ShaderStageFlags::ALL)
+                })
+                .into_iter()
+                .collect();
+            let flags = [vk::DescriptorBindingFlags::PARTIALLY_BOUND];
+            let mut binding_flags = vk::DescriptorSetLayoutBindingFlagsCreateInfo::default().binding_flags(&flags[..bindings.len()]);
+            let info = vk::DescriptorSetLayoutCreateInfo::default()
+                .flags(vk::DescriptorSetLayoutCreateFlags::DESCRIPTOR_BUFFER_EXT)
+                .bindings(&bindings)
+                .push_next(&mut binding_flags);
+            // SAFETY: a valid create info on our device.
+            sets[set] = unsafe { gpu.device.create_descriptor_set_layout(&info, None) }.expect("heap set layout");
+            let Some(t) = ty else { continue };
+            size[set] = match t {
+                vk::DescriptorType::SAMPLER => p.sampler_descriptor_size,
+                vk::DescriptorType::UNIFORM_BUFFER => p.uniform_buffer_descriptor_size,
+                vk::DescriptorType::SAMPLED_IMAGE => p.sampled_image_descriptor_size,
+                vk::DescriptorType::UNIFORM_TEXEL_BUFFER => p.uniform_texel_buffer_descriptor_size,
+                vk::DescriptorType::STORAGE_BUFFER => p.storage_buffer_descriptor_size,
+                vk::DescriptorType::STORAGE_IMAGE => p.storage_image_descriptor_size,
+                _ => p.storage_texel_buffer_descriptor_size,
+            } as u64;
+            let mut bytes = vec![0u8; size[set] as usize];
+            if t == vk::DescriptorType::SAMPLER {
+                let s = super::samplers::sampler(gpu, &super::samplers::Desc::linear());
+                get(gpu, t, Data::Sampler(s), &mut bytes);
+            } else {
+                get(gpu, t, Data::Null, &mut bytes);
+            }
+            null[set] = bytes;
+        }
+        tracing::info!(?size, align = p.descriptor_buffer_offset_alignment, "descriptor buffer layouts");
+        Layouts { sets, size, null, align: p.descriptor_buffer_offset_alignment.max(1) }
+    })
+}
+
+/// What a descriptor is made from.
+pub(crate) enum Data {
+    Null,
+    Sampler(vk::Sampler),
+    /// GPU address, bytes, format (texel buffers).
+    Buffer(u64, u64, vk::Format),
+    Image(vk::ImageView, vk::ImageLayout),
+}
+
+/// Writes the descriptor of type `t` from `data` into `out`.
+pub(crate) fn get(gpu: &Gpu, t: vk::DescriptorType, data: Data, out: &mut [u8]) {
+    let address;
+    let image;
+    let sampler;
+    let mut info = vk::DescriptorGetInfoEXT::default().ty(t);
+    match data {
+        Data::Null => {
+            info.data = match t {
+                vk::DescriptorType::UNIFORM_BUFFER => vk::DescriptorDataEXT { p_uniform_buffer: std::ptr::null() },
+                vk::DescriptorType::STORAGE_BUFFER => vk::DescriptorDataEXT { p_storage_buffer: std::ptr::null() },
+                vk::DescriptorType::UNIFORM_TEXEL_BUFFER => vk::DescriptorDataEXT { p_uniform_texel_buffer: std::ptr::null() },
+                vk::DescriptorType::STORAGE_TEXEL_BUFFER => vk::DescriptorDataEXT { p_storage_texel_buffer: std::ptr::null() },
+                vk::DescriptorType::SAMPLED_IMAGE => vk::DescriptorDataEXT { p_sampled_image: std::ptr::null() },
+                vk::DescriptorType::STORAGE_IMAGE => vk::DescriptorDataEXT { p_storage_image: std::ptr::null() },
+                _ => {
+                    out.fill(0);
+                    return;
+                }
+            };
+        }
+        Data::Sampler(s) => {
+            sampler = s;
+            info.data = vk::DescriptorDataEXT { p_sampler: &sampler };
+        }
+        Data::Buffer(at, range, format) => {
+            if at == 0 || range == 0 {
+                return get(gpu, t, Data::Null, out);
+            }
+            address = vk::DescriptorAddressInfoEXT::default().address(at).range(range).format(format);
+            info.data = match t {
+                vk::DescriptorType::UNIFORM_BUFFER => vk::DescriptorDataEXT { p_uniform_buffer: &address },
+                vk::DescriptorType::STORAGE_BUFFER => vk::DescriptorDataEXT { p_storage_buffer: &address },
+                vk::DescriptorType::UNIFORM_TEXEL_BUFFER => vk::DescriptorDataEXT { p_uniform_texel_buffer: &address },
+                _ => vk::DescriptorDataEXT { p_storage_texel_buffer: &address },
+            };
+        }
+        Data::Image(view, layout) => {
+            image = vk::DescriptorImageInfo::default().image_view(view).image_layout(layout);
+            info.data = match t {
+                vk::DescriptorType::STORAGE_IMAGE => vk::DescriptorDataEXT { p_storage_image: &image },
+                _ => vk::DescriptorDataEXT { p_sampled_image: &image },
+            };
+        }
+    }
+    // SAFETY: `info` points at locals that live through the call; `out` is
+    // the descriptor's size.
+    unsafe { gpu.descriptors.get_descriptor(&info, out) };
+}
+
+/// A title heap's mirror.
+pub(crate) struct VkHeap {
+    pub buffer: HostBuffer,
+    /// The buffer's GPU address.
+    pub address: u64,
+    /// Where each set's array starts in the buffer.
+    pub offsets: [u64; HEAP_SETS],
+    pub samplers: bool,
+    pub start: u64,
+    pub count: u32,
+    step: u64,
+    /// The table of buffer view strides and addresses by slot that shaders
+    /// picking views at computed indices read (root SRV
+    /// `t<xl_shader::emit::SLOT_STRIDES>`); none for a sampler heap.
+    pub strides: Option<(HostBuffer, u64)>,
+    /// The first of the slots after the title's (`count`) that shaders
+    /// reading title memory by address use (`xl_shader::emit::SLOT_MEMORY`,
+    /// `USER_MEMORY_BASE`): slot `memory_base` reads a zero buffer, slot
+    /// `memory_base + 1 + w` is window `w` of the space buffer. 0 for a
+    /// sampler heap.
+    pub memory_base: u32,
+    /// The record words last mirrored at each slot.
+    shadow: Mutex<Vec<[u32; 3]>>,
+    /// What the slots show besides their bytes ([`Slots`]).
+    slots: Mutex<Slots>,
+    /// The kernel's record of writes to the slots' memory (`None`: not
+    /// tracked; every sync reads every slot).
+    #[cfg(not(windows))]
+    tracked: Option<std::sync::Arc<crate::dirty::Watch>>,
+    /// Its slots are told by the title's code that writes them
+    /// (`xl_nt::marks`), not looked for on its pages.
+    marked: bool,
+    /// Not yet read whole (the first sync reads every slot).
+    fresh: std::sync::atomic::AtomicBool,
+    /// Where the next sync's share of the heap read anyway starts: a
+    /// [`SWEEP`]th of it each sync, in case something the kernel does not
+    /// see (the GPU) wrote a slot (a title's run saw 4 such slots).
+    sweep: std::sync::atomic::AtomicU32,
+}
+
+/// Syncs a tracked heap is read whole over, a share each.
+const SWEEP: u32 = 64;
+
+/// Slots of a marked heap read whole at each sync, in turn, for writes no
+/// mark told of (VIctoria's audit).
+const AUDIT: u32 = 8192;
+
+/// [`AUDIT`], or `XCL_DESC_AUDIT=<slots>` (diagnostics: a whole heap's
+/// count reads it all at each sync).
+fn audit() -> u32 {
+    static N: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("XCL_DESC_AUDIT").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(AUDIT).max(1))
+}
+
+/// `XCL_DESC_PAGES=1`: a marked heap's pages are watched too, once a frame
+/// (off by default: ~16.7 -> 13 fps in the intro, and it did not change
+/// the black skin of 2026-12-09; unmarked writes are then found by the
+/// audit alone).
+fn marked_pages() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("XCL_DESC_PAGES").is_ok_and(|v| v == "1"));
+    *ON
+}
+
+/// `XCL_DESC_CATCH=1`: slots found changed with no mark have their
+/// writer caught ([`xl_nt::marks::catch_writer`]).
+fn missed_wanted() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("XCL_DESC_CATCH").is_ok_and(|v| v == "1"));
+    *ON
+}
+
+/// How many changed slots' views are looked up together, the view table
+/// locked once for them: a lock a slot (some 40,000 to 90,000 slot writes
+/// a frame) was a third of a slot write's time, more while the title's
+/// threads make views. `XCL_VK_VIEW_BATCH=<n>` (1: one by one, as before).
+fn view_batch() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| std::env::var("XCL_VK_VIEW_BATCH").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(256).clamp(1, 4096))
+}
+
+/// Slots of marked heaps found changed by the audit alone (a writer not
+/// hooked), since the start.
+/// Whether the marked heap's slots are mirrored ahead of the submission
+/// that syncs it, while nothing is being recorded ([`presync`]).
+/// `XCL_VK_PRESYNC=1` turns it on. Off by default: it took 9 ms a frame
+/// out of the syncs in the cutscenes (21,000 slots a frame), and the frame
+/// rate stayed the same (14.0 and 14.2 fps against 13.8 and 14.4, runs
+/// fps-r3-*): the GPU's own time bounds those frames, not the recording.
+pub(crate) fn presync_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("XCL_VK_PRESYNC").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Mirrors the slots marked so far of the heap whose slots are marked
+/// (`xl_nt::marks`), as the next [`VkHeap::sync`] of it would: that one
+/// then finds only what was marked since. Returns the slots changed.
+///
+/// The title fills next frame's tables while the GPU still draws this
+/// one, then submits: mirrored only then, the first submission of a frame
+/// stood 16-26 ms in the heap's sync with the GPU idle (cutscenes, run
+/// fps-final-on2). A slot marked again later is mirrored again by the
+/// sync, so the heap holds the same in the end; what a slot shows is
+/// loaded at the same place in the GPU's order (ahead of the next
+/// submission).
+pub(crate) fn presync(gpu: &Gpu) -> u32 {
+    let heap = {
+        let all = HEAPS.lock().unwrap_or_else(|e| e.into_inner());
+        all.as_ref().and_then(|all| all.values().find(|m| m.marked && !m.samplers).cloned())
+    };
+    let Some(m) = heap else { return 0 };
+    m.sync_marked(gpu)
+}
+
+pub(crate) static UNMARKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// What a view heap's slots show besides their bytes.
+struct Slots {
+    /// The image each slot shows, kept while it does: an image is let go of
+    /// only when nothing shows it (`images::evict`).
+    held: Vec<Option<Arc<super::images::Image>>>,
+    /// The arrays each slot's descriptor is not null in, a bit each (all
+    /// null to begin with).
+    sets: Vec<u16>,
+    made: Made,
+}
+
+impl Slots {
+    fn new(count: u32) -> Slots {
+        Slots { held: vec![None; count as usize], sets: vec![0; count as usize], made: Made::default() }
+    }
+}
+
+/// What a slot write made of a record: the descriptors of the arrays it is
+/// not null in, and what else the slot gets.
+struct Finished {
+    /// The sets whose descriptor is not the null one, a bit each.
+    sets: u16,
+    /// Their descriptors, in set order.
+    bytes: Box<[u8]>,
+    /// The strides-table word and address ([`stride_of`]).
+    stride: (u32, u64),
+    /// The image the descriptor is of, and whether as unordered access.
+    /// Weak: the cache must not keep an image from going (`images::evict`);
+    /// once it has gone its view goes with it, and the descriptor with them.
+    image: Option<(std::sync::Weak<super::images::Image>, bool)>,
+}
+
+/// Records already mirrored, by their words, and what was made of them:
+/// the title copies the descriptors it made into its tables again and
+/// again (some 100,000 slot writes a frame in the world), and most name
+/// what a slot already named, so a slot write is mostly a copy of bytes
+/// made before instead of a texture view looked up and a descriptor made
+/// for each array (`slot_write_cost`: 300 ns a slot write before, 36
+/// after, for textures and constant buffer views mixed).
+///
+/// The words name the same view as long as they decode to one (a table
+/// entry freed with its resource comes back under a new generation; the
+/// other kinds are named whole), and what is made of a view stays the
+/// same: buffer addresses are fixed once the title's memory is on the
+/// device (`spaced`), and a texture view is of the image that stands for
+/// it while that lives (an image goes only when nothing holds it).
+/// Two generations of [`MADE`] entries each: constant buffer views of new
+/// addresses every frame do not grow it, and what is used stays.
+#[derive(Default)]
+struct Made {
+    now: HashMap<u64, Finished, std::hash::BuildHasherDefault<Mix>>,
+    before: HashMap<u64, Finished, std::hash::BuildHasherDefault<Mix>>,
+    /// Whether the title's memory was on the device when they were made.
+    spaced: bool,
+    /// Keys let go of (only with `XCL_VK_COUNTS`).
+    gone: std::collections::HashSet<u64>,
+}
+
+/// Entries of each of [`Made`]'s generations.
+const MADE: usize = 1 << 16;
+
+impl Made {
+    /// The key of a record's words (the tag is always the view tag).
+    fn key(words: [u32; 3]) -> u64 {
+        u64::from(words[1]) | u64::from(words[2]) << 32
+    }
+
+    /// What was made of the record of `key`, if it was.
+    fn get(&mut self, key: u64) -> Option<&Finished> {
+        let spaced = crate::vk_memory::space().is_some();
+        if spaced != self.spaced {
+            // Buffer views made before were made without addresses.
+            *self = Made { spaced, ..Made::default() };
+            return None;
+        }
+        if !self.now.contains_key(&key) {
+            let f = self.before.remove(&key)?;
+            self.insert(key, f);
+        }
+        self.now.get(&key)
+    }
+
+    /// Whether `key` was let go of before (counted, `XCL_VK_COUNTS`).
+    fn seen(&mut self, key: u64) -> bool {
+        self.gone.contains(&key)
+    }
+
+    fn insert(&mut self, key: u64, f: Finished) {
+        if self.now.len() >= MADE {
+            super::timing::counted("made: generation turned", 0);
+            if super::timing::counts_on() {
+                self.gone.extend(self.before.keys().copied());
+            }
+            self.before = std::mem::take(&mut self.now);
+        }
+        self.now.insert(key, f);
+    }
+}
+
+/// A hash of [`Made`]'s keys: a multiply and a fold (the default hash cost
+/// more than the lookup it is for).
+#[derive(Default)]
+struct Mix(u64);
+
+impl std::hash::Hasher for Mix {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_u64(u64::from(b));
+        }
+    }
+
+    fn write_u64(&mut self, v: u64) {
+        let h = (self.0 ^ v).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        self.0 = h ^ h >> 32;
+    }
+}
+
+// SAFETY: the mapping is ours and written under `shadow`'s lock.
+unsafe impl Send for VkHeap {}
+unsafe impl Sync for VkHeap {}
+
+impl VkHeap {
+    fn new(gpu: &Gpu, heap: &crate::descriptor::Heap) -> anyhow::Result<VkHeap> {
+        let l = layouts(gpu);
+        let samplers = heap.samplers();
+        let (count, slots, memory_base) = slots_for(gpu, samplers, heap.count());
+        if count < heap.count() {
+            super::once("heap-cut", format_args!("a view heap of {} slots: only the first {count} are mirrored", heap.count()));
+        }
+        let mut offsets = [0u64; HEAP_SETS];
+        let mut at = 0u64;
+        for set in 0..HEAP_SETS {
+            let used = if samplers { set as u32 == sets::SAMPLER_HEAP } else { set as u32 != sets::SAMPLER_HEAP };
+            if !used || l.size[set] == 0 {
+                continue;
+            }
+            at = at.next_multiple_of(l.align);
+            offsets[set] = at;
+            at += l.size[set] * u64::from(slots);
+        }
+        let usage = vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS
+            | if samplers { vk::BufferUsageFlags::SAMPLER_DESCRIPTOR_BUFFER_EXT } else { vk::BufferUsageFlags::RESOURCE_DESCRIPTOR_BUFFER_EXT };
+        let buffer = gpu.host_buffer_in(at.max(256), usage, on_card())?;
+        // SAFETY: our buffer.
+        let address = unsafe { gpu.device.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer.buffer)) };
+        let strides = if samplers {
+            None
+        } else {
+            let b = gpu.host_buffer_in(u64::from(xl_shader::emit::SLOT_STRIDES_BYTES), vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS, on_card())?;
+            // SAFETY: our mapping; zeros: no view anywhere yet.
+            unsafe { std::ptr::write_bytes(b.ptr, 0, b.size as usize) };
+            // SAFETY: our buffer.
+            let a = unsafe { gpu.device.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(b.buffer)) };
+            Some((b, a))
+        };
+        // Adopted before the first sync reads every slot, so no write falls
+        // between the two.
+        #[cfg(not(windows))]
+        // (Or adopted already: this heap mirrored anew.)
+        let marked = !samplers && (xl_nt::marks::adopt(heap.start, count) || xl_nt::marks::adopted(heap.start));
+        #[cfg(windows)]
+        let marked = false;
+        if marked {
+            tracing::info!(start = format_args!("{:#x}", heap.start), count, "vulkan: the view heap's slots are told by the title's code that writes them, not looked for on its pages");
+        }
+        let h = VkHeap {
+            marked,
+            buffer,
+            address,
+            offsets,
+            samplers,
+            start: heap.start,
+            count,
+            step: heap.step(),
+            strides,
+            memory_base,
+            shadow: Mutex::new(vec![[0; 3]; count as usize]),
+            slots: Mutex::new(Slots::new(count)),
+            // Tracking starts before the first sync reads every slot, so no
+            // write falls between the two.
+            #[cfg(not(windows))]
+            // A marked heap is still watched, once a frame (not before every
+            // submission): the title writes some slots by code no mark is
+            // in (inlined copies), which the audit alone found seconds late
+            // (`XCL_DESC_PAGES=1`).
+            tracked: if marked {
+                if marked_pages() { crate::dirty::watch(heap.start, u64::from(count) * heap.step()) } else { None }
+            } else {
+                crate::dirty::watch_eager(heap.start, u64::from(count) * heap.step())
+            },
+            fresh: std::sync::atomic::AtomicBool::new(true),
+            sweep: std::sync::atomic::AtomicU32::new(0),
+        };
+        // Every slot null to begin with.
+        for set in 0..HEAP_SETS {
+            if (set == 0) != samplers || l.size[set] == 0 {
+                continue;
+            }
+            let n = &l.null[set];
+            if n.is_empty() {
+                continue;
+            }
+            for i in 0..u64::from(slots) {
+                // SAFETY: inside the buffer laid out above.
+                unsafe { std::ptr::copy_nonoverlapping(n.as_ptr(), h.buffer.ptr.add((offsets[set] + i * l.size[set]) as usize), n.len()) };
+            }
+        }
+        if !samplers {
+            h.put_memory_windows(gpu);
+        }
+        tracing::info!(samplers, count, title_count = heap.count(), bytes = at, start = format_args!("{:#x}", heap.start), gpu = format_args!("{address:#x}"), "vulkan: a descriptor heap mirrored");
+        Ok(h)
+    }
+
+    fn put(&self, set: u32, slot: u32, bytes: &[u8]) {
+        let l = layouts(xl_vk::gpu().expect("device"));
+        let at = self.offsets[set as usize] + u64::from(slot) * l.size[set as usize];
+        // SAFETY: inside our mapping (slot < count).
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.buffer.ptr.add(at as usize), bytes.len()) };
+    }
+
+    /// Mirrors the slots the title changed since the last time.
+    /// Mirrors the slots the title changed since the last sync; returns
+    /// (slots changed, slots read). Only the slots on pages the kernel saw
+    /// written are read, when it tracks the heap.
+    pub(crate) fn sync(&self, gpu: &Gpu) -> (u32, u32) {
+        // The texture uploads its slot writes ask for are filled by the
+        // worker threads meanwhile, all by the time it returns.
+        let _fills = super::ahead::fills();
+        let mut shadow = self.shadow.lock().unwrap_or_else(|e| e.into_inner());
+        let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        let slots = &mut *slots;
+        let fresh = self.fresh.swap(false, std::sync::atomic::Ordering::Relaxed);
+        #[cfg(not(windows))]
+        if self.marked {
+            let marked = xl_nt::marks::take(self.start).unwrap_or_default();
+            if fresh {
+                if let Some(t) = &self.tracked {
+                    let _ = t.take();
+                }
+                return self.sync_ranges(gpu, &mut shadow, slots, vec![(0, self.count)]);
+            }
+            let (mut changed, mut read) = self.sync_ranges(gpu, &mut shadow, slots, marked.into_iter().map(|(a, n)| (a, (a + n).min(self.count))).collect());
+            // The pages the kernel saw written since the last frame's poll:
+            // what no mark told of is found here, a frame late at most.
+            if let Some(t) = &self.tracked {
+                let seen = slot_ranges(self.start, self.step, self.count, &t.take());
+                let (c, r) = self.sync_ranges(gpu, &mut shadow, slots, seen);
+                (changed, read) = (changed + c, read + r);
+            }
+            // A share read whole each time, for what no mark told
+            // (VIctoria's audit, of as many slots).
+            let share = audit().min(self.count);
+            let from = self.sweep.fetch_add(share, std::sync::atomic::Ordering::Relaxed) % self.count.max(1);
+            let before = if missed_wanted() { Some(shadow[from as usize..(from + share).min(self.count) as usize].to_vec()) } else { None };
+            let (missed, swept) = self.sync_ranges(gpu, &mut shadow, slots, vec![(from, (from + share).min(self.count))]);
+            if let Some(before) = before
+                && missed > 0
+            {
+                for (k, old) in before.iter().enumerate() {
+                    if *old != shadow[from as usize + k] {
+                        xl_nt::marks::catch_writer(self.start + (u64::from(from) + k as u64) * self.step);
+                    }
+                }
+            }
+            if missed > 0 {
+                super::once("heap-unmarked", format_args!("{missed} descriptor slots changed that no mark told of (a writer not hooked?)"));
+                UNMARKED.fetch_add(u64::from(missed), std::sync::atomic::Ordering::Relaxed);
+            }
+            return (changed + missed, read + swept);
+        }
+        #[cfg(not(windows))]
+        let ranges = match (&self.tracked, fresh) {
+            (Some(t), false) => {
+                // What the last [`crate::dirty::poll`] found (once a
+                // submission, before recording it).
+                // The written slots first, so what the sweep finds beyond
+                // them is what the kernel did not see.
+                let seen = slot_ranges(self.start, self.step, self.count, &t.take());
+                let (changed, read) = self.sync_ranges(gpu, &mut shadow, slots, seen);
+                let share = self.count.div_ceil(SWEEP).max(1);
+                let from = self.sweep.fetch_add(share, std::sync::atomic::Ordering::Relaxed) % self.count.max(1);
+                let (missed, swept) = self.sync_ranges(gpu, &mut shadow, slots, vec![(from, (from + share).min(self.count))]);
+                if missed > 0 {
+                    super::once("heap-missed", format_args!("{missed} descriptor slots changed that the kernel did not see written (the GPU writes descriptors?)"));
+                }
+                return (changed + missed, read + swept);
+            }
+            (Some(t), true) => {
+                // Taken so the next sync starts from now.
+                crate::dirty::poll();
+                let _ = t.take();
+                vec![(0, self.count)]
+            }
+            (None, _) => vec![(0, self.count)],
+        };
+        #[cfg(windows)]
+        let ranges = vec![(0, self.count)];
+        self.sync_ranges(gpu, &mut shadow, slots, ranges)
+    }
+
+    /// [`presync`] of this heap: its marked slots alone (no audit, no
+    /// sweep: those belong to [`VkHeap::sync`]). Nothing before the heap's
+    /// first sync, which reads it whole.
+    fn sync_marked(&self, gpu: &Gpu) -> u32 {
+        #[cfg(windows)]
+        return 0;
+        #[cfg(not(windows))]
+        {
+            if !self.marked || self.fresh.load(std::sync::atomic::Ordering::Relaxed) || !xl_nt::marks::adopted(self.start) {
+                return 0;
+            }
+            let _fills = super::ahead::fills();
+            let mut shadow = self.shadow.lock().unwrap_or_else(|e| e.into_inner());
+            let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+            let marked = xl_nt::marks::take(self.start).unwrap_or_default();
+            if marked.is_empty() {
+                return 0;
+            }
+            let time = std::time::Instant::now();
+            let ranges = marked.into_iter().map(|(a, n)| (a, (a + n).min(self.count))).collect();
+            let (changed, _) = self.sync_ranges(gpu, &mut shadow, &mut slots, ranges);
+            super::timing::presync(time.elapsed(), changed);
+            changed
+        }
+    }
+
+    fn sync_ranges(&self, gpu: &Gpu, shadow: &mut [[u32; 3]], slots: &mut Slots, ranges: Vec<(u32, u32)>) -> (u32, u32) {
+        let mut changed = 0;
+        let mut read = 0;
+        // Timed as a whole (reading the slots that did not change is a
+        // small share): timed one by one, the clock cost 40 ns a write.
+        let time = std::time::Instant::now();
+        // The changed slots' views are looked up a batch at a time
+        // ([`view_batch`]), then written in the same order.
+        let batch = view_batch();
+        let mut at_slots: Vec<u32> = Vec::with_capacity(batch);
+        let mut records: Vec<[u32; 3]> = Vec::with_capacity(batch);
+        let mut views: Vec<Option<View>> = Vec::with_capacity(batch);
+        for i in ranges.into_iter().flat_map(|(a, b)| a..b) {
+            read += 1;
+            let at = self.start + u64::from(i) * self.step;
+            // SAFETY: the heap's memory (ours or the title's, committed while
+            // the heap lives).
+            let words = unsafe { (at as *const [u32; 3]).read_unaligned() };
+            if shadow[i as usize] == words {
+                continue;
+            }
+            shadow[i as usize] = words;
+            changed += 1;
+            if batch <= 1 {
+                let view = super::timing::sampled(super::timing::Part::SlotView, || crate::descriptor::view_of(words));
+                self.write(gpu, i, slots, words, view.as_ref());
+                continue;
+            }
+            at_slots.push(i);
+            records.push(words);
+            if records.len() == batch {
+                self.write_batch(gpu, slots, &mut at_slots, &mut records, &mut views);
+            }
+        }
+        self.write_batch(gpu, slots, &mut at_slots, &mut records, &mut views);
+        if changed > 0 {
+            super::timing::part_add(super::timing::Part::SlotWrite, time.elapsed(), u64::from(changed));
+        }
+        (changed, read)
+    }
+
+    /// Writes the slots `at_slots` from their records (read already), in
+    /// order; both are left empty.
+    fn write_batch(&self, gpu: &Gpu, slots: &mut Slots, at_slots: &mut Vec<u32>, records: &mut Vec<[u32; 3]>, views: &mut Vec<Option<View>>) {
+        if records.is_empty() {
+            return;
+        }
+        let time = std::time::Instant::now();
+        #[cfg(not(windows))]
+        crate::descriptor::views_of(records, views);
+        #[cfg(windows)]
+        {
+            views.clear();
+            views.extend(records.iter().map(|&w| crate::descriptor::view_of(w)));
+        }
+        super::timing::part_add(super::timing::Part::SlotView, time.elapsed(), records.len() as u64);
+        for ((&i, &words), view) in at_slots.iter().zip(records.iter()).zip(views.iter()) {
+            self.write(gpu, i, slots, words, view.as_ref());
+        }
+        at_slots.clear();
+        records.clear();
+        views.clear();
+    }
+
+    /// Writes slot `slot` from the record `words`, which name `view`.
+    fn write(&self, gpu: &Gpu, slot: u32, slots: &mut Slots, words: [u32; 3], view: Option<&View>) {
+        let l = layouts(gpu);
+        if self.samplers {
+            let desc = match view {
+                Some(View::Sampler(w)) => super::samplers::Desc::from_words(w),
+                // `CreateSamplerX`: the console's own description.
+                Some(View::ConsoleSampler(w)) => super::samplers::Desc::from_console(w),
+                _ => super::samplers::Desc::linear(),
+            };
+            let s = super::samplers::sampler(gpu, &desc);
+            let mut b = vec![0u8; l.size[0] as usize];
+            get(gpu, vk::DescriptorType::SAMPLER, Data::Sampler(s), &mut b);
+            self.put(sets::SAMPLER_HEAP, slot, &b);
+            return;
+        }
+        let Slots { held, sets: shown, made } = slots;
+        let (Some(held), Some(shown)) = (held.get_mut(slot as usize), shown.get_mut(slot as usize)) else { return };
+        let key = Made::key(words);
+        // A writable buffer view tells the card copies (`cache`) each time a
+        // slot is given it, made before or not: copies of its pages made
+        // since the first time would miss the GPU's writes.
+        if super::cache::on()
+            && let Some(v) = view
+            && let Some(b) = buffer_view(v)
+            && b.unordered
+        {
+            super::cache::unordered_seen(b.address, b.bytes);
+            if b.counter != 0 {
+                super::cache::unordered_seen(b.counter, 4);
+            }
+        }
+        if view.is_some()
+            && let Some(f) = super::timing::sampled(super::timing::Part::SlotFind, || made.get(key))
+        {
+            // Made before: copied, unless its image went (then made again).
+            // Still the image the view's resource has: one made again
+            // under the same record (a scene's targets remade at a load) is
+            // another image, and the old view would show the old one.
+            let image = match &f.image {
+                Some((w, unordered)) => super::timing::sampled(super::timing::Part::SlotShown, || {
+                    w.upgrade()
+                        .filter(|i| view.and_then(|v| super::record::texture_image(gpu, v)).is_none_or(|(now, _, _)| Arc::ptr_eq(&now, i)))
+                        .inspect(|i| super::images::shown(gpu, i, *unordered))
+                })
+                .map(Some),
+                None => Some(None),
+            };
+            if image.is_none() {
+                super::timing::counted("made again: image gone", 0);
+            }
+            if let Some(image) = image {
+                super::timing::sampled(super::timing::Part::SlotPut, || self.put_finished(slot, f, shown));
+                // Swapped after the slot changed: what it showed before may go.
+                *held = image;
+                return;
+            }
+        }
+        if super::timing::counts_on() {
+            let kind = match view {
+                None => "made: no view",
+                Some(View::Constant(..)) => "made: constants",
+                Some(v) if buffer_view(v).is_some() => "made: buffer view",
+                Some(_) => "made: texture view",
+            };
+            super::timing::counted(kind, u32::from(made.seen(key)));
+        }
+        let (f, image, keep) = self.make(gpu, view);
+        self.put_finished(slot, &f, shown);
+        *held = image;
+        if keep {
+            made.insert(key, f);
+        }
+    }
+
+    /// What is made of `view` for a slot: the descriptors, the image it
+    /// shows, and whether it may be kept for the next slot given the same
+    /// record (not when a texture view could not be made: memory may be
+    /// short only now).
+    fn make(&self, gpu: &Gpu, view: Option<&View>) -> (Finished, Option<Arc<super::images::Image>>, bool) {
+        // Read once: looked up for each of ~90,000 slot writes a frame, the
+        // environment cost more than the writes.
+        static DUMMY: OnceLock<bool> = OnceLock::new();
+        static NULL: OnceLock<Option<String>> = OnceLock::new();
+        let l = layouts(gpu);
+        let mut shows = None;
+        let stride = view.and_then(stride_of).unwrap_or((0, 0));
+        let mut keep = view.is_some();
+        // What each array gets: null unless the view is of its kind.
+        let mut out: [Option<Data>; HEAP_SETS] = Default::default();
+        match view {
+            Some(View::Constant(address, size)) => {
+                out[sets::CBV_HEAP as usize] = Some(Data::Buffer(super::address(*address), u64::from(*size), vk::Format::UNDEFINED));
+            }
+            Some(v) => {
+                if let Some(b) = buffer_view(v) {
+                    let (at, range) = (super::address(b.address), b.bytes);
+                    out[sets::SSBO_HEAP as usize] = Some(Data::Buffer(at, range, vk::Format::UNDEFINED));
+                    let format = if b.format == vk::Format::UNDEFINED { vk::Format::R32_UINT } else { b.format };
+                    if b.unordered {
+                        out[sets::UAV_TEXEL_HEAP as usize] = Some(Data::Buffer(at, range, format));
+                        if b.counter != 0 {
+                            out[sets::UAV_COUNTER_HEAP as usize] = Some(Data::Buffer(super::address(b.counter), 4, vk::Format::R32_UINT));
+                        }
+                    } else {
+                        out[sets::SRV_TEXEL_HEAP as usize] = Some(Data::Buffer(at, range, format));
+                    }
+                } else if *DUMMY.get_or_init(|| std::env::var_os("XCL_VK_DUMMY").is_some()) {
+                    let d = dummy(gpu);
+                    out[sets::SRV_IMAGE_HEAP as usize] = Some(Data::Image(d, vk::ImageLayout::GENERAL));
+                } else if let Some((view, unordered, image)) = super::timing::part(super::timing::Part::TextureView, || super::record::texture_view(gpu, v)) {
+                    let set = if unordered { sets::UAV_IMAGE_HEAP } else { sets::SRV_IMAGE_HEAP };
+                    out[set as usize] = Some(Data::Image(view, vk::ImageLayout::GENERAL));
+                    shows = Some((image, unordered));
+                } else {
+                    keep = false;
+                }
+            }
+            None => {}
+        }
+        if let Some(null) = NULL.get_or_init(|| std::env::var("XCL_VK_NULL").ok()) {
+            for (name, set) in [("cbv", sets::CBV_HEAP), ("srv", sets::SRV_IMAGE_HEAP), ("uav", sets::UAV_IMAGE_HEAP), ("ssbo", sets::SSBO_HEAP)] {
+                if null.contains(name) {
+                    out[set as usize] = None;
+                }
+            }
+        }
+        let mut made = 0u16;
+        let mut bytes = Vec::new();
+        for set in 1..HEAP_SETS {
+            let Some(t) = set_type(set as u32) else { continue };
+            if let Some(d) = out[set].take() {
+                let at = bytes.len();
+                bytes.resize(at + l.size[set] as usize, 0);
+                let b = &mut bytes[at..];
+                super::timing::part(super::timing::Part::GetDescriptor, || get(gpu, t, d, b));
+                made |= 1 << set;
+            }
+        }
+        let image = shows.as_ref().map(|(i, unordered)| (Arc::downgrade(i), *unordered));
+        (Finished { sets: made, bytes: bytes.into_boxed_slice(), stride, image }, shows.map(|(i, _)| i), keep)
+    }
+
+    /// Puts `f` in slot `slot`, whose arrays `shown` are not null (then
+    /// `f`'s). An array that was null and stays so is not written: a view
+    /// is of one or two kinds, and the other writes into the mapping cost
+    /// some 60 ns a slot write.
+    fn put_finished(&self, slot: u32, f: &Finished, shown: &mut u16) {
+        let l = layouts(xl_vk::gpu().expect("device"));
+        self.put_stride_word(slot, f.stride);
+        let mut at = 0;
+        for set in 1..HEAP_SETS {
+            let n = l.size[set] as usize;
+            if f.sets & 1 << set != 0 {
+                self.put(set as u32, slot, &f.bytes[at..at + n]);
+                at += n;
+            } else if *shown & 1 << set != 0 {
+                self.put(set as u32, slot, &l.null[set]);
+            }
+        }
+        *shown = f.sets;
+    }
+}
+
+impl VkHeap {
+    /// Fills the slots after the title's that title memory by address is
+    /// read through: a zero buffer, then the space buffer's windows.
+    fn put_memory_windows(&self, gpu: &Gpu) {
+        let l = layouts(gpu);
+        let set = sets::SSBO_HEAP;
+        let size = l.size[set as usize] as usize;
+        if size == 0 {
+            return;
+        }
+        let mut b = vec![0u8; size];
+        get(gpu, vk::DescriptorType::STORAGE_BUFFER, Data::Buffer(zeros(gpu), ZEROS, vk::Format::UNDEFINED), &mut b);
+        self.put(set, self.memory_base, &b);
+        let Some(space) = crate::vk_memory::space() else { return };
+        let (window, windows) = memory_windows(gpu);
+        // As many as `slots_for` left room for: the title's memory may have
+        // gone on the device since (more windows), and the rest would land
+        // on the null slot and past it.
+        let room = NULL_SLOT.saturating_sub(self.memory_base + 1);
+        for w in 0..windows.min(room) {
+            let start = u64::from(w) * window;
+            let range = window.min(space.size - start);
+            get(gpu, vk::DescriptorType::STORAGE_BUFFER, Data::Buffer(space.address + start, range, vk::Format::UNDEFINED), &mut b);
+            self.put(set, self.memory_base + 1 + w, &b);
+        }
+    }
+
+    /// Enters slot `slot`'s view in the strides table: its bytes per
+    /// element (with the integer-format bits) and its title address, as
+    /// [`stride_of`] gives them ((0, 0): no buffer view).
+    fn put_stride_word(&self, slot: u32, (word, address): (u32, u64)) {
+        use xl_shader::emit::{SLOT_STRIDES_COUNT, VIEW_ADDRESSES};
+        let Some((b, _)) = &self.strides else { return };
+        if slot >= SLOT_STRIDES_COUNT {
+            return;
+        }
+        // SAFETY: inside the table's mapping (slot < SLOT_STRIDES_COUNT).
+        unsafe {
+            let p = b.ptr as *mut u32;
+            p.add(slot as usize).write_volatile(word);
+            let a = p.add(VIEW_ADDRESSES as usize / 4 + 2 * slot as usize);
+            a.write_volatile(address as u32);
+            a.add(1).write_volatile((address >> 32) as u32);
+        }
+    }
+}
+
+/// The bytes of each window of the space buffer that title memory by
+/// address is read through, and how many there are: storage buffer views
+/// of at most 2 GiB (byte offsets in a window stay 32-bit) and at most the
+/// device's limit.
+pub(crate) fn memory_windows(gpu: &Gpu) -> (u64, u32) {
+    let limit = u64::from(gpu.properties.limits.max_storage_buffer_range).max(1 << 16);
+    let window = (1u64 << 31).min(1 << (63 - limit.leading_zeros()));
+    let size = crate::vk_memory::space().map_or(0, |s| s.size);
+    (window, size.div_ceil(window) as u32)
+}
+
+/// Bytes of the zero buffer ([`zeros`]): a 64 KiB page of title memory, and
+/// room after it. A page the title has none of is read here at its own
+/// offset in the page, and an access of several dwords that starts in the
+/// page's last bytes (a pointer of all ones) ends past the page: past the
+/// buffer, that was memory the card has none of.
+const ZEROS: u64 = (1 << 16) + ZEROS_PAST;
+/// The longest access by address: a node of 128 bytes; a page of the card.
+const ZEROS_PAST: u64 = 4096;
+
+/// A buffer of zeros shaders may read (and write: nothing reads it back).
+pub(crate) fn zeros(gpu: &Gpu) -> u64 {
+    static Z: OnceLock<u64> = OnceLock::new();
+    *Z.get_or_init(|| {
+        let a = scratch(gpu, ZEROS);
+        tracing::info!(gpu = format_args!("{a:#x}"), bytes = ZEROS, "vulkan: the zero buffer that title memory by address reads where the title has none");
+        a
+    })
+}
+
+/// A zeroed device-addressable buffer of `bytes`, kept for the process's
+/// life; its GPU address (0 if it could not be made).
+pub(crate) fn scratch(gpu: &Gpu, bytes: u64) -> u64 {
+    scratch_mapped(gpu, bytes).0
+}
+
+/// [`scratch`], with the host's mapping of it (null: none).
+pub(crate) fn scratch_mapped(gpu: &Gpu, bytes: u64) -> (u64, usize) {
+    match gpu.host_buffer(bytes, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS) {
+        Ok(b) => {
+            // SAFETY: our mapping.
+            unsafe { std::ptr::write_bytes(b.ptr, 0, bytes as usize) };
+            // SAFETY: our buffer.
+            let a = unsafe { gpu.device.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(b.buffer)) };
+            let ptr = b.ptr as usize;
+            std::mem::forget(b);
+            (a, ptr)
+        }
+        Err(e) => {
+            super::once("scratch", format_args!("no scratch buffer of {bytes} bytes: {e:#}"));
+            (0, 0)
+        }
+    }
+}
+
+/// The directory of title memory by 64 KiB page that shaders reading it by
+/// address look in (root SRV `t<xl_shader::emit::SLOT_MEMORY>`): two dwords
+/// a page, the copy (window `w` is `w + 1`; 0: none) and the page's byte
+/// in it. Fixed: all of the space is in the windows, always.
+pub(crate) fn memory_directory(gpu: &Gpu) -> u64 {
+    static D: OnceLock<u64> = OnceLock::new();
+    *D.get_or_init(|| {
+        use xl_shader::emit::MEMORY_PAGES;
+        let bytes = u64::from(MEMORY_PAGES) * 8;
+        let Ok(b) = gpu.host_buffer(bytes, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS) else {
+            return 0;
+        };
+        let (window, _) = memory_windows(gpu);
+        let (first, end) = (xl_nt::um::SPACE.0 as u64, xl_nt::um::SPACE.1 as u64);
+        let words = directory_words(window, first, end);
+        // SAFETY: our mapping of `bytes`, which `words` fills exactly.
+        unsafe { std::ptr::copy_nonoverlapping(words.as_ptr(), b.ptr as *mut u32, words.len()) };
+        // SAFETY: our buffer.
+        let a = unsafe { gpu.device.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(b.buffer)) };
+        std::mem::forget(b);
+        a
+    })
+}
+
+/// The directory's dwords for windows of `window` bytes over title space
+/// `[first, end)`; the last entry stays empty (the shaders clamp to it).
+/// The slots `[first, end)` (of `count`, `step` bytes apart from `start`)
+/// that the written byte ranges touch, in order, without overlaps.
+fn slot_ranges(start: u64, step: u64, count: u32, written: &[(u64, u64)]) -> Vec<(u32, u32)> {
+    let mut out: Vec<(u32, u32)> = Vec::new();
+    let end = start + step * u64::from(count);
+    for &(a, b) in written {
+        let (a, b) = (a.max(start), b.min(end));
+        if a >= b {
+            continue;
+        }
+        let first = ((a - start) / step) as u32;
+        let last = ((b - start).div_ceil(step) as u32).min(count);
+        match out.last_mut() {
+            Some(l) if l.1 >= first => l.1 = l.1.max(last),
+            _ => out.push((first, last)),
+        }
+    }
+    out
+}
+
+fn directory_words(window: u64, first: u64, end: u64) -> Vec<u32> {
+    use xl_shader::emit::MEMORY_PAGES;
+    let mut words = vec![0u32; 2 * MEMORY_PAGES as usize];
+    for page in 0..u64::from(MEMORY_PAGES - 1) {
+        let va = page << 16;
+        if va < first || va >= end {
+            continue;
+        }
+        let rel = va - first;
+        words[2 * page as usize] = (rel / window) as u32 + 1;
+        words[2 * page as usize + 1] = (rel % window) as u32;
+    }
+    words
+}
+
+/// A buffer view's strides-table word and title address (`None`: not a
+/// buffer view). Structured: the stride; raw: 1 (the index is the byte);
+/// typed: the format's bytes, with `VIEW_INTEGER` (and `VIEW_SIGNED`) for
+/// integer formats.
+fn stride_of(v: &View) -> Option<(u32, u64)> {
+    use xl_shader::emit::{VIEW_INTEGER, VIEW_SIGNED};
+    // A ray-tracing structure's view is no buffer view, but the programs
+    // that walk the structure read its address here all the same.
+    if let Some(a) = structure_address(v) {
+        return Some((0, a));
+    }
+    let b = buffer_view(v)?;
+    let desc: Option<[u32; 10]> = match v {
+        View::Shader(_, d) | View::Unordered(_, _, d) => *d,
+        View::Placed(_, _, d) => {
+            let mut w = [0u32; 10];
+            w.copy_from_slice(&d[..10]);
+            Some(w)
+        }
+        _ => None,
+    };
+    let Some(d) = desc else { return Some((1, b.address)) };
+    let unordered = matches!(v, View::Unordered(..) | View::Placed(true, ..));
+    let (stride, flags) = if unordered { (d[5], d[8]) } else { (d[7], d[8]) };
+    let word = if stride != 0 {
+        stride
+    } else if flags & 1 != 0 {
+        1
+    } else {
+        let kind = match d[0] {
+            3 | 7 | 12 | 17 | 25 | 30 | 36 | 42 | 50 | 57 | 62 => VIEW_INTEGER,
+            4 | 8 | 14 | 18 | 32 | 38 | 43 | 52 | 59 | 64 => VIEW_INTEGER | VIEW_SIGNED,
+            _ => 0,
+        };
+        super::formats::element_bytes(d[0]).unwrap_or(0) | kind
+    };
+    Some((word, b.address))
+}
+
+/// A buffer view: start, bytes, texel format, whether unordered access,
+/// and its counter's address.
+pub(crate) struct BufferView {
+    pub address: u64,
+    pub bytes: u64,
+    pub format: vk::Format,
+    pub unordered: bool,
+    pub counter: u64,
+}
+
+const BUFFER_DIMENSION: u32 = 1;
+/// The view dimension of a ray-tracing structure
+/// (`D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE`).
+const STRUCTURE_DIMENSION: u32 = 11;
+
+/// The title address of the ray-tracing structure a structure's view names
+/// (`None`: not such a view). It has no resource: its description holds the
+/// address (dwords 4 and 5), and the program walks the structure from there
+/// itself.
+pub(crate) fn structure_address(v: &View) -> Option<u64> {
+    match v {
+        View::Shader(_, Some(d)) if d[1] == STRUCTURE_DIMENSION => Some(u64::from(d[4]) | u64::from(d[5]) << 32),
+        _ => None,
+    }
+}
+
+/// The address a program finds in a view's descriptor of title memory and
+/// uses as a pointer (`xl_shader::emit::USER_VIEW_ADDRESS`): where a buffer
+/// view starts, or the structure of a ray-tracing structure's view. `None`:
+/// neither.
+pub(crate) fn view_address(v: &View) -> Option<u64> {
+    structure_address(v).or_else(|| buffer_view(v).map(|b| b.address))
+}
+
+/// The descriptor of a table that a user-data word of kind
+/// `USER_VIEW_ADDRESS` names: `dword` counts the table's dwords (a
+/// descriptor is eight of them, 32 bytes), not its descriptors.
+pub(crate) fn table_view_handle(table: u64, dword: u32) -> u64 {
+    table + 4 * u64::from(dword)
+}
+
+/// The buffer a view shows, if it is a buffer view.
+pub(crate) fn buffer_view(v: &View) -> Option<BufferView> {
+    let word64 = |w: &[u32], i: usize| u64::from(w[i]) | u64::from(w[i + 1]) << 32;
+    // (base, whole bytes, view description words, unordered, counter base)
+    let (base, whole, desc, unordered, counter): (u64, u64, Option<[u32; 10]>, bool, u64) = match v {
+        View::Shader(r, d) => {
+            let (p, n) = crate::resource::buffer_bytes(*r as This)?;
+            (p as u64, n, *d, false, 0)
+        }
+        View::Unordered(r, c, d) => {
+            let (p, n) = crate::resource::buffer_bytes(*r as This)?;
+            let counter = crate::resource::buffer_bytes(*c as This).map_or(0, |(p, _)| p as u64);
+            (p as u64, n, *d, true, counter)
+        }
+        View::Placed(u, resource, d) => {
+            if resource[0] != BUFFER_DIMENSION {
+                return None;
+            }
+            let mut w = [0u32; 10];
+            w.copy_from_slice(&d[..10]);
+            (word64(d, 10), word64(resource, 4), Some(w), *u, 0)
+        }
+        _ => return None,
+    };
+    let Some(d) = desc else {
+        return Some(BufferView { address: base, bytes: whole, format: vk::Format::R32_UINT, unordered, counter: 0 });
+    };
+    if d[1] != BUFFER_DIMENSION {
+        return None;
+    }
+    // SRV: first @4, count @6, stride @7, flags @8. UAV: first @2, count
+    // @4, stride @5, counter offset @6, flags @8.
+    let (first, count, stride, flags, counter_offset) =
+        if unordered { (word64(&d, 2), d[4], d[5], d[8], word64(&d, 6)) } else { (word64(&d, 4), d[6], d[7], d[8], 0) };
+    const RAW: u32 = 1;
+    let element = if flags & RAW != 0 {
+        4
+    } else if stride != 0 {
+        stride
+    } else {
+        super::formats::element_bytes(d[0]).unwrap_or(4)
+    };
+    let format = if flags & RAW != 0 || stride != 0 { vk::Format::R32_UINT } else { super::formats::vk(d[0]) };
+    let start = base + first * u64::from(element);
+    let bytes = u64::from(count) * u64::from(element);
+    let room = whole.saturating_sub(first * u64::from(element));
+    Some(BufferView {
+        address: start,
+        bytes: if whole != 0 { bytes.min(room) } else { bytes },
+        format,
+        unordered,
+        counter: if counter != 0 { counter + counter_offset } else { 0 },
+    })
+}
+
+static HEAPS: Mutex<Option<HashMap<usize, Arc<VkHeap>>>> = Mutex::new(None);
+
+/// The mirror of title heap `heap`, made on first use; `None` for heaps
+/// shaders do not see.
+pub(crate) fn mirror(gpu: &Gpu, heap: This) -> Option<Arc<VkHeap>> {
+    if heap.is_null() {
+        return None;
+    }
+    let h = crate::descriptor::heap(heap);
+    if !h.shader_visible() {
+        return None;
+    }
+    let mut all = HEAPS.lock().unwrap_or_else(|e| e.into_inner());
+    let all = all.get_or_insert_with(HashMap::new);
+    if let Some(m) = all.get(&(heap as usize))
+        && m.start == h.start
+        && m.count == slots_for(gpu, h.samplers(), h.count()).0
+    {
+        return Some(m.clone());
+    }
+    match VkHeap::new(gpu, h) {
+        Ok(m) => {
+            let m = Arc::new(m);
+            all.insert(heap as usize, m.clone());
+            Some(m)
+        }
+        Err(e) => {
+            super::once("heap", format_args!("no descriptor buffer for a heap: {e:#}"));
+            None
+        }
+    }
+}
+
+/// Where each set's array starts in an empty heap's buffer, and the
+/// buffer's bytes. Every array has as many slots as a shader may index:
+/// the translator clamps a view index to [`NULL_SLOT`] and a sampler index
+/// to [`SAMPLER_SLOTS`]` - 1`, whatever heap is bound, so an empty heap
+/// of 16 slots (as it was) was read up to megabytes past its 4 KiB. When
+/// every view type's null descriptor is all zero bytes (`zero_nulls`) the
+/// view arrays lie over each other in one zeroed array of the largest
+/// descriptor (64 MiB instead of 288).
+fn empty_layout(size: &[u64; HEAP_SETS], align: u64, samplers: bool, zero_nulls: bool) -> ([u64; HEAP_SETS], u64) {
+    let slots = u64::from(if samplers { SAMPLER_SLOTS } else { VIEW_SLOTS });
+    let mut offsets = [0u64; HEAP_SETS];
+    let mut at = 0u64;
+    for set in 0..HEAP_SETS {
+        if (set == 0) != samplers || size[set] == 0 {
+            continue;
+        }
+        if !samplers && zero_nulls {
+            at = at.max(size[set] * slots);
+            continue;
+        }
+        at = at.next_multiple_of(align.max(1));
+        offsets[set] = at;
+        at += size[set] * slots;
+    }
+    (offsets, at.max(256))
+}
+
+/// An empty heap of each kind, bound when the title binds none: every slot
+/// a shader may read ([`empty_layout`]) is the null descriptor. Made when
+/// first asked for.
+pub(crate) fn empty(gpu: &Gpu, samplers: bool) -> &'static VkHeap {
+    static E: [OnceLock<VkHeap>; 2] = [OnceLock::new(), OnceLock::new()];
+    E[usize::from(samplers)].get_or_init(|| {
+        let s = samplers;
+        let l = layouts(gpu);
+        let zero_nulls = !s && (1..HEAP_SETS).all(|set| l.null[set].iter().all(|&b| b == 0));
+        let (offsets, bytes) = empty_layout(&l.size, l.align, s, zero_nulls);
+        let slots = u64::from(if s { SAMPLER_SLOTS } else { VIEW_SLOTS });
+        let usage = vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS
+            | if s { vk::BufferUsageFlags::SAMPLER_DESCRIPTOR_BUFFER_EXT } else { vk::BufferUsageFlags::RESOURCE_DESCRIPTOR_BUFFER_EXT };
+        let buffer = gpu.host_buffer_in(bytes, usage, on_card()).expect("empty heap");
+        if zero_nulls {
+            // SAFETY: our mapping of `bytes`.
+            unsafe { std::ptr::write_bytes(buffer.ptr, 0, bytes as usize) };
+        } else {
+            for set in 0..HEAP_SETS {
+                if (set == 0) != s || l.size[set] == 0 || l.null[set].is_empty() {
+                    continue;
+                }
+                for i in 0..slots {
+                    // SAFETY: inside the buffer laid out above.
+                    unsafe { std::ptr::copy_nonoverlapping(l.null[set].as_ptr(), buffer.ptr.add((offsets[set] + i * l.size[set]) as usize), l.null[set].len()) };
+                }
+            }
+        }
+        // SAFETY: our buffer.
+        let address = unsafe { gpu.device.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer.buffer)) };
+        // Said once: a list that draws with no heap of this kind bound
+        // reads nulls for every table (and where this buffer is, should a
+        // GPU fault name an address near it).
+        tracing::warn!(samplers = s, bytes, gpu = format_args!("{address:#x}"), frame = crate::queue::frames_now(), "vulkan: a list draws with no descriptor heap of this kind bound: an empty one (all null) is bound");
+        VkHeap {
+            marked: false,
+            buffer,
+            address,
+            offsets,
+            samplers: s,
+            start: 0,
+            count: 16,
+            step: 32,
+            strides: None,
+            memory_base: 0,
+            slots: Mutex::new(Slots::new(16)),
+            shadow: Mutex::new(vec![[0; 3]; 16]),
+            #[cfg(not(windows))]
+            tracked: None,
+            fresh: std::sync::atomic::AtomicBool::new(false),
+            sweep: std::sync::atomic::AtomicU32::new(0),
+        }
+    })
+}
+
+/// A 16x16 RGBA float image's view (diagnostics).
+fn dummy(gpu: &Gpu) -> vk::ImageView {
+    static D: OnceLock<usize> = OnceLock::new();
+    let raw = *D.get_or_init(|| {
+        let mut w = [0u32; 14];
+        // dimension 3 (2D), width 16, height 16, depth 1, mips 1, format 2.
+        w[0] = 3;
+        w[4] = 16;
+        w[6] = 16;
+        w[7] = 1 | 1 << 16;
+        w[8] = 2;
+        w[9] = 1;
+        let desc = crate::resource::ResourceDesc::from_words(&w);
+        let i = super::images::of_placed(gpu, 0x1000, &desc).expect("dummy image");
+        use xl_vk::ash::vk::Handle;
+        i.view(gpu, vk::Format::UNDEFINED, Some(vk::ImageViewType::TYPE_2D), 0, 1, 0, 1, true).expect("view").as_raw() as usize
+    });
+    use xl_vk::ash::vk::Handle;
+    vk::ImageView::from_raw(raw as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_access_by_address_in_the_last_bytes_of_a_page_stays_in_the_zero_buffer() {
+        // The widest: a 128-byte node, or sixteen dwords, from the page's
+        // last byte.
+        assert!(0xffff + 128 <= ZEROS);
+        assert_eq!(ZEROS % 4096, 0);
+    }
+
+    /// A structure's view with no structure yet names address 0: the
+    /// tracer then reads the zero buffer (no page below the space has a
+    /// copy), never a stale address.
+    #[test]
+    fn a_view_of_no_structure_yet_names_no_address() {
+        let mut d = [0u32; 10];
+        d[1] = STRUCTURE_DIMENSION;
+        assert_eq!(view_address(&View::Shader(0, Some(d))), Some(0));
+        assert_eq!(stride_of(&View::Shader(0, Some(d))), Some((0, 0)));
+        let words = directory_words(1 << 31, xl_nt::um::SPACE.0 as u64, xl_nt::um::SPACE.1 as u64);
+        assert_eq!(&words[..2], &[0, 0]);
+        assert_eq!(&words[words.len() - 2..], &[0, 0]);
+    }
+
+    /// The title's tracers (`CS_ScreenProbes_TraceRays_*`, f22a76fc) take
+    /// their structures' addresses from the views at descriptors 1, 3 and 6
+    /// of their table: user-data words of table dwords 8, 24 and 48. The
+    /// word named descriptors 8, 24 and 48 once (a buffer of bin counts,
+    /// and nothing), and a structure's view gave no address at all: every
+    /// ray of the frame missed, and nothing indoors had indirect light.
+    #[test]
+    fn a_tracer_is_told_the_address_of_the_structure_its_view_names() {
+        // Dwords of a table, eight to a descriptor of 32 bytes.
+        let table = 0x7000_0000_1000u64;
+        for (dword, descriptor) in [(0u32, 0u64), (8, 1), (24, 3), (48, 6)] {
+            assert_eq!(table_view_handle(table, dword), table + 32 * descriptor);
+        }
+        // A structure's view: no resource, dimension 11, the address in
+        // dwords 4 and 5 of its description.
+        let mut d = [0u32; 10];
+        d[1] = STRUCTURE_DIMENSION;
+        (d[4], d[5]) = (0x37a9_2000, 0xe);
+        let structure = View::Shader(0, Some(d));
+        assert_eq!(structure_address(&structure), Some(0xe_37a9_2000));
+        assert_eq!(view_address(&structure), Some(0xe_37a9_2000));
+        // In the table of addresses by heap slot too (a structure picked at
+        // a computed index), with no stride.
+        assert_eq!(stride_of(&structure), Some((0, 0xe_37a9_2000)));
+        // No structure: a view of another dimension, or without description.
+        d[1] = 4;
+        assert_eq!(structure_address(&View::Shader(0, Some(d))), None);
+        assert_eq!(structure_address(&View::Shader(0, None)), None);
+        assert_eq!(view_address(&View::Shader(0, None)), None);
+    }
+
+    /// Every array of an empty heap holds every slot a translated shader
+    /// may index (view indices clamp to the null slot, sampler indices to
+    /// 2,047), laid over each other or not.
+    #[test]
+    fn an_empty_heap_holds_every_slot_a_shader_may_read() {
+        let size = [16u64, 16, 32, 16, 16, 32, 16, 0, 16];
+        for zero_nulls in [false, true] {
+            let (offsets, bytes) = empty_layout(&size, 4, false, zero_nulls);
+            for set in 1..HEAP_SETS {
+                assert!(offsets[set] + size[set] * (u64::from(NULL_SLOT) + 1) <= bytes, "set {set}, laid over: {zero_nulls}");
+            }
+            assert_eq!(bytes, if zero_nulls { 32 << 21 } else { 144 << 21 });
+        }
+        let (offsets, bytes) = empty_layout(&size, 4, true, false);
+        assert_eq!((offsets[0], bytes), (0, 16 * 2048));
+        // What the translator clamps a sampler index to (`heap_handle_at`).
+        assert!(SAMPLER_SLOTS >= 2048);
+    }
+
+    /// The buffers bound as heaps are as large as what shaders may index
+    /// in them: a title sampler heap of 128 has 2,048 slots, and the empty
+    /// heaps bound when a list binds none are full size, all null.
+    #[test]
+    fn bound_heaps_are_as_large_as_shaders_index() {
+        let Ok(gpu) = xl_vk::gpu() else { return };
+        let l = layouts(gpu);
+        assert_eq!(slots_for(gpu, true, 128), (128, 2048, 0));
+        assert_eq!(slots_for(gpu, true, 4000), (4000, 4000, 0));
+        let s = empty(gpu, true);
+        assert!(s.buffer.size >= s.offsets[0] + l.size[0] * 2048, "{}", s.buffer.size);
+        // SAFETY: inside the buffer (checked above).
+        let last = unsafe { std::slice::from_raw_parts(s.buffer.ptr.add((s.offsets[0] + l.size[0] * 2047) as usize), l.size[0] as usize) };
+        assert_eq!(last, &l.null[0][..], "the last sampler a shader may read is the null one");
+        let v = empty(gpu, false);
+        for set in 1..HEAP_SETS {
+            if l.size[set] == 0 {
+                continue;
+            }
+            assert!(v.buffer.size >= v.offsets[set] + l.size[set] * u64::from(VIEW_SLOTS), "set {set}: {}", v.buffer.size);
+            // SAFETY: inside the buffer (checked above).
+            let null = unsafe { std::slice::from_raw_parts(v.buffer.ptr.add((v.offsets[set] + l.size[set] * u64::from(NULL_SLOT)) as usize), l.size[set] as usize) };
+            assert_eq!(null, &l.null[set][..], "set {set}: the null slot is null");
+        }
+        println!("empty heaps: views {} MiB at {:#x}, samplers {} bytes at {:#x}", v.buffer.size >> 20, v.address, s.buffer.size, s.address);
+    }
+
+    /// Each 64 KiB page of title memory names its window (1-based) and its
+    /// byte in it; pages outside the space, and the last, name none.
+    #[test]
+    fn the_memory_directory_names_window_and_offset() {
+        let window = 1u64 << 31;
+        let first = 4u64 << 20;
+        let end = first + 3 * window;
+        let w = directory_words(window, first, end);
+        let page = |va: u64| (w[2 * (va >> 16) as usize], w[2 * (va >> 16) as usize + 1]);
+        assert_eq!(page(0), (0, 0), "below the space");
+        assert_eq!(page(first), (1, 0));
+        assert_eq!(page(first + 0x30000), (1, 0x30000));
+        assert_eq!(page(first + window), (2, 0));
+        assert_eq!(page(first + 2 * window + 0x10000), (3, 0x10000));
+        let last = u64::from(xl_shader::emit::MEMORY_PAGES - 1) << 16;
+        assert_eq!(page(last), (0, 0), "the last entry stays empty");
+    }
+
+    /// Written byte ranges become the slots they touch: partial slots
+    /// count, ranges past the heap are cut, touching ones merge.
+    #[test]
+    fn written_bytes_name_the_slots_they_touch() {
+        let s = 0x10_0000;
+        assert_eq!(slot_ranges(s, 32, 1000, &[]), []);
+        assert_eq!(slot_ranges(s, 32, 1000, &[(s, s + 4096)]), [(0, 128)]);
+        assert_eq!(slot_ranges(s, 32, 1000, &[(s + 4096, s + 8192), (s + 8192, s + 12288)]), [(128, 384)]);
+        // A slot of 48 bytes across a page boundary is read from either page.
+        assert_eq!(slot_ranges(s, 48, 1000, &[(s + 4096, s + 8192)]), [(85, 171)]);
+        // Before the heap and past its end.
+        assert_eq!(slot_ranges(s, 32, 100, &[(s - 4096, s + 64), (s + 4096, s + 8192)]), [(0, 2)]);
+    }
+
+    /// A heap the title writes through its CPU: after the first sync, a
+    /// sync reads only the slots on written pages (and its sweep's share),
+    /// and still mirrors every change; a slot changed without the kernel
+    /// seeing it (as by the GPU) is found by the sweep within SWEEP syncs.
+    #[test]
+    fn a_sync_reads_only_slots_the_title_wrote() {
+        let name = "a_sync_reads_only_slots_the_title_wrote";
+        let gpu = match xl_vk::gpu() {
+            Ok(g) => g,
+            Err(e) => return xl_vk::skip_test(name, e),
+        };
+        if let Err(why) = crate::dirty::available() {
+            return xl_vk::skip_test(name, why);
+        }
+        let (heap, start) = crate::descriptor::test_view_heap(100_000);
+        let m = mirror(gpu, heap).expect("a mirror");
+        assert!(m.tracked.is_some(), "the heap's memory is tracked");
+        assert_eq!({ crate::dirty::poll(); m.sync(gpu) }, (0, 100_000), "the first sync reads it whole");
+        // The heap's first and last pages are shared with other memory
+        // (it is 64-byte aligned, not page aligned): writes there by
+        // anything else read the heap's slots on them, 2 pages at most.
+        // Each sync also sweeps a SWEEP-th of the heap.
+        let share = 100_000u32.div_ceil(SWEEP);
+        let edges = |read: u32| read <= 2 * 128 + share;
+        let quiet = { crate::dirty::poll(); m.sync(gpu) };
+        assert!(quiet.0 == 0 && edges(quiet.1), "nothing written, at most the edges read: {quiet:?}");
+        let slot = |i: u64| start + 32 * i;
+        crate::descriptor::create_cbv(std::ptr::null(), &[0x10_0000, 0, 256, 0], slot(5));
+        crate::descriptor::create_cbv(std::ptr::null(), &[0x20_0000, 0, 512, 0], slot(70_000));
+        let (changed, read) = { crate::dirty::poll(); m.sync(gpu) };
+        assert_eq!(changed, 2);
+        // Each write touched one page of 128 slots (the heap starts aligned).
+        assert!(read <= 4 * 128 + 2 + share, "read {read} slots");
+        let quiet = { crate::dirty::poll(); m.sync(gpu) };
+        assert!(quiet.0 == 0 && edges(quiet.1), "{quiet:?}");
+        // The same record written again changes nothing, and is read.
+        crate::descriptor::create_cbv(std::ptr::null(), &[0x10_0000, 0, 256, 0], slot(5));
+        let (changed, read) = { crate::dirty::poll(); m.sync(gpu) };
+        assert_eq!(changed, 0);
+        assert!(read > 0);
+        // A change the kernel cannot see: the shadow made stale by hand.
+        m.shadow.lock().unwrap()[40_000] = [1, 2, 3];
+        let found: u32 = (0..SWEEP).map(|_| { crate::dirty::poll(); m.sync(gpu) }.0).sum();
+        assert_eq!(found, 1, "the sweep finds it once in a round");
+    }
+
+    /// A heap whose slots are marked (`xl_nt::marks`) reads, after its
+    /// first sync, only the marked slots and an audit share: our calls' and
+    /// the title's marked writes are found at once, an unmarked one only
+    /// when the audit comes to it, and nothing else is read.
+    #[test]
+    fn a_marked_heap_reads_only_marked_slots_and_its_audit() {
+        let name = "a_marked_heap_reads_only_marked_slots_and_its_audit";
+        let gpu = match xl_vk::gpu() {
+            Ok(g) => g,
+            Err(e) => return xl_vk::skip_test(name, e),
+        };
+        const N: u32 = 100_000;
+        let (heap, start) = crate::descriptor::test_view_heap(N);
+        assert!(xl_nt::marks::adopt_now(start, N), "no other heap adopted in this process");
+        let m = mirror(gpu, heap).expect("a mirror");
+        assert!(m.marked, "marked");
+        assert_eq!(m.sync(gpu), (0, N), "the first sync reads it whole");
+        // (Its pages, if watched, are handed out by a poll only: another
+        // test's may add to what is read, never to what changed.)
+        let quiet = m.sync(gpu);
+        assert_eq!(quiet.0, 0, "nothing marked: nothing changed");
+        assert!(quiet.1 >= AUDIT, "the audit share at least");
+        let slot = |i: u64| start + 32 * i;
+        // Our own call marks its slot.
+        crate::descriptor::create_cbv(std::ptr::null(), &[0x10_0000, 0, 256, 0], slot(50_000));
+        // The title's code: a record copied in and marked (as the hooked
+        // stores and copies do).
+        // SAFETY: slots of the heap.
+        let words = unsafe { (slot(50_000) as *const [u32; 3]).read_unaligned() };
+        // SAFETY: as above.
+        unsafe { (slot(60_000) as *mut [u32; 3]).write_unaligned(words) };
+        xl_nt::marks::mark_range(slot(60_000), 32);
+        let (changed, read) = m.sync(gpu);
+        assert_eq!(changed, 2, "the two marked slots");
+        assert!(read >= 2 + AUDIT, "and the audit");
+        // A write no mark tells of: found once the audit reaches it, and only then.
+        // SAFETY: as above.
+        unsafe { (slot(90_000) as *mut [u32; 3]).write_unaligned(words) };
+        let before = UNMARKED.load(std::sync::atomic::Ordering::Relaxed);
+        let rounds = N.div_ceil(AUDIT);
+        let found: u32 = (0..rounds).map(|_| m.sync(gpu).0).sum();
+        assert_eq!(found, 1, "the audit finds it once in a round");
+        assert!(UNMARKED.load(std::sync::atomic::Ordering::Relaxed) - before <= 1);
+        // With its pages watched, an unmarked write is found at the next
+        // sync after a poll, not when the audit comes to it.
+        if m.tracked.is_some() {
+            let other = unsafe { (slot(50_001) as *const [u32; 3]).read_unaligned() };
+            let mut w = words;
+            w[2] ^= 0x40;
+            assert_ne!(w, other);
+            // SAFETY: as above.
+            unsafe { (slot(95_000) as *mut [u32; 3]).write_unaligned(w) };
+            crate::dirty::poll();
+            assert!(m.sync(gpu).0 >= 1, "found by its page at once");
+        }
+        // Mirrored ahead of the sync ([`presync`]): the marked slots only,
+        // and the sync after it finds them done.
+        let w = words;
+        // SAFETY: as above.
+        unsafe { (slot(70_000) as *mut [u32; 3]).write_unaligned(w) };
+        xl_nt::marks::mark_range(slot(70_000), 32);
+        assert_eq!(m.sync_marked(gpu), 1, "the marked slot");
+        assert_eq!(slot_bytes_all(gpu, &m, 70_000), slot_bytes_all(gpu, &m, 50_000), "as the slot the record came from");
+        assert_eq!(m.sync_marked(gpu), 0, "once");
+        let after = slot_bytes_all(gpu, &m, 70_000);
+        assert_eq!(m.sync(gpu).0, 0, "nothing left for the sync");
+        assert_eq!(slot_bytes_all(gpu, &m, 70_000), after, "the sync leaves what was mirrored ahead");
+        // The same bytes as a sync alone makes of the same record.
+        // SAFETY: as above.
+        unsafe { (slot(71_000) as *mut [u32; 3]).write_unaligned(w) };
+        xl_nt::marks::mark_range(slot(71_000), 32);
+        assert_eq!(m.sync(gpu).0, 1);
+        assert_eq!(slot_bytes_all(gpu, &m, 71_000), after, "as the sync mirrors it");
+        xl_nt::marks::let_go(start);
+        assert_eq!(m.sync_marked(gpu), 0, "not once the heap is let go of");
+    }
+
+    /// A slot's descriptors in every array, and its stride word.
+    fn slot_bytes_all(gpu: &Gpu, m: &VkHeap, slot: u32) -> (Vec<Vec<u8>>, (u32, u64)) {
+        ((1..HEAP_SETS).filter(|&s| set_type(s as u32).is_some()).map(|s| slot_bytes(gpu, m, s, slot)).collect(), slot_stride(m, slot))
+    }
+
+    /// The records of `textures` placed 2D texture views (64x64 RGBA8, each
+    /// in 64 KiB of memory of its own), of `constants` constant buffer views
+    /// and of `buffers` placed structured buffer views (unordered access),
+    /// as the title's slots hold them.
+    fn test_records(textures: u32, constants: u32, buffers: u32) -> Vec<[u32; 3]> {
+        let (_, scratch) = crate::descriptor::test_view_heap(1);
+        let mut out = Vec::new();
+        // SAFETY: a fresh anonymous mapping of our own, kept for the run.
+        let memory = unsafe {
+            libc::mmap(std::ptr::null_mut(), ((textures as usize) + 1) << 16, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0)
+        };
+        assert_ne!(memory, libc::MAP_FAILED);
+        let base = (memory as u64).next_multiple_of(1 << 16);
+        for t in 0..u64::from(textures) {
+            let mut r = [0u32; 14];
+            // dimension 3 (2D), 64x64, depth 1, mips 1, format 28 (RGBA8).
+            r[0] = 3;
+            r[4] = 64;
+            r[6] = 64;
+            r[7] = 1 | 1 << 16;
+            r[8] = 28;
+            r[9] = 1;
+            let mut d = [0u32; 16];
+            // Format 28, a 2D texture view of mip 0, one mip.
+            d[0] = 28;
+            d[1] = 4;
+            d[5] = 1;
+            let at = base + (t << 16);
+            (d[10], d[11]) = (at as u32, (at >> 32) as u32);
+            crate::descriptor::create_placed_srv(std::ptr::null(), &r, &d, scratch);
+            // SAFETY: the slot just written.
+            out.push(unsafe { (scratch as *const [u32; 3]).read_unaligned() });
+        }
+        for c in 0..constants {
+            crate::descriptor::create_cbv(std::ptr::null(), &[0x10_0000 + c * 256, 0, 256, 0], scratch);
+            // SAFETY: the slot just written.
+            out.push(unsafe { (scratch as *const [u32; 3]).read_unaligned() });
+        }
+        for b in 0..buffers {
+            let mut r = [0u32; 14];
+            // A buffer of 4 KiB.
+            r[0] = BUFFER_DIMENSION;
+            r[4] = 4096;
+            let mut d = [0u32; 16];
+            // Unordered access to 64 elements of 16 bytes from the first.
+            d[1] = BUFFER_DIMENSION;
+            d[4] = 64;
+            d[5] = 16;
+            let at = 0x20_0000 + u64::from(b) * 4096;
+            (d[10], d[11]) = (at as u32, (at >> 32) as u32);
+            crate::descriptor::create_placed_uav(std::ptr::null(), &r, &d, scratch);
+            // SAFETY: the slot just written.
+            out.push(unsafe { (scratch as *const [u32; 3]).read_unaligned() });
+        }
+        out
+    }
+
+    /// The descriptor bytes of array `set` at slot `slot` of `m`.
+    fn slot_bytes(gpu: &Gpu, m: &VkHeap, set: usize, slot: u32) -> Vec<u8> {
+        let n = layouts(gpu).size[set];
+        let at = m.offsets[set] + u64::from(slot) * n;
+        // SAFETY: inside the mapping (slot < count).
+        unsafe { std::slice::from_raw_parts(m.buffer.ptr.add(at as usize), n as usize) }.to_vec()
+    }
+
+    /// The strides-table word and address at slot `slot` of `m`.
+    fn slot_stride(m: &VkHeap, slot: u32) -> (u32, u64) {
+        let p = m.strides.as_ref().expect("a view heap").0.ptr as *const u32;
+        let a = xl_shader::emit::VIEW_ADDRESSES as usize / 4 + 2 * slot as usize;
+        // SAFETY: inside the table's mapping.
+        unsafe { (p.add(slot as usize).read(), u64::from(p.add(a).read()) | u64::from(p.add(a + 1).read()) << 32) }
+    }
+
+    /// A view heap of `count` slots and its mirror. The title's memory is
+    /// on the device first, as when the runtime mirrors heaps (a space
+    /// installed by another test between a mirror's making and its memory
+    /// windows' puts windows past the null slot, into the next array).
+    fn test_mirror(gpu: &Gpu, count: u32) -> (Arc<VkHeap>, u64) {
+        crate::vk_memory::install();
+        let (heap, start) = crate::descriptor::test_view_heap(count);
+        (mirror(gpu, heap).expect("a mirror"), start)
+    }
+
+    /// Mirrors every slot that changed: read whole, as the first sync
+    /// does (the write tracking may see a write a sync later when tests
+    /// poll at once).
+    fn sync_all(gpu: &Gpu, m: &VkHeap) -> u32 {
+        m.fresh.store(true, std::sync::atomic::Ordering::Relaxed);
+        m.sync(gpu).0
+    }
+
+    /// Puts `records` at slots `first..` of the heap at `start`.
+    fn put_records(start: u64, first: u32, records: &[[u32; 3]]) {
+        for (i, r) in records.iter().enumerate() {
+            // SAFETY: slots of the heap.
+            unsafe { ((start + 32 * (u64::from(first) + i as u64)) as *mut [u32; 3]).write_unaligned(*r) };
+        }
+    }
+
+    /// A record mirrored at a second slot is copied from what the first
+    /// made: every array's bytes, the strides table and the image held are
+    /// what making it anew gives; and a slot that showed one kind of view
+    /// and then another has null descriptors in the arrays of the first
+    /// (they are written only when they change).
+    #[test]
+    fn a_record_mirrored_again_is_copied_from_what_was_made() {
+        let name = "a_record_mirrored_again_is_copied_from_what_was_made";
+        let gpu = match xl_vk::gpu() {
+            Ok(g) => g,
+            Err(e) => return xl_vk::skip_test(name, e),
+        };
+        let records = test_records(3, 3, 3);
+        let n = records.len() as u32;
+        let (m, start) = test_mirror(gpu, 4 * n);
+        put_records(start, 0, &records);
+        assert_eq!(sync_all(gpu, &m), n);
+        assert_eq!(m.slots.lock().unwrap().made.now.len(), n as usize, "each record made once");
+        put_records(start, n, &records);
+        assert_eq!(sync_all(gpu, &m), n);
+        assert_eq!(m.slots.lock().unwrap().made.now.len(), n as usize, "copied, not made again");
+        for i in 0..n {
+            let view = crate::descriptor::view(start + 32 * u64::from(i));
+            assert!(view.is_some(), "record {i} names a view");
+            let (f, image, keep) = m.make(gpu, view.as_ref());
+            assert!(keep);
+            let mut at = 0;
+            for set in 1..HEAP_SETS {
+                if set_type(set as u32).is_none() {
+                    continue;
+                }
+                let made = slot_bytes(gpu, &m, set, i);
+                assert_eq!(slot_bytes(gpu, &m, set, n + i), made, "record {i}, set {set}");
+                if f.sets & 1 << set != 0 {
+                    let size = layouts(gpu).size[set] as usize;
+                    assert_eq!(made, f.bytes[at..at + size], "record {i}, set {set}: as made anew");
+                    at += size;
+                } else {
+                    assert_eq!(made, layouts(gpu).null[set], "record {i}, set {set}: null");
+                }
+            }
+            assert_eq!(slot_stride(&m, n + i), slot_stride(&m, i));
+            assert_eq!(slot_stride(&m, i), f.stride);
+            let slots = m.slots.lock().unwrap();
+            let (a, b) = (&slots.held[i as usize], &slots.held[(n + i) as usize]);
+            assert_eq!(a.is_some(), image.is_some(), "record {i} holds its image");
+            assert!(a.as_ref().map(Arc::as_ptr) == b.as_ref().map(Arc::as_ptr), "record {i}: the same image held");
+        }
+        assert_eq!(m.slots.lock().unwrap().held.iter().flatten().count(), 6, "the textures' slots hold their images");
+        // Each slot given a view of another kind (three on), then of the first again.
+        let others: Vec<[u32; 3]> = (0..n).map(|i| records[((i + 3) % n) as usize]).collect();
+        for r in [&others, &records, &others] {
+            put_records(start, 2 * n, r);
+            assert_eq!(sync_all(gpu, &m), n);
+        }
+        for i in 0..n {
+            let j = (i + 3) % n;
+            for set in 1..HEAP_SETS {
+                if set_type(set as u32).is_some() {
+                    assert_eq!(slot_bytes(gpu, &m, set, 2 * n + i), slot_bytes(gpu, &m, set, j), "slot of record {i} now {j}, set {set}");
+                }
+            }
+            assert_eq!(slot_stride(&m, 2 * n + i), slot_stride(&m, j));
+        }
+    }
+
+    /// A record whose image went (let go of when nothing showed it) is
+    /// made anew, of the image that stands for its memory now: what was
+    /// made of it before is not copied (its view goes with the image), and
+    /// does not keep the image from going.
+    #[test]
+    fn a_record_whose_image_went_is_made_anew() {
+        let name = "a_record_whose_image_went_is_made_anew";
+        let gpu = match xl_vk::gpu() {
+            Ok(g) => g,
+            Err(e) => return xl_vk::skip_test(name, e),
+        };
+        let records = test_records(1, 1, 0);
+        let (texture, constant) = (records[0], records[1]);
+        let (m, start) = test_mirror(gpu, 4);
+        let sync = |slot: u32, r: [u32; 3]| {
+            put_records(start, slot, &[r]);
+            assert_eq!(sync_all(gpu, &m), 1);
+        };
+        sync(0, texture);
+        let first = m.slots.lock().unwrap().held[0].as_ref().map(Arc::downgrade).expect("the slot holds its image");
+        let Some(View::Placed(_, r, d)) = crate::descriptor::view(start) else { panic!("a placed view") };
+        let address = u64::from(d[10]) | u64::from(d[11]) << 32;
+        // Nothing shows it any more; it is let go of.
+        sync(0, constant);
+        super::super::images::let_go_placed(address);
+        assert!(first.upgrade().is_none(), "nothing keeps the image");
+        sync(1, texture);
+        let now = super::super::images::of_placed(gpu, address, &crate::resource::ResourceDesc::from_words(&r)).expect("the image now");
+        let held = m.slots.lock().unwrap().held[1].clone();
+        assert!(held.is_some_and(|i| Arc::ptr_eq(&i, &now)), "the slot shows the image that stands for the memory now");
+        let (f, _, _) = m.make(gpu, crate::descriptor::view(start + 32).as_ref());
+        assert_eq!(slot_bytes(gpu, &m, sets::SRV_IMAGE_HEAP as usize, 1), f.bytes[..], "its view's descriptor");
+    }
+
+    /// Nanoseconds per slot write of a heap whose every slot the title
+    /// rewrites each round with records from `records` (as it copies
+    /// descriptors it made before into its tables), after a first round
+    /// that made what they name.
+    fn slot_write_ns(gpu: &Gpu, records: &[[u32; 3]], slots: u32, rounds: u32) -> f64 {
+        let (m, start) = test_mirror(gpu, slots);
+        let put = |round: u32| {
+            for i in 0..slots {
+                let r = records[((i as usize) * 7 + round as usize) % records.len()];
+                // SAFETY: slot `i` of the heap.
+                unsafe { ((start + 32 * u64::from(i)) as *mut [u32; 3]).write_unaligned(r) };
+            }
+        };
+        put(0);
+        sync_all(gpu, &m);
+        let mut nanos = 0u128;
+        for round in 1..=rounds {
+            put(round);
+            let t = std::time::Instant::now();
+            assert_eq!(sync_all(gpu, &m), slots, "every slot changed");
+            nanos += t.elapsed().as_nanos();
+        }
+        nanos as f64 / (f64::from(slots) * f64::from(rounds))
+    }
+
+    /// What a slot write costs (`--nocapture` prints it): slots rewritten
+    /// with records already mirrored elsewhere, textures, constant buffer
+    /// views and the two mixed.
+    #[test]
+    fn slot_write_cost() {
+        let name = "slot_write_cost";
+        let gpu = match xl_vk::gpu() {
+            Ok(g) => g,
+            Err(e) => return xl_vk::skip_test(name, e),
+        };
+        let (slots, rounds) = (65_536, 8);
+        let textures = test_records(256, 0, 0);
+        let constants = test_records(0, 1024, 0);
+        let mixed = test_records(256, 1024, 0);
+        for (what, records) in [("textures", &textures), ("constants", &constants), ("mixed", &mixed)] {
+            let ns = slot_write_ns(gpu, records, slots, rounds);
+            eprintln!("slot_write_cost: {what}: {ns:.0} ns per slot write ({slots} slots x {rounds} rounds)");
+        }
+    }
+}
+
+
+/// Whether descriptor heaps lie in the card's own memory (`XCL_VK_HEAPS`:
+/// `card` or `system`): shaders load a descriptor from them at every use
+/// of a view, which from the PC's memory comes over the bus. We only
+/// write them.
+pub(crate) fn on_card() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("XCL_VK_HEAPS").is_ok_and(|v| v == "card"))
+}
