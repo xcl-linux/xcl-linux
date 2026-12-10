@@ -27,6 +27,12 @@
 //! Written by C-GDev (fork PR 613, 75fe122c; the idea from XCL PR #1053,
 //! code written anew for VIctory's loader), as carried in
 //! CuteBooty/victory-8gb; moved under `modules` for this tree.
+//!
+//! `XEL_BINK_LOG=1` (diagnostic) wraps the same exports, and also
+//! `BinkOpenWithOptions` and `BinkPause`, without skipping anything, and logs
+//! every open (handle or failure, size, frame count, flags), the first call
+//! on each movie, pauses, seeks and each close with the frame the movie had
+//! reached. It tells whether a movie the title meant to show ended at once.
 
 use std::collections::HashMap;
 use std::ffi::OsStr;
@@ -90,8 +96,9 @@ const _: () = assert!(std::mem::offset_of!(Movie, open_flags) == 0x20);
 /// `open_flags`: the movie starts over after its last frame.
 const WILL_LOOP: u32 = 0x80;
 
-/// The wrapped exports, in the order of [`WRAPPERS`].
-const NAMES: [&str; 9] = [
+/// The wrapped exports, in the order of [`WRAPPERS`]; the last two only
+/// with [`LOG`].
+const NAMES: [&str; 11] = [
     "BinkClose",
     "BinkWait",
     "BinkShouldSkip",
@@ -101,12 +108,19 @@ const NAMES: [&str; 9] = [
     "BinkDoFrameAsyncWait",
     "BinkNextFrame",
     "BinkGoto",
+    "BinkOpenWithOptions",
+    "BinkPause",
 ];
 const CLOSE: usize = 0;
+const GOTO: usize = 8;
+const OPEN: usize = 9;
+const PAUSE: usize = 10;
+/// Exports wrapped only to log ([`LOG`]).
+const LOG_ONLY: usize = 9;
 
 type Export = extern "win64" fn(*mut Movie, usize, usize, usize) -> usize;
 
-const WRAPPERS: [Export; 9] = [
+const WRAPPERS: [Export; 11] = [
     close,
     wait,
     should_skip,
@@ -116,10 +130,14 @@ const WRAPPERS: [Export; 9] = [
     do_frame_async_wait,
     next_frame,
     goto,
+    open,
+    pause,
 ];
 
 /// The DLL's own address of each wrapped export (0 until bound).
-static ORIGINALS: [AtomicUsize; 9] = [const { AtomicUsize::new(0) }; 9];
+static ORIGINALS: [AtomicUsize; 11] = [const { AtomicUsize::new(0) }; 11];
+/// Whether movie calls are logged (`XEL_BINK_LOG=1`).
+static LOG: AtomicBool = AtomicBool::new(false);
 /// The [`Mode`] the wrappers were bound with.
 static MODE: AtomicU8 = AtomicU8::new(Mode::Off as u8);
 /// Open movies seen so far, and whether each is skipped.
@@ -128,8 +146,8 @@ static MOVIES: Mutex<Option<HashMap<usize, bool>>> = Mutex::new(None);
 /// The address an import of `dll!name` found at `address` is bound to:
 /// a wrapper when movies are skipped and it is a wrapped Bink export.
 pub fn wrap(dll: &str, name: &str, address: usize) -> usize {
-    static FROM_ENV: OnceLock<Mode> = OnceLock::new();
-    let mode = *FROM_ENV.get_or_init(|| {
+    static FROM_ENV: OnceLock<(Mode, bool)> = OnceLock::new();
+    let (mode, log) = *FROM_ENV.get_or_init(|| {
         let var = |a: &str, b: &str| std::env::var_os(a).or_else(|| std::env::var_os(b));
         let mut mode = parse_mode(var("XEL_SKIP_BINK", "VICTORY_SKIP_BINK").as_deref());
         if mode == Mode::Off && var("XEL_SKIP_INTRO", "VICTORY_SKIP_INTRO").is_some_and(|v| v.to_str().is_some_and(|v| v.trim() == "1")) {
@@ -138,21 +156,28 @@ pub fn wrap(dll: &str, name: &str, address: usize) -> usize {
         if mode != Mode::Off {
             tracing::info!(?mode, "Bink movies are skipped");
         }
-        mode
+        let log = std::env::var_os("XEL_BINK_LOG").is_some_and(|v| v == "1");
+        if log {
+            tracing::info!("Bink movie calls are logged (XEL_BINK_LOG=1)");
+        }
+        (mode, log)
     });
-    wrap_with(mode, dll, name, address)
+    wrap_with(mode, log, dll, name, address)
 }
 
-fn wrap_with(mode: Mode, dll: &str, name: &str, address: usize) -> usize {
+fn wrap_with(mode: Mode, log: bool, dll: &str, name: &str, address: usize) -> usize {
     let is_bink = dll
         .get(..4)
         .is_some_and(|start| start.eq_ignore_ascii_case("bink"));
-    if mode == Mode::Off || !is_bink || address == 0 {
+    if (mode == Mode::Off && !log) || !is_bink || address == 0 {
         return address;
     }
     let Some(i) = NAMES.iter().position(|&n| n == name) else {
         return address;
     };
+    if i >= LOG_ONLY && !log {
+        return address;
+    }
     // One Bink DLL: the wrappers call the first one's exports.
     let first = ORIGINALS[i].compare_exchange(0, address, Ordering::AcqRel, Ordering::Acquire);
     if first.is_err_and(|bound| bound != address) {
@@ -160,6 +185,7 @@ fn wrap_with(mode: Mode, dll: &str, name: &str, address: usize) -> usize {
         return address;
     }
     MODE.store(mode as u8, Ordering::Relaxed);
+    LOG.store(log, Ordering::Relaxed);
     WRAPPERS[i] as usize
 }
 
@@ -191,7 +217,9 @@ fn skipped(movie: *mut Movie) -> bool {
         let m = unsafe { &*movie };
         let looping = m.open_flags & WILL_LOOP != 0;
         let mode = MODE.load(Ordering::Relaxed);
-        let wanted = if mode == Mode::Intro as u8 {
+        let wanted = if mode == Mode::Off as u8 {
+            false
+        } else if mode == Mode::Intro as u8 {
             let first = !FIRST_SEEN.swap(true, Ordering::Relaxed);
             first && (m.width, m.height, m.frames) == INTRO
         } else {
@@ -199,9 +227,11 @@ fn skipped(movie: *mut Movie) -> bool {
         };
         let skip = m.frames > 0 && wanted;
         tracing::info!(
+            movie = format_args!("{:#x}", movie as usize),
             width = m.width,
             height = m.height,
             frames = m.frames,
+            frame = m.frame_num,
             looping,
             skip,
             "Bink movie"
@@ -221,10 +251,65 @@ fn skipped(movie: *mut Movie) -> bool {
 }
 
 extern "win64" fn close(movie: *mut Movie, a: usize, b: usize, c: usize) -> usize {
-    if let Some(movies) = movies().as_mut() {
-        movies.remove(&(movie as usize));
+    let skipped = movies().as_mut().and_then(|m| m.remove(&(movie as usize)));
+    if LOG.load(Ordering::Relaxed) && !movie.is_null() {
+        // SAFETY: the title closes a handle the DLL opened; it is still open.
+        let m = unsafe { &*movie };
+        tracing::info!(
+            movie = format_args!("{:#x}", movie as usize),
+            frame = m.frame_num,
+            frames = m.frames,
+            read_error = m.read_error,
+            skipped = ?skipped,
+            "Bink movie closed"
+        );
     }
     forward(CLOSE, movie, a, b, c)
+}
+
+/// `BinkOpenWithOptions(name, options, flags)`, logged ([`LOG`] only).
+extern "win64" fn open(name: *mut Movie, options: usize, flags: usize, c: usize) -> usize {
+    let movie = forward(OPEN, name, options, flags, c) as *mut Movie;
+    if movie.is_null() {
+        tracing::warn!(flags = format_args!("{flags:#x}"), "Bink movie open failed");
+    } else {
+        // SAFETY: a handle the DLL just opened points at its movie structure.
+        let m = unsafe { &*movie };
+        tracing::info!(
+            movie = format_args!("{:#x}", movie as usize),
+            width = m.width,
+            height = m.height,
+            frames = m.frames,
+            rate = m.frame_rate,
+            flags = format_args!("{flags:#x}"),
+            "Bink movie opened"
+        );
+    }
+    movie as usize
+}
+
+/// `BinkPause(movie, pause)`, logged ([`LOG`] only).
+extern "win64" fn pause(movie: *mut Movie, on: usize, b: usize, c: usize) -> usize {
+    if !movie.is_null() {
+        // SAFETY: as in `close`.
+        let frame = unsafe { (*movie).frame_num };
+        tracing::info!(movie = format_args!("{:#x}", movie as usize), on = on as u32, frame, "Bink movie paused");
+    }
+    forward(PAUSE, movie, on, b, c)
+}
+
+/// `BinkGoto(movie, frame, flags)`: skipped movies stay put; seeks are
+/// logged with [`LOG`].
+extern "win64" fn goto(movie: *mut Movie, a: usize, b: usize, c: usize) -> usize {
+    if skipped(movie) {
+        return 0;
+    }
+    if LOG.load(Ordering::Relaxed) && !movie.is_null() {
+        // SAFETY: as in `close`.
+        let frame = unsafe { (*movie).frame_num };
+        tracing::info!(movie = format_args!("{:#x}", movie as usize), from = frame, to = a as u32, "Bink movie seek");
+    }
+    forward(GOTO, movie, a, b, c)
 }
 
 /// Generates the wrapper of export `$i` (in [`NAMES`]): it answers
@@ -250,7 +335,6 @@ wrapper!(do_frame_async, 4, 1);
 wrapper!(do_frame_async_multi, 5, 1);
 wrapper!(do_frame_async_wait, 6, 1);
 wrapper!(next_frame, 7, 0);
-wrapper!(goto, 8, 0);
 
 #[cfg(test)]
 mod tests {
@@ -304,15 +388,15 @@ mod tests {
     #[test]
     fn skips_movies_and_passes_the_rest_through() {
         let bind = |mode, dll: &str, name: &str, f: Export| -> Export {
-            let address = wrap_with(mode, dll, name, f as usize);
+            let address = wrap_with(mode, false, dll, name, f as usize);
             // SAFETY: either `f` or a wrapper of the same type.
             unsafe { std::mem::transmute::<usize, Export>(address) }
         };
         let dll = "Bink2Scarlett.dll";
         // Off, other DLLs and exports that are not wrapped stay as they are.
-        assert_eq!(wrap_with(Mode::Off, dll, "BinkWait", 0x1000), 0x1000);
-        assert_eq!(wrap_with(Mode::All, "game.dll", "BinkWait", 0x1000), 0x1000);
-        assert_eq!(wrap_with(Mode::All, dll, "BinkGetRects", 0x1000), 0x1000);
+        assert_eq!(wrap_with(Mode::Off, false, dll, "BinkWait", 0x1000), 0x1000);
+        assert_eq!(wrap_with(Mode::All, false, "game.dll", "BinkWait", 0x1000), 0x1000);
+        assert_eq!(wrap_with(Mode::All, false, dll, "BinkGetRects", 0x1000), 0x1000);
 
         let wait = bind(Mode::NotLooping, dll, "BinkWait", dll_wait);
         let next = bind(Mode::NotLooping, dll, "BinkNextFrame", dll_next);
@@ -321,7 +405,7 @@ mod tests {
         assert_ne!(wait as usize, dll_wait as *const () as usize);
         // A second Bink DLL keeps its own exports.
         assert_eq!(
-            wrap_with(Mode::NotLooping, "bink2other.dll", "BinkWait", 0x2000),
+            wrap_with(Mode::NotLooping, false, "bink2other.dll", "BinkWait", 0x2000),
             0x2000
         );
 
@@ -391,5 +475,45 @@ mod tests {
         assert_eq!(wait(late_ptr, 0, 0, 0), 7);
         close(logo_ptr, 0, 0, 0);
         close(late_ptr, 0, 0, 0);
+
+        // Open and pause are wrapped only to log.
+        assert_eq!(wrap_with(Mode::NotLooping, false, dll, "BinkOpenWithOptions", 0x3000), 0x3000);
+        assert_eq!(wrap_with(Mode::Off, false, dll, "BinkPause", 0x3000), 0x3000);
+
+        // Logging alone (XEL_BINK_LOG=1, no skipping): every call reaches
+        // the DLL, a movie that plays once plays, and opens are passed on.
+        let wait = bind_log(dll, "BinkWait", dll_wait);
+        let next = bind_log(dll, "BinkNextFrame", dll_next);
+        let close = bind_log(dll, "BinkClose", dll_close);
+        let open = bind_log(dll, "BinkOpenWithOptions", dll_open);
+        let pause = bind_log(dll, "BinkPause", dll_wait);
+        assert_ne!(open as usize, dll_open as *const () as usize);
+        let mut logo = movie(450, 0);
+        let logo_ptr: *mut Movie = &mut *logo;
+        OPENED.store(logo_ptr as usize, Ordering::Relaxed);
+        assert_eq!(open(std::ptr::null_mut(), 0, 0x1000, 0), logo_ptr as usize);
+        OPENED.store(0, Ordering::Relaxed);
+        assert_eq!(open(std::ptr::null_mut(), 0, 0, 0), 0);
+        let calls = CALLS.load(Ordering::Relaxed);
+        assert_eq!(wait(logo_ptr, 0, 0, 0), 7);
+        next(logo_ptr, 0, 0, 0);
+        assert_eq!(logo.frame_num, 2);
+        assert_eq!(pause(logo_ptr, 1, 0, 0), 7);
+        assert_eq!(CALLS.load(Ordering::Relaxed), calls + 3);
+        let closed = CLOSED.load(Ordering::Relaxed);
+        close(logo_ptr, 0, 0, 0);
+        assert_eq!(CLOSED.load(Ordering::Relaxed), closed + 1);
+        assert!(movies().as_ref().unwrap().is_empty());
+    }
+
+    static OPENED: AtomicUsize = AtomicUsize::new(0);
+    extern "win64" fn dll_open(_: *mut Movie, _: usize, _: usize, _: usize) -> usize {
+        OPENED.load(Ordering::Relaxed)
+    }
+
+    fn bind_log(dll: &str, name: &str, f: Export) -> Export {
+        let address = wrap_with(Mode::Off, true, dll, name, f as usize);
+        // SAFETY: either `f` or a wrapper of the same type.
+        unsafe { std::mem::transmute::<usize, Export>(address) }
     }
 }
