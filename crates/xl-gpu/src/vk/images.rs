@@ -98,6 +98,10 @@ pub(crate) struct Image {
     /// The frame it was last fingerprinted in at a use ([`load`]), plus
     /// one (0: never).
     printed: AtomicU64,
+    /// The generation of the final ranges its memory lay in when last
+    /// looked at (`crate::streamed`; 0: not final): left out of the
+    /// background checks while set.
+    final_gen: AtomicU64,
 }
 
 /// Frames an image counts as young.
@@ -586,7 +590,9 @@ fn collect_at(gpu: &Gpu, now: u64) {
     let mut gone = GONE.lock().unwrap_or_else(|e| e.into_inner());
     let mut keep = Vec::with_capacity(gone.len());
     for mut g in gone.drain(..) {
-        if g.1.is_none() && now >= g.0 + 2 {
+        // (Not while a part recorded ahead by then is held: it may use it
+        // and be submitted after the submissions counted now.)
+        if g.1.is_none() && now >= g.0 + 2 && super::record::oldest_held_frame().is_none_or(|f| f > g.0) {
             g.1 = Some(gone_after(submitted, ahead, recording));
         }
         match g.1 {
@@ -1115,6 +1121,7 @@ fn make_unready(gpu: &Gpu, desc: &ResourceDesc, source: u64) -> Result<Image> {
             replaced: false.into(),
             slots: 0.into(),
             printed: 0.into(),
+            final_gen: 0.into(),
         };
         Ok(i)
     }
@@ -1625,7 +1632,20 @@ fn quick_print(va: u64, size: u64) -> u64 {
 /// [`load`] loads it again, as one the lane made (that copy after the
 /// first).
 fn take_upload(image: &Arc<Image>, u: &super::texahead::Upload) {
-    let fresh = range_of(image).is_some_and(|(at, size, _)| written_generation(at, size).is_some_and(|(g, _)| g == u.generation) && quick_print(at, size) == u.print);
+    let fresh = range_of(image).is_some_and(|(at, size, _)| match written_generation(at, size) {
+        Some((g, _)) if g == u.generation => quick_print(at, size) == u.print,
+        // Final since it was read (prepared at its view's creation, which
+        // comes before the placement's end, `crate::texevents`): the
+        // loader had written it all by then and nothing writes it from
+        // the placement on, so its sampled fingerprint tells. Loaded for
+        // that generation.
+        Some((g, _)) if g & crate::streamed::FINAL == crate::streamed::FINAL && quick_print(at, size) == u.print => {
+            image.print.store(g, Ordering::Relaxed);
+            image.final_gen.store(g, Ordering::Relaxed);
+            true
+        }
+        _ => false,
+    });
     if !fresh {
         super::texahead::stale();
         image.print.store(0, Ordering::Relaxed);
@@ -1712,6 +1732,12 @@ impl<T> Spans<T> {
         self.add_at(start, end, image).into_iter().map(|(_, i)| i).collect()
     }
 
+    /// The images over any of `[a, b)` (those gone left out).
+    fn over(&self, a: u64, b: u64) -> Vec<Arc<T>> {
+        let from = a.saturating_sub(self.longest);
+        self.at.range(from..b).flat_map(|(_, list)| list.iter().filter(|(e, _)| *e > a).filter_map(|(_, w)| w.upgrade())).collect()
+    }
+
     /// [`Spans::add`], with where each of the others begins.
     fn add_at(&mut self, start: u64, end: u64, image: &Arc<T>) -> Vec<(u64, Arc<T>)> {
         let mut over = Vec::new();
@@ -1757,14 +1783,16 @@ static SPANS: Mutex<Option<Spans<Image>>> = Mutex::new(None);
 /// is an image like any other ([`Image::touch`]), loaded at that use if
 /// its memory changed meanwhile ([`load`]).
 fn supersede_under(i: &Arc<Image>) {
-    if !supersede_on() {
-        return;
-    }
     let Some((at, size, _)) = range_of(i) else { return };
     if size == 0 {
         return;
     }
+    // (Indexed whether or not superseding is on: the images over memory
+    // that stops being final are found here, [`lapse_over`].)
     let over = SPANS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Spans::default).add_at(at, at + size, i);
+    if !supersede_on() {
+        return;
+    }
     let mut n = 0u64;
     for (start, o) in over {
         if o.written.load(Ordering::Relaxed) {
@@ -1950,6 +1978,11 @@ fn gpu_writes_done(gpu: &Gpu) {
     if !ranges.is_empty() {
         #[cfg(not(windows))]
         crate::dirty::written(&ranges);
+        // Final memory the GPU wrote is final no more.
+        let ended: Vec<(u64, u64)> = ranges.iter().copied().filter(|&(a, b)| crate::streamed::written(a, b.saturating_sub(a))).collect();
+        if !ended.is_empty() {
+            lapse_over(&ended);
+        }
     }
 }
 
@@ -1961,6 +1994,8 @@ pub(crate) fn recheck(gpu: &Gpu, budget: usize) {
     crate::dirty::settle();
     gpu_writes_done(gpu);
     let kernel = super::timing::part_guard(super::timing::Part::KernelCheck);
+    #[cfg(not(windows))]
+    drop_final_watches(gpu);
     let check = |i: &Arc<Image>| {
         if i.written.load(Ordering::Relaxed) || left_alone(i) {
             return;
@@ -1981,6 +2016,12 @@ pub(crate) fn recheck(gpu: &Gpu, budget: usize) {
         {
             fed_checked(&i, crate::queue::frames_now(), true);
             FED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&i));
+        }
+        // Final (placed, `crate::streamed`): not watched until that ends
+        // (and not fingerprinted: [`is_final`] keeps it out of `FED`'s
+        // checks, where one mapped twice is listed for after that).
+        if is_final(&i) {
+            continue;
         }
         // From now on looked at when the kernel sees its memory written.
         #[cfg(not(windows))]
@@ -2041,7 +2082,7 @@ pub(crate) fn recheck(gpu: &Gpu, budget: usize) {
     let mut chosen: Vec<Arc<Image>> = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for i in &fed {
-        if !fed_due(i, frame) || left_alone(i) {
+        if !fed_due(i, frame) || left_alone(i) || is_final(i) {
             continue;
         }
         if used_within.is_some_and(|n| i.used.load(Ordering::Relaxed) + n < frame) {
@@ -2074,7 +2115,7 @@ pub(crate) fn recheck(gpu: &Gpu, budget: usize) {
     let mut bytes = 0u64;
     let mut chosen: Vec<(Arc<Image>, bool)> = Vec::new();
     for i in &some {
-        if i.written.load(Ordering::Relaxed) || left_alone(i) {
+        if i.written.load(Ordering::Relaxed) || left_alone(i) || is_final(i) {
             continue;
         }
         bytes += i.range.get().copied().flatten().map_or(0, |(_, n)| n.min(WHOLE));
@@ -2199,6 +2240,10 @@ fn written_generation(va: u64, size: u64) -> Option<(u64, usize)> {
     return None;
     #[cfg(not(windows))]
     {
+        // Final from its placement (`crate::streamed`): not watched.
+        if let Some(g) = crate::streamed::final_over(va, size) {
+            return Some((g, 0));
+        }
         crate::dirty::available().ok()?;
         let mut all = TRACKED.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(w) = all.get(&(va, va + size)) {
@@ -2405,6 +2450,9 @@ pub(crate) fn shown(gpu: &Gpu, image: &Image, unordered: bool) {
 /// Loads the image from its title memory when that changed since the last
 /// load: every mip of every slice detiled into a staging buffer, copied in.
 pub(crate) fn load(gpu: &Gpu, image: &Image) {
+    if check_final(gpu, image) {
+        return;
+    }
     let tracked = check_kernel(gpu, image);
     let frame = crate::queue::frames_now();
     if image.gpu_fed.load(Ordering::Relaxed) {
@@ -2580,9 +2628,130 @@ pub(crate) fn note_copy(dst: u64, len: u64) {
     c.push_back((dst, len, crate::queue::frames_now()));
 }
 
+/// The generation of the final ranges `image`'s memory lies in
+/// (`crate::streamed`), noted in the image; `None` if it is not final. An
+/// image whose memory stopped being final since it was last looked at
+/// (released, or written by us or the GPU) is loaded at this look as one
+/// never loaded, then watched or fingerprinted as before.
+fn final_now(image: &Image) -> Option<u64> {
+    if !crate::streamed::active() {
+        return None;
+    }
+    let (at, size, _) = range_of(image)?;
+    match crate::streamed::final_over(at, size) {
+        Some(g) => {
+            image.final_gen.store(g, Ordering::Relaxed);
+            Some(g)
+        }
+        None => {
+            if image.final_gen.swap(0, Ordering::Relaxed) != 0 {
+                crate::streamed::lapsed();
+                image.print.store(0, Ordering::Relaxed);
+                image.fp.store(0, Ordering::Relaxed);
+            }
+            None
+        }
+    }
+}
+
+/// Whether `image` was final when last looked at: the background checks
+/// leave it alone (its bytes do not change before a release, and a look-up
+/// after one finds that out, [`final_now`]).
+fn is_final(image: &Image) -> bool {
+    image.final_gen.load(Ordering::Relaxed) != 0
+}
+
+/// Loads `image` once for the generation of the final ranges its memory
+/// lies in (`crate::streamed`): true if it is final (nothing else to do).
+fn check_final(gpu: &Gpu, image: &Image) -> bool {
+    let Some(g) = final_now(image) else { return false };
+    if image.print.swap(g, Ordering::Relaxed) != g {
+        if let Some((at, size, desc)) = range_of(image) {
+            say_upload(image, at, size, &desc, "placed (final from now on)");
+            upload_now(gpu, image, &desc);
+            crate::streamed::uploaded_once();
+        }
+        image.fp.store(0, Ordering::Relaxed);
+    } else {
+        crate::streamed::read_avoided(image.range.get().copied().flatten().map_or(0, |(_, n)| n));
+    }
+    true
+}
+
+/// Drops the kernel's watches of texture memory made final since the last
+/// call (`crate::streamed::take_placed`): the images over each are
+/// checked once more (loaded for the final generation, as a write the
+/// watch saw might not have been looked at yet), and the watch goes with
+/// its spans at the next prune.
+#[cfg(not(windows))]
+fn drop_final_watches(gpu: &Gpu) {
+    static DROPPED: AtomicU64 = AtomicU64::new(0);
+    let placed = crate::streamed::take_placed();
+    let mut images: Vec<Arc<Image>> = Vec::new();
+    if !placed.is_empty() {
+        let mut ids = Vec::new();
+        {
+            let mut tracked = TRACKED.lock().unwrap_or_else(|e| e.into_inner());
+            for &(a, b) in &placed {
+                let inside: Vec<(u64, u64)> = tracked.range((a, a)..(b, b)).filter(|((_, e), _)| *e <= b).map(|(k, _)| *k).collect();
+                for k in inside {
+                    if let Some(w) = tracked.remove(&k) {
+                        ids.push(w.id());
+                    }
+                }
+            }
+        }
+        if !ids.is_empty() {
+            crate::streamed::watches_dropped(ids.len() as u64);
+            DROPPED.fetch_add(ids.len() as u64, Ordering::Relaxed);
+            let mut watchers = WATCHERS.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(map) = watchers.as_mut() {
+                for id in ids {
+                    images.extend(map.remove(&id).into_iter().flatten().filter_map(|w| w.upgrade()));
+                }
+            }
+        }
+    }
+    for i in &images {
+        if !i.written.load(Ordering::Relaxed) {
+            check_final(gpu, i);
+        }
+    }
+    // The spans no watch is over any more, let go of now and then.
+    let frame = crate::queue::frames_now();
+    if frame % 8 == 0 && DROPPED.load(Ordering::Relaxed) > 0 && prune_watches_on() {
+        DROPPED.store(0, Ordering::Relaxed);
+        crate::dirty::prune();
+    }
+}
+
+/// The images over `ranges` of title memory that were final, after a
+/// write of ours or of the GPU's there ended that (`crate::streamed::written`):
+/// remembered again (watched or fingerprinted as any), loaded at their next
+/// check.
+fn lapse_over(ranges: &[(u64, u64)]) {
+    let mut over: Vec<Arc<Image>> = Vec::new();
+    {
+        let spans = SPANS.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(spans) = spans.as_ref() else { return };
+        for &(a, b) in ranges {
+            over.extend(spans.over(a, b).into_iter().filter(|i| is_final(i)));
+        }
+    }
+    let mut new = NEW.lock().unwrap_or_else(|e| e.into_inner());
+    for i in over {
+        if final_now(&i).is_none() {
+            new.push(Arc::downgrade(&i));
+        }
+    }
+}
+
 /// Loads `image` again if the kernel saw its memory written since; false
 /// if the kernel does not track it (nothing done).
 fn check_kernel(gpu: &Gpu, image: &Image) -> bool {
+    if check_final(gpu, image) {
+        return true;
+    }
     let Some((at, size, desc)) = range_of(image) else { return false };
     let Some((generation, watch)) = written_generation(at, size) else { return false };
     let _ = watch;
@@ -4727,6 +4896,212 @@ pub(crate) mod tests {
             buf[at] ^= 1;
         }
         assert_eq!(print_of(va, size, true), p);
+    }
+
+    /// A texture whose memory the title placed (`crate::streamed`) is
+    /// loaded once for that placement, its kernel watch dropped, and left
+    /// alone by later looks; written by the GPU or released, it is final no
+    /// more and is loaded and watched as before.
+    #[test]
+    fn a_placed_texture_is_loaded_once_and_left_alone_until_released() {
+        let name = "a_placed_texture_is_loaded_once_and_left_alone_until_released";
+        let gpu = match xl_vk::gpu() {
+            Ok(g) => g,
+            Err(e) => return xl_vk::skip_test(name, e),
+        };
+        if let Err(why) = crate::dirty::available() {
+            return xl_vk::skip_test(name, why);
+        }
+        let _serial = crate::streamed::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        crate::streamed::tests::reset();
+        crate::streamed::tests::set_active(true);
+        let base = shared(64);
+        let image = of_placed(gpu, base, &texture_desc(64, 64, 1, 1, 28)).expect("an image");
+        let Some((at, size, _)) = range_of(&image) else {
+            crate::streamed::tests::set_active(false);
+            let_go_placed(base);
+            return xl_vk::skip_test(name, "no console layout for RGBA8");
+        };
+        let tracked = |at: u64, size: u64| TRACKED.lock().unwrap().contains_key(&(at, at + size));
+        // Before its placement: watched, as any.
+        load(gpu, &image);
+        assert!(tracked(at, size) && !is_final(&image));
+        // Listed over its watch, as [`recheck`] lists a new image.
+        let id = TRACKED.lock().unwrap().get(&(at, at + size)).expect("watched").id();
+        WATCHERS.lock().unwrap().get_or_insert_default().entry(id).or_default().push(Arc::downgrade(&image));
+        let uploads = crate::streamed::tests::uploads();
+        // Placed (one window: addresses as they are).
+        let one = crate::streamed::Windows { cpu: 0, size: 0, gpu: 0 };
+        crate::streamed::placed(one, &[(base, 64 * 4096)]);
+        drop_final_watches(gpu);
+        assert!(!tracked(at, size), "its watch dropped");
+        assert!(is_final(&image));
+        assert_eq!(crate::streamed::tests::uploads(), uploads + 1, "loaded once for the placement");
+        let g = image.print.load(Ordering::Relaxed);
+        assert_eq!(g & crate::streamed::FINAL, crate::streamed::FINAL);
+        // Looked at again, written by the title meanwhile: nothing read.
+        // SAFETY: our mapping.
+        unsafe { *((base + 4096) as *mut u8) = 7 };
+        crate::dirty::poll();
+        load(gpu, &image);
+        assert!(check_kernel(gpu, &image), "final counts as tracked");
+        assert_eq!(crate::streamed::tests::uploads(), uploads + 1, "not loaded again");
+        assert!(!tracked(at, size), "and not watched again");
+        assert_eq!(written_generation(at, size), Some((g, 0)));
+        // The GPU writes some of it: final no more, loaded at its next check.
+        gpu_wrote(0, vec![(base + 0x100, base + 0x200)]);
+        gpu_writes_done(gpu);
+        assert_eq!(crate::streamed::final_over(at, size), None);
+        load(gpu, &image);
+        assert!(!is_final(&image) && tracked(at, size), "watched again");
+        assert_ne!(image.print.load(Ordering::Relaxed), g, "loaded again");
+        // Placed again (looked up at its new view), then released: final
+        // until the release only.
+        crate::streamed::placed(one, &[(base, 64 * 4096)]);
+        drop_final_watches(gpu);
+        load(gpu, &image);
+        assert!(is_final(&image) && !tracked(at, size));
+        assert_eq!(crate::streamed::tests::uploads(), uploads + 2, "once for the new placement");
+        crate::streamed::released(one, base, 64 * 4096);
+        load(gpu, &image);
+        assert!(!is_final(&image) && tracked(at, size), "released: watched again");
+        assert_eq!(crate::streamed::tests::uploads(), uploads + 2);
+        crate::streamed::tests::reset();
+        crate::streamed::tests::set_active(false);
+        drop(image);
+        let_go_placed(base);
+    }
+
+    /// A texture prepared ahead before its memory was placed (its view is
+    /// made in the place, `crate::texevents`) is taken as loaded for the
+    /// placement when its sampled bytes are unchanged, and loaded once
+    /// more when they changed.
+    #[test]
+    fn a_texture_prepared_before_its_placement_is_taken_as_final() {
+        let name = "a_texture_prepared_before_its_placement_is_taken_as_final";
+        let gpu = match xl_vk::gpu() {
+            Ok(g) => g,
+            Err(e) => return xl_vk::skip_test(name, e),
+        };
+        if let Err(why) = crate::dirty::available() {
+            return xl_vk::skip_test(name, why);
+        }
+        if !super::super::texahead::on() {
+            return xl_vk::skip_test(name, "textures ahead off");
+        }
+        // Alone on the textures prepared ahead (another test drops what is
+        // not taken).
+        let _one = super::super::heaps::tests::hold_ahead();
+        let _serial = crate::streamed::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        crate::streamed::tests::reset();
+        crate::streamed::tests::set_active(true);
+        let one = crate::streamed::Windows { cpu: 0, size: 0, gpu: 0 };
+        let desc = texture_desc(64, 64, 1, 1, 28);
+        for changed in [false, true] {
+            let base = shared(16);
+            // SAFETY: our mapping.
+            unsafe { std::ptr::write_bytes(base as *mut u8, 0x5a, 64 << 10) };
+            super::super::texahead::offer(gpu, base, &desc);
+            super::super::texahead::settle();
+            if changed {
+                // SAFETY: our mapping (the first bytes are sampled).
+                unsafe { *(base as *mut u8) = 1 };
+            }
+            crate::streamed::placed(one, &[(base, 64 << 10)]);
+            let uploads = crate::streamed::tests::uploads();
+            let image = of_placed(gpu, base, &desc).expect("an image");
+            load(gpu, &image);
+            assert!(is_final(&image));
+            let g = crate::streamed::final_over(base, 64 * 64 * 4).expect("final");
+            assert_eq!(image.print.load(Ordering::Relaxed), g);
+            assert_eq!(crate::streamed::tests::uploads(), uploads + u64::from(changed), "loaded again only if changed");
+            drop(image);
+            let_go_placed(base);
+        }
+        crate::streamed::tests::reset();
+        crate::streamed::tests::set_active(false);
+    }
+
+    /// What a frame of texture checks costs the lane while a scene is shown
+    /// (`--nocapture` prints it): 1,024 textures of 256x256 RGBA8 (256 MiB)
+    /// loaded from title memory and looked up every frame, as the slot
+    /// syncs do, after a poll and a recheck. As before
+    /// (`XEL_STREAMED_EVENTS=0`): each watched, and fingerprinted as one
+    /// whose pages are mapped twice (the pager's windows: 27,000 of 28,000
+    /// textures in the play runs); with chunk events: each in a placed
+    /// chunk, final.
+    #[test]
+    #[ignore = "a benchmark: cargo test --release -p xl-gpu --lib -- --ignored placed_texture_frame_cost --nocapture"]
+    fn placed_texture_frame_cost() {
+        let name = "placed_texture_frame_cost";
+        let gpu = match xl_vk::gpu() {
+            Ok(g) => g,
+            Err(e) => return xl_vk::skip_test(name, e),
+        };
+        if let Err(why) = crate::dirty::available() {
+            return xl_vk::skip_test(name, why);
+        }
+        let _serial = crate::streamed::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let (count, bytes) = (1024u64, 256u64 << 10);
+        let one = crate::streamed::Windows { cpu: 0, size: 0, gpu: 0 };
+        let mut results = Vec::new();
+        for events in [false, true] {
+            crate::streamed::tests::reset();
+            crate::streamed::tests::set_active(events);
+            let base = shared(count * bytes / 4096);
+            for k in 0..count {
+                // SAFETY: our mapping.
+                unsafe { std::ptr::write_bytes((base + k * bytes) as *mut u8, k as u8, bytes as usize) };
+            }
+            if events {
+                crate::streamed::placed(one, &(0..count).map(|k| (base + k * bytes, bytes)).collect::<Vec<_>>());
+            }
+            let images: Vec<Arc<Image>> = (0..count).map(|k| of_placed(gpu, base + k * bytes, &texture_desc(256, 256, 1, 1, 28)).expect("an image")).collect();
+            recheck(gpu, 64);
+            if !events {
+                // Mapped twice: fingerprinted once a frame while used.
+                for i in &images {
+                    if !i.gpu_fed.swap(true, Ordering::Relaxed) {
+                        FED.lock().unwrap().push(Arc::downgrade(i));
+                    }
+                }
+            }
+            for i in &images {
+                load(gpu, i);
+            }
+            super::super::ahead::wait_fills();
+            super::super::record::flush_ahead(gpu).expect("submitted");
+            let _ = super::super::timing::parts_for_test(1);
+            let frames = 8u64;
+            let mut ms = 0.0f64;
+            for _ in 0..frames {
+                crate::queue::next_frame_for_test();
+                let t = std::time::Instant::now();
+                crate::dirty::poll();
+                recheck(gpu, 64);
+                for i in &images {
+                    i.touch();
+                    load(gpu, i);
+                }
+                super::super::ahead::wait_fills();
+                ms += t.elapsed().as_secs_f64() * 1e3;
+                super::super::record::flush_ahead(gpu).expect("submitted");
+            }
+            super::super::record::wait_for(gpu, super::super::record::submitted());
+            let label = if events { "placed chunks final (events)" } else { "watched and fingerprinted (XEL_STREAMED_EVENTS=0)" };
+            eprintln!("{name}: {label}: lane {:.2} ms a frame", ms / frames as f64);
+            eprintln!("{name}:   parts: {}", super::super::timing::parts_for_test(frames));
+            eprintln!("{name}:   {}", crate::streamed::line(frames));
+            results.push(ms / frames as f64);
+            for k in 0..count {
+                let_go_placed(base + k * bytes);
+            }
+            drop(images);
+            FED.lock().unwrap().retain(|w| w.strong_count() > 0);
+        }
+        crate::streamed::tests::reset();
+        crate::streamed::tests::set_active(false);
+        assert!(results[1] < results[0], "final textures cost the lane less");
     }
 
     #[test]

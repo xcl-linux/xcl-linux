@@ -361,7 +361,10 @@ fn sparse(gpu: &Gpu, size: u64, opaque: Option<u64>, mode: HostMemory) -> Result
     let mut external = vk::ExternalMemoryBufferCreateInfo::default().handle_types(mode.handle_type());
     let mut at = vk::BufferOpaqueCaptureAddressCreateInfo::default().opaque_capture_address(opaque.unwrap_or(0));
     let mut flags = vk::BufferCreateFlags::SPARSE_BINDING | vk::BufferCreateFlags::SPARSE_RESIDENCY;
-    let mut info = vk::BufferCreateInfo::default().size(size).usage(USAGE).push_next(&mut external);
+    // The title's vertices, indices and instances are read in place by
+    // the host's structure builds (`xl-gpu` `rt`) where it has them.
+    let usage = if gpu.rt.is_some() { USAGE | vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR } else { USAGE };
+    let mut info = vk::BufferCreateInfo::default().size(size).usage(usage).push_next(&mut external);
     if opaque.is_some() {
         flags |= vk::BufferCreateFlags::DEVICE_ADDRESS_CAPTURE_REPLAY;
         info = info.push_next(&mut at);

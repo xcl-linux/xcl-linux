@@ -656,6 +656,42 @@ impl Layout {
         (u64::from(x / bw) << self.alignment.trailing_zeros()) | u64::from(flip(&flips[0], x))
     }
 
+    /// Whether rows `y..y + rows` of mip `m` (slice `z`) form a strip for
+    /// runs of `size` bytes: every run of row `y + k` lies `k * size` bytes
+    /// after the same run of row `y` (the rows interleave in the tiled
+    /// lines: 4 rows of 16 bytes in a 64-byte line, 2 of 32, ...). Then
+    /// a run's address in each row is `row + (offset ^ xor) + k * size`
+    /// with row `y`'s `(row, xor)`, returned. The same addresses as row
+    /// by row, found once for the strip: the rows' block row is the same,
+    /// their XORs differ by `k * size` alone, no column sets those bits
+    /// and row `y` clears them, and the runs stay aligned.
+    #[allow(clippy::too_many_arguments)]
+    fn strip_of(
+        &self,
+        flips: &Flips,
+        m: &Mip,
+        y: u32,
+        z: u32,
+        rows: usize,
+        size: usize,
+        columns: u32,
+    ) -> Option<(u64, u32)> {
+        if y as usize + rows > m.height as usize {
+            return None;
+        }
+        let mask = (rows * size - 1) as u32 & !(size as u32 - 1);
+        let (row, xor) = self.row(flips, m, y, z);
+        if columns & mask != 0 || xor & mask != 0 || !(xor as usize).is_multiple_of(size) {
+            return None;
+        }
+        for k in 1..rows {
+            if self.row(flips, m, y + k as u32, z) != (row, xor ^ (k * size) as u32) {
+                return None;
+            }
+        }
+        Some((row, xor))
+    }
+
     /// Depth slices a subresource of mip `mip` covers: the mip's depth for
     /// 3D textures, else 1 (one array slice).
     pub fn subresource_depth(&self, mip: u32) -> u32 {
@@ -843,19 +879,74 @@ impl Layout {
             body.iter()
                 .all(|&(offset, _, len)| len == size && offset.is_multiple_of(size))
         });
+        let columns = self
+            .flips
+            .as_ref()
+            .map_or(0, |f| f[0].iter().fold(0, |a, &f| a | f));
         for z in 0..depth {
             let (s, _) = self.split(first + z);
             let base = u64::from(s) * self.slice_size + m.offset;
-            for y in 0..m.height {
+            let mut y = 0;
+            while y < m.height {
                 let linear_row = z as usize * depth_pitch + y as usize * row_pitch;
+                // Rows that share the tiled lines of their runs: copied
+                // together, one look-up per run for all of them.
+                if let (Some(flips), Some(size)) = (&self.flips, chunk_size) {
+                    let strip = |rows: usize| {
+                        self.strip_of(flips, m, y, first + z, rows, size, columns)
+                            .map(|(row, xor)| (rows, (base + row) as usize, xor as usize))
+                            .filter(|&(_, tiled_row, _)| tiled_row.is_multiple_of(size))
+                    };
+                    let found = match size {
+                        8 | 16 | 32 => strip(4).or_else(|| strip(2)),
+                        _ => None,
+                    };
+                    if let Some((rows, tiled_row, xor)) = found {
+                        match (size, rows) {
+                            (8, 4) => copy_strip4::<8, DETILE>(
+                                src, dst, body, tiled_row, xor, linear_row, row_pitch,
+                            ),
+                            (16, 4) => copy_strip4::<16, DETILE>(
+                                src, dst, body, tiled_row, xor, linear_row, row_pitch,
+                            ),
+                            (32, 4) => copy_strip4::<32, DETILE>(
+                                src, dst, body, tiled_row, xor, linear_row, row_pitch,
+                            ),
+                            (8, _) => copy_strip2::<8, DETILE>(
+                                src, dst, body, tiled_row, xor, linear_row, row_pitch,
+                            ),
+                            (16, _) => copy_strip2::<16, DETILE>(
+                                src, dst, body, tiled_row, xor, linear_row, row_pitch,
+                            ),
+                            _ => copy_strip2::<32, DETILE>(
+                                src, dst, body, tiled_row, xor, linear_row, row_pitch,
+                            ),
+                        }
+                        // The last run of each row, as one row alone copies it.
+                        for k in 0..rows {
+                            let xor = xor ^ (k * size);
+                            for &(tiled, linear, len) in last {
+                                copy_run::<DETILE>(
+                                    src,
+                                    dst,
+                                    tiled_row + (tiled ^ xor),
+                                    linear_row + k * row_pitch + linear,
+                                    len,
+                                );
+                            }
+                        }
+                        y += rows as u32;
+                        continue;
+                    }
+                }
                 let Some(flips) = &self.flips else {
                     let tiled_row = base + u64::from(y) * u64::from(m.pitch) * n as u64;
                     copy_run::<DETILE>(src, dst, tiled_row as usize, linear_row, bytes);
+                    y += 1;
                     continue;
                 };
                 let (row, xor) = self.row(flips, m, y, first + z);
                 let mut tiled_row = (base + row) as usize;
-                let columns = flips[0].iter().fold(0, |a, &f| a | f);
                 if xor & columns == 0 {
                     // No column sets the bits the row flips: they add.
                     tiled_row += xor as usize;
@@ -886,6 +977,7 @@ impl Layout {
                     }
                     copy_runs::<0, DETILE>(src, dst, last, tiled_row, linear_row);
                 }
+                y += 1;
             }
         }
         Ok(())
@@ -932,6 +1024,93 @@ fn copy_runs<const N: usize, const DETILE: bool>(
         let linear = src[linear_row..][..runs.len() * N].as_chunks::<N>().0;
         for (input, &(offset, ..)) in linear.iter().zip(runs) {
             tiled[(tiled_row + offset) / N] = *input;
+        }
+    }
+}
+
+/// Four rows of a strip ([`Layout::strip_of`]): run `i` of row `k` is
+/// the `N` bytes at `tiled_row + (offset ^ xor) + k * N`, which lie
+/// together in the tiled memory; each row's runs are contiguous in linear
+/// memory. One look-up and one bounds check per run for the four rows.
+/// After LarpCity `detile_strip_4x16` (crates/larp-formats/src/texture.rs,
+/// larpcity/larp, GPL-3.0-or-later).
+#[allow(clippy::too_many_arguments)]
+fn copy_strip4<const N: usize, const DETILE: bool>(
+    src: &[u8],
+    dst: &mut [u8],
+    runs: &[(usize, usize, usize)],
+    tiled_row: usize,
+    xor: usize,
+    linear_row: usize,
+    row_pitch: usize,
+) {
+    let len = runs.len() * N;
+    if DETILE {
+        let tiled = src.as_chunks::<N>().0;
+        let (r0, rest) = dst[linear_row..].split_at_mut(row_pitch);
+        let (r1, rest) = rest.split_at_mut(row_pitch);
+        let (r2, r3) = rest.split_at_mut(row_pitch);
+        let d0 = r0[..len].as_chunks_mut::<N>().0;
+        let d1 = r1[..len].as_chunks_mut::<N>().0;
+        let d2 = r2[..len].as_chunks_mut::<N>().0;
+        let d3 = r3[..len].as_chunks_mut::<N>().0;
+        for (i, &(offset, ..)) in runs.iter().enumerate() {
+            let at = (tiled_row + (offset ^ xor)) / N;
+            let c = &tiled[at..at + 4];
+            d0[i] = c[0];
+            d1[i] = c[1];
+            d2[i] = c[2];
+            d3[i] = c[3];
+        }
+    } else {
+        let tiled = dst.as_chunks_mut::<N>().0;
+        let s0 = src[linear_row..][..len].as_chunks::<N>().0;
+        let s1 = src[linear_row + row_pitch..][..len].as_chunks::<N>().0;
+        let s2 = src[linear_row + 2 * row_pitch..][..len].as_chunks::<N>().0;
+        let s3 = src[linear_row + 3 * row_pitch..][..len].as_chunks::<N>().0;
+        for (i, &(offset, ..)) in runs.iter().enumerate() {
+            let at = (tiled_row + (offset ^ xor)) / N;
+            let c = &mut tiled[at..at + 4];
+            c[0] = s0[i];
+            c[1] = s1[i];
+            c[2] = s2[i];
+            c[3] = s3[i];
+        }
+    }
+}
+
+/// [`copy_strip4`] of two rows (after LarpCity `detile_strip_2`).
+#[allow(clippy::too_many_arguments)]
+fn copy_strip2<const N: usize, const DETILE: bool>(
+    src: &[u8],
+    dst: &mut [u8],
+    runs: &[(usize, usize, usize)],
+    tiled_row: usize,
+    xor: usize,
+    linear_row: usize,
+    row_pitch: usize,
+) {
+    let len = runs.len() * N;
+    if DETILE {
+        let tiled = src.as_chunks::<N>().0;
+        let (r0, r1) = dst[linear_row..].split_at_mut(row_pitch);
+        let d0 = r0[..len].as_chunks_mut::<N>().0;
+        let d1 = r1[..len].as_chunks_mut::<N>().0;
+        for (i, &(offset, ..)) in runs.iter().enumerate() {
+            let at = (tiled_row + (offset ^ xor)) / N;
+            let c = &tiled[at..at + 2];
+            d0[i] = c[0];
+            d1[i] = c[1];
+        }
+    } else {
+        let tiled = dst.as_chunks_mut::<N>().0;
+        let s0 = src[linear_row..][..len].as_chunks::<N>().0;
+        let s1 = src[linear_row + row_pitch..][..len].as_chunks::<N>().0;
+        for (i, &(offset, ..)) in runs.iter().enumerate() {
+            let at = (tiled_row + (offset ^ xor)) / N;
+            let c = &mut tiled[at..at + 2];
+            c[0] = s0[i];
+            c[1] = s1[i];
         }
     }
 }

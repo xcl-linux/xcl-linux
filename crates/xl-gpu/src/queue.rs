@@ -473,6 +473,12 @@ pub(crate) fn frames_now() -> u64 {
     FRAMES.load(Ordering::Relaxed)
 }
 
+/// A frame presented, as far as [`frames_now`] tells (benchmarks).
+#[cfg(test)]
+pub(crate) fn next_frame_for_test() {
+    FRAMES.fetch_add(1, Ordering::Relaxed);
+}
+
 /// `XEL_STALL_STACKS=<file>`: when no frame is presented for 6 s, every
 /// thread's stack (`eu-stack` on ourselves, allowed to trace us) goes to
 /// the file, once a stall (appended: the first stall of a run is seldom
