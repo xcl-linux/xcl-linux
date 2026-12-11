@@ -494,8 +494,8 @@ mod tests {
 
     #[test]
     fn the_table_is_whole() {
-        assert_eq!(PROGRAMS, 7);
-        assert_eq!(sites_listed(), 31);
+        assert_eq!(PROGRAMS, 8);
+        assert_eq!(sites_listed(), 32);
         let mut ordinal = 0u32;
         for e in TABLE {
             assert!(listed(e.hash));

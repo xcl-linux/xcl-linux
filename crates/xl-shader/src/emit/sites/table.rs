@@ -1608,4 +1608,42 @@
             },
         ],
     },
+    // TraceShadowRays_Checkerboard (wave32, 32-bit node tests, built as LaserLight 32ed is: the
+    // top level walked by the whole wave, the bottom level per lane). Per thread a shadow ray
+    // from the pixel's position, pushed off along its normal, towards the light. (Read for
+    // xel-linux, not in LarpCity's table.)
+    Entry {
+        hash: 0x559d_9f01_84e1_5fe3,
+        sites: &[
+            // Structure view at table +0x60 (s[4:7], loaded at 0x13d8); the root pointer loaded
+            // at 0x143c from header +48 into s40 (a root not above 0 skips the walk, 0x1460 to
+            // 0x20b0, which falls into X). Entered at 0x14a8, the loop head, falling in from
+            // 0x14a4 and by back edges from 0x204c and 0x20a8; leaves to 0x20b8. Top-level node
+            // test at 0x1500 (descriptor base from the view), bottom-level at 0x1c28 (base from
+            // the instance). Instance mask: +48 above 0x3fffffff (0x16f8): mask 0xc0. The cull
+            // multiplier at 0x1ba0 is 1: cull back faces. The instance's opacity bits are
+            // carried but the triangle path tests none: force opaque. A triangle is taken at
+            // 0 <= t (0x1e98) and t < t max (v15, 0x1eb0): t min 0; it sets v17 to its node
+            // pointer, v15 to t and the continue flag v47 to 0, which ends the lane's walk
+            // (0x1fc8: accept the first hit). v24 counts iterations from 0 (0x14b8, 0x1c3c);
+            // the code after X takes a count past 0xfffe as a hit and reads v15 only where
+            // it calls the ray hit.
+            Site {
+                entry: 0x14a8,
+                exit: 0x20b8,
+                test: 0x1500,
+                bottom: Some(0x1c28),
+                ray: [15, 11, 14, 13, 28, 20, 59],
+                view: 0x13d8,
+                roots: &[0x143c],
+                flags: FORCE_OPAQUE | ACCEPT_FIRST_HIT_AND_END_SEARCH | CULL_BACK_FACING_TRIANGLES,
+                mask: 0xc0,
+                tmin: Tmin::Const(0.0),
+                outputs: &[(17, Meaning::Hit), (24, Meaning::Zero), (15, Meaning::CommittedTOrEntry)],
+                loads: &[],
+                body: None,
+                pair: None,
+            },
+        ],
+    },
 ]
