@@ -1683,9 +1683,20 @@ impl Replay<'_> {
         // one pass, a job a record.
         let batch = if clamp_batch() { clamp_batch_pipeline(self.gpu) } else { None };
         let mut jobs: Vec<ClampJob> = Vec::new();
+        // The pipeline each command runs with.
+        let mut pipeline = self.pipeline;
         for c in cmds {
+            if let Cmd::Pipeline(p) = *c {
+                pipeline = p;
+            }
             let Cmd::Indirect { kind, stride, max, args, count } = *c else { continue };
             if (kind == 2) != dispatches {
+                continue;
+            }
+            // Dropped whatever its records say: not clamped ([`super::clamps`]).
+            if let Some(why) = super::clamps::dropped(pipeline) {
+                super::timing::counted("clamps left out", 0);
+                out.push_back(Err(why));
                 continue;
             }
             let words: u32 = match kind {
@@ -4125,6 +4136,9 @@ fn run_some(gpu: &Gpu, lists: &[&Recording], from: (usize, usize), hold: bool) -
         // Commands before this one were drawn with an indirect draw before
         // them ([`super::merge`]).
         let mut merged_to = 0;
+        // A run of draws is clamped at its first draw after this title
+        // barrier ([`super::clamps::Start::After`]).
+        let mut draws_wait: Option<usize> = None;
         for (ci, c) in list.cmds.iter().enumerate() {
             if li == from.0 && ci < from.1 {
                 // Before where this part starts: state only.
@@ -4144,25 +4158,35 @@ fn run_some(gpu: &Gpu, lists: &[&Recording], from: (usize, usize), hold: bool) -
                 }
                 continue;
             }
-            if let Cmd::Indirect { kind, .. } = c
-                && *kind != 2
+            // Clamped before the run's first draw or dispatch ([`super::clamps`]).
+            let hoisted = super::clamps::on();
+            if super::clamps::draws_from(c, hoisted)
                 && ci >= replay.clamp_until
+                && draws_wait.is_none_or(|b| ci > b)
                 && clamp_runs()
             {
                 let end = draw_run_end(&list.cmds, ci);
-                let cb = replay.cb;
-                super::profile::gap(gpu, cb, "+clamp draws", || replay.clamp_run(&list.cmds[ci..end], false));
-                replay.clamp_until = end;
+                match if hoisted { super::clamps::draw_run_start(&list.cmds, ci, end) } else { super::clamps::Start::Here } {
+                    super::clamps::Start::Nothing => replay.clamp_until = end,
+                    super::clamps::Start::After(b) => draws_wait = Some(b),
+                    super::clamps::Start::Here => {
+                        let cb = replay.cb;
+                        super::profile::gap(gpu, cb, "+clamp draws", || replay.clamp_run(&list.cmds[ci..end], false));
+                        replay.clamp_until = end;
+                    }
+                }
             }
-            if let Cmd::Indirect { kind: 2, .. } = c
+            if super::clamps::dispatches_from(c, hoisted)
                 && ci >= replay.dispatch_until
                 && clamp_runs()
                 && clamp_dispatch_runs()
                 && !full_barriers()
             {
                 let end = dispatch_run_end(&list.cmds, ci);
-                let cb = replay.cb;
-                super::profile::gap(gpu, cb, "+clamp dispatches", || replay.clamp_run(&list.cmds[ci..end], true));
+                if super::clamps::any_indirect_dispatch(&list.cmds[ci..end]) {
+                    let cb = replay.cb;
+                    super::profile::gap(gpu, cb, "+clamp dispatches", || replay.clamp_run(&list.cmds[ci..end], true));
+                }
                 replay.dispatch_until = end;
             }
             let kind = match c {
