@@ -3763,7 +3763,7 @@ fn run_some(gpu: &Gpu, lists: &[&Recording], from: (usize, usize), hold: bool) -
             d.cmd_write_timestamp2(cb, vk::PipelineStageFlags2::TOP_OF_PIPE, pool, slot.query);
         }
         {
-            super::cache::record_updates(gpu, cb);
+            super::cache::record_updates(gpu, cb, hold);
         }
     }
     // After everything submitted before (barriers reach back in
@@ -4383,6 +4383,43 @@ mod tests {
         assert!(!super::super::cache::copied(buffer), "given up");
         assert_eq!(get(buffer + 0x100, 4), [7, 8, 9, 10], "the PC's page as it was");
         assert!(super::super::cache::copied(buffer + 0x10000), "the buffer's other pages stay");
+    }
+
+    /// Card copies with a part recorded ahead (`XEL_VK_OVERLAP`): the
+    /// part copies up the CPU's writes it sees, but is submitted only
+    /// later; a submission made meanwhile copies them up too, and reads
+    /// the bytes the CPU wrote, not the card's stale copy.
+    #[test]
+    fn card_copies_see_cpu_writes_while_a_part_is_held() {
+        let Some((gpu, va)) = title_memory("card_copies_see_cpu_writes_while_a_part_is_held", 1 << 20) else { return };
+        if crate::dirty::available().is_err() {
+            xl_vk::skip_test("card_copies_see_cpu_writes_while_a_part_is_held", "no kernel write tracking");
+            return;
+        }
+        super::super::cache::force_on();
+        let buffer = va;
+        let other = va + (512 << 10);
+        put(buffer, &(0..16384u32).collect::<Vec<_>>());
+        super::super::cache::buffer_made(buffer, 64 << 10, 0, 1);
+        let copy = |dst: u64, src: u64, len: u64| {
+            let list = Recording { cmds: vec![Cmd::CopyMemory { dst, src, len }], pipeline: 0 };
+            run(gpu, &[&list]).unwrap();
+            wait_for(gpu, SUBMITTED.load(std::sync::atomic::Ordering::Acquire));
+        };
+        copy(other, buffer + 0x100, 16);
+        assert!(super::super::cache::copied(buffer), "the page is on the card");
+        put(buffer + 0x100, &[7, 8, 9, 10]);
+        // A part recorded ahead (another queue's), not submitted yet.
+        let ahead = Recording { cmds: vec![Cmd::Write { address: other + 0x200, value: 1, bytes: 4 }], pipeline: 0 };
+        let Some(held) = prepare(gpu, &[&ahead], (0, 0)).unwrap() else {
+            xl_vk::skip_test("card_copies_see_cpu_writes_while_a_part_is_held", "no room to hold a part");
+            return;
+        };
+        copy(other + 0x40, buffer + 0x100, 16);
+        assert_eq!(get(other + 0x40, 4), [7, 8, 9, 10], "the CPU's write, though the held part took it first");
+        submit_held(gpu, held).unwrap();
+        wait_for(gpu, submitted());
+        assert_eq!(get(other + 0x200, 1), [1]);
     }
 
     /// How fast shaders read title memory (system memory over the bus,

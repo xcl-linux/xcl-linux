@@ -232,6 +232,11 @@ impl Watch {
         std::mem::take(&mut *self.written.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
+    /// The written ranges noted since the last take, left noted.
+    pub(crate) fn peek(&self) -> Vec<(u64, u64)> {
+        self.written.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
     /// Grows each time a write to the range is noted (starts at 1).
     pub(crate) fn generation(&self) -> u64 {
         self.generation.load(Ordering::Acquire)
