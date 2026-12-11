@@ -127,6 +127,28 @@ These are set as environment variables, for example `XEL_LOG=info ./target/relea
 | `XEL_BVH_BUILDER=1` | Build ray-tracing acceleration structures on the host GPU (enables ray-traced lighting). |
 | `XEL_BENCH=1`, `XEL_BENCH_MINUTES=5` | Benchmark mode: logs fps per second and writes a summary on exit. |
 
+#### Performance switches
+
+These are newer and still being measured in play. Those on by default can be turned off one at a
+time if something looks wrong; those off by default are opt-in for testing.
+
+| Variable | Default | What it does |
+|---|---|---|
+| `XEL_F16_ROUND` | native | Half-precision shader maths runs natively on the GPU. `=exact` rounds every result as before (slower, use it to rule out precision artefacts). |
+| `XEL_VK_MERGE_INDIRECT` | on | Runs of the title's single-draw `ExecuteIndirect`s (thousands a frame) go to the GPU as one multi-draw. `=0` turns it off. |
+| `XEL_VK_DEPTH_TWIN` | on | A pass that cannot write depth no longer ends with a copy of the depth image into the copies shaders read it through. `=0` turns it off. |
+| `XEL_VK_CLAMPS` | on | Fewer passes of the program that bounds the title's indirect arguments, and fewer barriers around them. `=0` turns it off. |
+| `XEL_VK_PAGEMAP_WAIT` | new path | Texture-memory remaps run in order on the GPU lane instead of stalling everything. `=full` restores the old full wait. |
+| `XEL_FENCE_WAIT_HOOK` | on | The title's busy-wait on GPU fences sleeps instead of spinning a CPU core. `=0` turns it off. |
+| `XEL_VK_OVERLAP=1` | off | Records the title's command lists ahead while they wait on values the title writes, overlapping CPU recording with GPU work. Expected to be the largest frame-rate gain. |
+| `XEL_VK_BARRIERS` | unset | Unset: the usual barriers. `=narrow`: barriers limited to the stages that need them. `=full`: a full barrier before everything (for bisecting rendering bugs). |
+| `XEL_VK_TABLE_FILLS=1` | off | Descriptor tables are built when the title fills them, instead of mirrored per draw. |
+| `XEL_MIP_EVENTS=1` | off | The title's mip streaming functions are replaced, so a texture's streamed levels are known final from swap-in to release instead of being watched for changes. |
+| `XEL_HOST_RT=1` | off | Ray tracing on the host GPU: the title's acceleration structures are built with Vulkan, and 8 of its 13 trace programs use ray queries instead of walking the console layout (the other 5 still walk). Needs `VK_KHR_ray_query`; `XEL_VK_RT=0` turns the device features off. |
+| `XEL_VK_TRANSFER_QUEUE=1` | off | First uploads of textures prepared ahead go on a transfer-only queue. |
+| `XEL_HEAP_FEED=1` | off | The title's graphics heap is kept on the card. Partial. |
+| `XEL_BCPACK_STORE=1` | off | Decoded BCPack textures are kept on disk across runs. |
+
 Most fixes and optimisations have a switch that turns them off (for example
 `XEL_VK_MESH_REFERENCE=0`). They are documented next to the code that reads them, so that a
 regression can be bisected without rebuilding.
@@ -228,4 +250,6 @@ game assets; run only software that you legally own.
 ## Licence
 
 GPL-3.0-or-later (see `LICENSE`). Vendored third-party code keeps its own licence (see
-`THIRD_PARTY.md`).
+`THIRD_PARTY.md`). Several of the title-specific GPU hooks (fence wait, mip streaming, descriptor
+table fills, the graphics heap) are adapted from LarpCity (larpcity/larp, GPL-3.0-or-later); each
+source file says what it follows.
