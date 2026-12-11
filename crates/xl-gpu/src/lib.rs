@@ -41,6 +41,8 @@ pub mod external;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod faultbook;
 pub(crate) mod fence;
+#[cfg(not(windows))]
+pub mod fencewait;
 pub mod frame;
 #[cfg(windows)]
 mod framegen;
@@ -102,6 +104,8 @@ mod sampler;
 pub mod shader_cache;
 pub mod mips;
 pub mod streamed;
+#[cfg(not(windows))]
+pub mod heapfeed;
 mod texevents;
 #[cfg(windows)]
 mod shadow;

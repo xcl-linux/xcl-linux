@@ -29,6 +29,7 @@ pub(crate) mod lane;
 pub(crate) mod merge;
 pub(crate) mod images;
 pub(crate) mod texahead;
+mod transfer;
 pub(crate) mod pipes;
 pub(crate) mod quad;
 pub(crate) mod present;

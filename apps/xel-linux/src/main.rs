@@ -161,6 +161,7 @@ fn main() -> Result<()> {
                 let title = xl_hle::runtime::Title::for_exe(&full, &xl_nt::vfs::default_data_root(&stem));
                 xl_hle::runtime::set_title(title);
                 xl_hle::gpu::shader_cache::use_shader_cache(shader_cache_dir(&stem));
+                xl_hle::modules::dstorage_store::use_dir(shader_cache_dir(&stem).with_file_name("bcpack"));
             }
             let code = xl_nt::run::run(&exe, &args).map_err(anyhow::Error::msg)?;
             xl_nt::k32::process::flush_and_exit(code as i32)

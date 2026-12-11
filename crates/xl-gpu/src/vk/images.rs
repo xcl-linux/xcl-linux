@@ -1542,12 +1542,17 @@ pub(crate) fn prepare(gpu: &Gpu, address: u64, desc: &ResourceDesc) -> Option<su
     let image = &p.image;
     let recorded = match staged {
         Some((staged, copies)) => {
-            let (buffer, offset) = (staged.buffer, staged.offset);
+            let (buffer, offset, bytes) = (staged.buffer, staged.offset, staged.bytes);
             super::ahead::record_holding(
                 gpu,
                 |cb| {
-                    ready(gpu, cb, image);
-                    record_copies(gpu, cb, image.image, buffer, offset, copies);
+                    // On the transfer queue when it covers the new image
+                    // (`super::transfer`), else here.
+                    let whole = copies.len() as u32 == image.mips * if image.kind == vk::ImageType::TYPE_3D { 1 } else { image.layers };
+                    if !(whole && super::transfer::upload_fresh(gpu, image, buffer, offset, &copies, bytes)) {
+                        ready(gpu, cb, image);
+                        record_copies(gpu, cb, image.image, buffer, offset, copies);
+                    }
                 },
                 Box::new(staged.hold),
             )
@@ -4662,7 +4667,7 @@ pub(crate) mod tests {
     }
 
     /// Tests that choose how uploads run, one at a time.
-    static UPLOAD_MODE: Mutex<()> = Mutex::new(());
+    pub(crate) static UPLOAD_MODE: Mutex<()> = Mutex::new(());
 
     pub(crate) fn texture_desc(width: u32, height: u32, slices: u32, mips: u32, dxgi: u32) -> ResourceDesc {
         let mut w = [0u32; 14];

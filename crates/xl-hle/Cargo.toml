@@ -11,6 +11,7 @@ publish.workspace = true
 xl-core.workspace = true
 xl-pe.workspace = true
 xl-nt.workspace = true
+blake3.workspace = true
 xl-formats.workspace = true
 xl-gpu.workspace = true
 xl-vk.workspace = true

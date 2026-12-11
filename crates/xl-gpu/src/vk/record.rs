@@ -4734,6 +4734,94 @@ mod tests {
         assert_eq!(get(other + 0x200, 1), [1]);
     }
 
+    /// The graphics heap on the card (`XEL_HEAP_FEED=1`, `crate::heapfeed`):
+    /// an upload-heap buffer there is copied (one elsewhere is not); the
+    /// GPU reads the copy, and CPU writes reach it before the next
+    /// submission.
+    #[test]
+    fn the_graphics_heap_is_fed_to_the_card() {
+        let name = "the_graphics_heap_is_fed_to_the_card";
+        let Some((gpu, va)) = title_memory(name, 1 << 20) else { return };
+        if crate::dirty::available().is_err() {
+            xl_vk::skip_test(name, "no kernel write tracking");
+            return;
+        }
+        crate::heapfeed::force_on();
+        let (heap, other, outside) = (va, va + (512 << 10), va + (256 << 10));
+        // The title's graphics heap: XMem of attributes 0x27.
+        xl_nt::um::note_origin(heap as usize, 256 << 10, "XMemVirtualAlloc", crate::heapfeed::GRAPHICS_HEAP, 4);
+        put(heap, &(0..16384u32).collect::<Vec<_>>());
+        // Upload heap (kind 2): copied in the graphics heap, not outside it.
+        super::super::cache::buffer_made(heap, 64 << 10, 0, 2);
+        super::super::cache::buffer_made(outside, 64 << 10, 0, 2);
+        let copy = |dst: u64, src: u64, len: u64| {
+            let list = Recording { cmds: vec![Cmd::CopyMemory { dst, src, len }], pipeline: 0 };
+            run(gpu, &[&list]).unwrap();
+            wait_for(gpu, SUBMITTED.load(std::sync::atomic::Ordering::Acquire));
+        };
+        copy(other, heap + 0x100, 16);
+        assert!(super::super::cache::copied(heap), "the heap's page is on the card");
+        assert!(!super::super::cache::copied(outside), "an upload buffer outside it is not");
+        copy(other, heap + 0x100, 16);
+        assert_eq!(get(other, 4), [0x40, 0x41, 0x42, 0x43], "read from the copy");
+        put(heap + 0x100, &[5, 6, 7, 8]);
+        copy(other + 0x40, heap + 0x100, 16);
+        assert_eq!(get(other + 0x40, 4), [5, 6, 7, 8], "a CPU write copied up");
+        super::super::cache::buffer_gone(heap, 64 << 10, 0, 2);
+        super::super::cache::buffer_gone(outside, 64 << 10, 0, 2);
+        copy(other, heap + 0x100, 4);
+    }
+
+    /// What keeping the graphics heap on the card costs a submission
+    /// (`XEL_HEAP_FEED=1`): a 64 MiB upload-heap buffer in it, the CPU
+    /// writing 0-32 MB of it between submissions (a page of writes each
+    /// 64 KiB stride), each written page found and copied up before the
+    /// next one. Against `reads_from_title_memory_against_the_card` (what
+    /// shaders gain reading the card's copy). A measurement:
+    /// `cargo test --release -p xl-gpu graphics_heap_feed_cost -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn graphics_heap_feed_cost() {
+        let name = "graphics_heap_feed_cost";
+        let Some((gpu, va)) = title_memory(name, 80 << 20) else { return };
+        if crate::dirty::available().is_err() {
+            return xl_vk::skip_test(name, "no kernel write tracking");
+        }
+        crate::heapfeed::force_on();
+        let (heap, other, size) = (va, va + (64 << 20), 64u64 << 20);
+        xl_nt::um::note_origin(heap as usize, size as usize, "XMemVirtualAlloc", crate::heapfeed::GRAPHICS_HEAP, 4);
+        super::super::cache::buffer_made(heap, size, 0, 2);
+        let submit = || {
+            let list = Recording { cmds: vec![Cmd::CopyMemory { dst: other, src: heap + 0x100, len: 16 }], pipeline: 0 };
+            run(gpu, &[&list]).unwrap();
+            wait_for(gpu, SUBMITTED.load(std::sync::atomic::Ordering::Acquire));
+        };
+        // Every page copied before the timings.
+        for _ in 0..(size / (64 << 10) / 4096 + 4) {
+            submit();
+        }
+        let page = 64u64 << 10;
+        for mb in [0u64, 1, 8, 32] {
+            let pages = (mb << 20) / page;
+            let frames = 20;
+            let updated = super::super::cache::UPDATED_BYTES.load(std::sync::atomic::Ordering::Relaxed);
+            let mut ms = Vec::new();
+            for f in 0..frames {
+                for p in 0..pages {
+                    // SAFETY: the buffer's committed title memory.
+                    unsafe { std::ptr::write_bytes((heap + (p * 2 % (size / page)) * page) as *mut u8, f as u8, page as usize) };
+                }
+                let t = std::time::Instant::now();
+                submit();
+                ms.push(t.elapsed().as_secs_f64() * 1e3);
+            }
+            ms.sort_by(f64::total_cmp);
+            let up = super::super::cache::UPDATED_BYTES.load(std::sync::atomic::Ordering::Relaxed) - updated;
+            eprintln!("{name}: {mb:2} MB written a frame: submission and wait {:.2} ms (median of {frames}), {:.1} MB copied up a frame", ms[frames / 2], up as f64 / 1e6 / f64::from(frames as u32));
+        }
+        super::super::cache::buffer_gone(heap, size, 0, 2);
+    }
+
     /// How fast shaders read title memory (system memory over the bus,
     /// udmabuf) against the card's own: the clamp program reading 1M
     /// records densely and 4 KiB apart, 10 passes each. A measurement, not

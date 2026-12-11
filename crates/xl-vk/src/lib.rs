@@ -56,6 +56,9 @@ pub struct Gpu {
     /// and ray queries, when the device has them (and `XEL_VK_RT` is not
     /// `0`).
     pub rt: Option<RayTracing>,
+    /// A queue of a transfer-only family (`XEL_VK_TRANSFER_QUEUE=1`, when the
+    /// device has one): its family and the queue, for texture uploads.
+    pub transfer: Option<(u32, Mutex<vk::Queue>)>,
 }
 
 /// `VK_KHR_acceleration_structure` and `VK_KHR_ray_query` (with deferred
@@ -79,6 +82,22 @@ const RT_EXTENSIONS: [&CStr; 3] = [
 /// (`XEL_HOST_RT`).
 fn rt_wanted() -> bool {
     std::env::var("XEL_VK_RT").map_or(true, |v| v.trim() != "0")
+}
+
+/// `XEL_VK_TRANSFER_QUEUE=1`: texture uploads on a transfer-only queue
+/// (off unless `1`). On RADV the family is there only with
+/// `RADV_EXPERIMENTAL=transfer_queue`, which [`Gpu::new`] adds.
+pub fn transfer_queue_wanted() -> bool {
+    std::env::var("XEL_VK_TRANSFER_QUEUE").is_ok_and(|v| v.trim() == "1")
+}
+
+/// `RADV_EXPERIMENTAL` with `transfer_queue` among its words, if it lacks it.
+fn radv_experimental_with_transfer(now: Option<&str>) -> Option<String> {
+    match now.map(str::trim).filter(|v| !v.is_empty()) {
+        Some(v) if v.split(',').any(|w| w.trim() == "transfer_queue") => None,
+        Some(v) => Some(format!("{v},transfer_queue")),
+        None => Some("transfer_queue".into()),
+    }
 }
 
 // SAFETY: the Vulkan handles and loaders are plain values; the queue is
@@ -145,6 +164,15 @@ impl Gpu {
     /// A device; `instance_extensions` are added for presenting (from the
     /// window system).
     pub fn new(instance_extensions: &[*const c_char]) -> Result<Gpu> {
+        // RADV exposes its SDMA queues as a transfer-only family only when
+        // asked, read when the instance is made.
+        if transfer_queue_wanted()
+            && let Some(v) = radv_experimental_with_transfer(std::env::var("RADV_EXPERIMENTAL").ok().as_deref())
+        {
+            // SAFETY: once, before the device exists (no driver thread reads
+            // the environment yet); asked for by the user's switch.
+            unsafe { std::env::set_var("RADV_EXPERIMENTAL", v) };
+        }
         // SAFETY: loading the system's Vulkan loader.
         let entry = unsafe { ash::Entry::load() }.context("no Vulkan loader")?;
         let app = vk::ApplicationInfo::default()
@@ -315,7 +343,22 @@ impl Gpu {
             features = features.push_next(&mut accel_on).push_next(&mut query_on);
         }
         let priorities = [1.0f32];
-        let queues = [vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&priorities)];
+        // A transfer-only family (no graphics, no compute), when wanted.
+        let transfer_family = transfer_queue_wanted()
+            .then(|| {
+                families.iter().position(|f| {
+                    f.queue_count > 0 && f.queue_flags.contains(vk::QueueFlags::TRANSFER) && !f.queue_flags.intersects(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE)
+                })
+            })
+            .flatten()
+            .map(|f| f as u32);
+        if transfer_queue_wanted() {
+            eprintln!("xel-linux: XEL_VK_TRANSFER_QUEUE=1: {}", transfer_family.map_or("no transfer-only queue family: uploads on the graphics queue".to_string(), |f| format!("texture uploads on queue family {f}")));
+        }
+        let mut queues = vec![vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&priorities)];
+        if let Some(f) = transfer_family {
+            queues.push(vk::DeviceQueueCreateInfo::default().queue_family_index(f).queue_priorities(&priorities));
+        }
         let info = vk::DeviceCreateInfo::default()
             .queue_create_infos(&queues)
             .enabled_extension_names(&extensions)
@@ -324,6 +367,8 @@ impl Gpu {
         let device = unsafe { instance.create_device(physical, &info, None) }.with_context(|| format!("{name}: vkCreateDevice"))?;
         // SAFETY: the queue we asked for.
         let queue = unsafe { device.get_device_queue(family, 0) };
+        // SAFETY: as above.
+        let transfer = transfer_family.map(|f| (f, Mutex::new(unsafe { device.get_device_queue(f, 0) })));
         let mut sub = vk::PhysicalDeviceSubgroupSizeControlProperties::default();
         let mut dprops = vk::PhysicalDeviceDescriptorBufferPropertiesEXT::default();
         let mut driver = vk::PhysicalDeviceDriverProperties::default();
@@ -371,7 +416,7 @@ impl Gpu {
             properties: vk::PhysicalDeviceAccelerationStructurePropertiesKHR { p_next: std::ptr::null_mut(), ..aprops },
         });
         tracing::info!(device = %name, family, ?subgroup, mesh_shaders, robust, ray_tracing = rt.is_some(), "Vulkan device");
-        Ok(Gpu { entry, instance, physical, device, family, queue: Mutex::new(queue), properties, memory, subgroup, mesh_shaders, dma_buf, dma_buf_import, host_pointer, driver, descriptors, descriptor_props, mesh, name, rt })
+        Ok(Gpu { entry, instance, physical, device, family, queue: Mutex::new(queue), properties, memory, subgroup, mesh_shaders, dma_buf, dma_buf_import, host_pointer, driver, descriptors, descriptor_props, mesh, name, rt, transfer })
     }
 
     /// Whether the driver is Mesa's RADV.
@@ -524,5 +569,14 @@ mod tests {
         let align = rt.properties.min_acceleration_structure_scratch_offset_alignment;
         assert!(align.is_power_of_two() && align <= 256, "{align}");
         assert!(rt.properties.max_instance_count >= 1 << 16);
+}
+
+    #[test]
+    fn radv_is_asked_for_its_transfer_queue_once() {
+        assert_eq!(radv_experimental_with_transfer(None).as_deref(), Some("transfer_queue"));
+        assert_eq!(radv_experimental_with_transfer(Some(" ")).as_deref(), Some("transfer_queue"));
+        assert_eq!(radv_experimental_with_transfer(Some("sparse")).as_deref(), Some("sparse,transfer_queue"));
+        assert_eq!(radv_experimental_with_transfer(Some("sparse, transfer_queue")), None);
+        assert_eq!(radv_experimental_with_transfer(Some("transfer_queue")), None);
     }
 }

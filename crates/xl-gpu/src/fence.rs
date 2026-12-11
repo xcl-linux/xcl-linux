@@ -197,6 +197,9 @@ pub(crate) fn set(this: This, value: u64) {
     #[cfg(not(windows))]
     crate::vk::timing::event("fence set, fence, value", this as u64, value);
     fence.value.store(value, Ordering::Release);
+    // The title's fence waits sleeping on the value (`fencewait`).
+    #[cfg(not(windows))]
+    crate::fencewait::moved(&fence.value);
     waiters.retain(|&(wanted, event)| {
         let reached = wanted <= value;
         if reached {

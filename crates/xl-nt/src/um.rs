@@ -765,6 +765,23 @@ pub fn note_origin(base: usize, len: usize, api: &'static str, flags: u64, prot:
         eprintln!("xel-linux: memory: the first reservation asked for this way: {api} flags {flags:#x} protect {prot:#x} at {base:#x}+{len:#x}");
     }
     ORIGIN.lock().unwrap_or_else(|e| e.into_inner()).insert(base, (api, flags, prot));
+    if api == "XMemVirtualAlloc" {
+        XMEM.lock().unwrap_or_else(|e| e.into_inner()).insert(base, (base + len, flags));
+    }
+}
+
+/// The XMem reservations by base: their end and XMem attributes. Never
+/// emptied (a later one at the same base replaces an entry): for telling
+/// which buffers lie in which kind of memory, where a stale answer costs
+/// speed only.
+static XMEM: Mutex<std::collections::BTreeMap<usize, (usize, u64)>> = Mutex::new(std::collections::BTreeMap::new());
+
+/// The XMem reservation `[va, va + len)` lies in: `(base, end, its XMem
+/// attributes)`.
+pub fn xmem_of(va: usize, len: usize) -> Option<(usize, usize, u64)> {
+    let x = XMEM.lock().unwrap_or_else(|e| e.into_inner());
+    let (&base, &(end, flags)) = x.range(..=va).next_back()?;
+    (va.saturating_add(len) <= end).then_some((base, end, flags))
 }
 
 /// The reservation containing `va`: `(base, size, kind)`.

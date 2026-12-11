@@ -427,7 +427,16 @@ fn parts_line(frames: u64) -> String {
         a[4] as f64 / f,
         a[5] as f64 / f,
         a[6] as f64 / f
-    )
+    ) + &transfer_words(f)
+}
+
+/// The transfer queue's uploads (`XEL_VK_TRANSFER_QUEUE=1`) a frame, if any.
+fn transfer_words(f: f64) -> String {
+    let t = super::transfer::counts_since();
+    if t == [0; 3] {
+        return String::new();
+    }
+    format!(", transfer queue: uploads {:.0} {:.1} MB batches {:.1}", t[0] as f64 / f, t[1] as f64 / 1e6 / f, t[2] as f64 / f)
 }
 
 /// `XEL_VK_COUNTS=1`: events of the replay counted by where they happened
@@ -498,6 +507,9 @@ pub(crate) fn frame() {
         tracing::info!(target: "fps", "vulkan {}; {}; {}", crate::streamed::line(*frames), crate::texevents::line(*frames), crate::mips::line(*frames));
         if let Some(card) = super::cache::line() {
             tracing::info!(target: "fps", "vulkan {card}");
+        }
+        if let Some(feed) = crate::heapfeed::line() {
+            tracing::info!(target: "fps", "vulkan {feed}");
         }
         if let Some(back) = super::images::texback_line(*frames) {
             tracing::info!(target: "fps", "{back}");
