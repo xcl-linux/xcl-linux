@@ -510,10 +510,8 @@ mod tests {
     /// guard byte where it was.
     #[test]
     fn the_detoured_pick_answers_6_for_7() {
-        // SAFETY: a new private mapping.
-        let p = unsafe { libc::mmap(std::ptr::null_mut(), 0x2000, libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0) };
-        assert_ne!(p, libc::MAP_FAILED);
-        let base = p as usize;
+        // (With room near it for the detour's block.)
+        let base = xl_nt::detour::test_image(0x2000);
         // The entry, its guard at +0x1800 (disp32 from the end of the
         // 7-byte cmp at +4), then: mov eax, [rip -> +0x1804] ; add rsp, 28h ; ret.
         let mut code = PICK_ENTRY.to_vec();
@@ -525,7 +523,7 @@ mod tests {
         let entry: &'static [u8] = Box::leak(code[..11].to_vec().into_boxed_slice());
         // SAFETY: our mapping.
         unsafe {
-            std::ptr::copy_nonoverlapping(code.as_ptr(), p as *mut u8, code.len());
+            std::ptr::copy_nonoverlapping(code.as_ptr(), base as *mut u8, code.len());
             ((base + 0x1804) as *mut u32).write(FIDELITYFX);
         }
         let g = upscaler_group();
@@ -547,12 +545,9 @@ mod tests {
     #[test]
     fn the_group_resizes_the_pool_and_the_apply_fills_the_block() {
         const SIZE: usize = 0x248_0000;
-        // SAFETY: a new private mapping (pages made on first touch).
-        let image = unsafe {
-            libc::mmap(std::ptr::null_mut(), SIZE, libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0)
-        };
-        assert_ne!(image, libc::MAP_FAILED);
-        let base = image as usize;
+        // A new private mapping (pages made on first touch), with room near
+        // it for the detour's block.
+        let base = xl_nt::detour::test_image(SIZE);
         // The apply: its eight pushes, then the eight pops, `mov rax, rdx ; ret`.
         let mut apply = APPLY_ENTRY.to_vec();
         apply.extend([0x5b, 0x5d, 0x5f, 0x5e, 0x41, 0x5c, 0x41, 0x5d, 0x41, 0x5e, 0x41, 0x5f, 0x48, 0x89, 0xd0, 0xc3]);

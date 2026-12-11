@@ -323,9 +323,8 @@ mod tests {
     #[test]
     fn the_hook_waits_on_fences_and_leaves_other_descriptors_to_the_title() {
         let len = 0x1000usize;
-        // SAFETY: a fresh private mapping.
-        let image = unsafe { libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0) } as usize;
-        assert_ne!(image, libc::MAP_FAILED as usize);
+        // A fresh private mapping, with room near it for the detours' block.
+        let image = xl_nt::detour::test_image(len);
         // The entry, then: add rsp, 58h ; eight pops ; mov rax, imm64 ; jmp rax
         // (to `title_wait`, registers as the caller left them).
         let mut code = WAIT_ENTRY.to_vec();

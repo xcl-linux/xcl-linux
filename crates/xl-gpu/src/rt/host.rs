@@ -355,7 +355,11 @@ pub(crate) fn collect(gpu: &Gpu) {
         let mut ready = Vec::new();
         let mut keep = Vec::with_capacity(gone.len());
         for mut g in gone.drain(..) {
-            if g.1.is_none() && now >= g.0 + 2 {
+            // (Not while a batch taken ahead is unsubmitted: `ahead::pending`.)
+            if g.1.is_none()
+                && now >= g.0 + 2
+                && let Some(ahead) = ahead
+            {
                 g.1 = Some(submitted + u64::from(ahead) + u64::from(recording));
             }
             match g.1 {

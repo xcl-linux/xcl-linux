@@ -196,9 +196,18 @@ pub(crate) fn upload_later(
 }
 
 /// Whether work is recorded ahead of the next submission and not yet
-/// submitted (what it writes and reads must live until that has run).
-pub(crate) fn pending() -> bool {
-    PENDING.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+/// submitted (what it writes and reads must live until that has run);
+/// `None` while a batch taken by a thread ([`take`]) is not submitted yet.
+/// Such a batch goes in that thread's submission, not in the next one
+/// whatever thread makes it, so no timeline value is known by which it
+/// has run: what it may use is let go of at a later look.
+pub(crate) fn pending() -> Option<bool> {
+    let pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+    // (Taken under the same lock: none is between the two.)
+    if !TAKEN.lock().unwrap_or_else(|e| e.into_inner()).1.is_empty() {
+        return None;
+    }
+    Some(pending.is_some())
 }
 
 /// Waits for the fills of the pending batch (what [`take`] does before a
@@ -250,10 +259,11 @@ impl Drop for Fills {
 /// The pending command buffer, ended, if anything was recorded: the caller
 /// submits it in front of its own (and then calls [`submitted`]).
 pub(crate) fn take(gpu: &Gpu) -> Option<Taken> {
-    let mut b = {
+    let (mut b, ticket) = {
         let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
         let b = pending.take()?;
-        b
+        // Numbered under the lock: in the order the batches were recorded.
+        (b, Ticket::new())
     };
     // Its uploads on the transfer queue go now, and the graphics queue
     // waits for them just before this batch (`super::transfer`).
@@ -272,11 +282,55 @@ pub(crate) fn take(gpu: &Gpu) -> Option<Taken> {
         tracing::error!("vulkan: ending the work ahead of a submission failed: {e}");
         std::process::exit(3);
     }
-    Some(Taken(b))
+    Some(Taken(b, ticket))
+}
+
+/// Batches taken ([`take`]) and not yet submitted, by number, and the
+/// next number. Between the two a batch is in no one's sight: the taker
+/// waits for its staging to fill, then submits it in front of its own
+/// work. [`taken_submitted`] waits for them.
+static TAKEN: Mutex<(u64, std::collections::BTreeSet<u64>)> = Mutex::new((0, std::collections::BTreeSet::new()));
+static TAKEN_GONE: std::sync::Condvar = std::sync::Condvar::new();
+
+/// A taken batch's number, out of [`TAKEN`] when it is submitted (or, on
+/// an error, given up).
+struct Ticket(u64);
+
+impl Ticket {
+    fn new() -> Ticket {
+        let mut t = TAKEN.lock().unwrap_or_else(|e| e.into_inner());
+        let n = t.0;
+        t.0 += 1;
+        t.1.insert(n);
+        Ticket(n)
+    }
+}
+
+impl Drop for Ticket {
+    fn drop(&mut self) {
+        TAKEN.lock().unwrap_or_else(|e| e.into_inner()).1.remove(&self.0);
+        TAKEN_GONE.notify_all();
+    }
+}
+
+/// Waits until every batch taken before now ([`take`], by any thread) is
+/// submitted: a submission made after this runs behind them. Without it
+/// [`super::record::flush_ahead`] found nothing pending while another
+/// thread still held the uploads and layout changes recorded before it,
+/// and work it then ran alone (a copy back) came before them.
+/// Whether there were any (the caller then waits for them to run).
+pub(crate) fn taken_submitted() -> bool {
+    let mut t = TAKEN.lock().unwrap_or_else(|e| e.into_inner());
+    let before = t.0;
+    let some = t.1.first().is_some_and(|&n| n < before);
+    while t.1.first().is_some_and(|&n| n < before) {
+        t = TAKEN_GONE.wait(t).unwrap_or_else(|e| e.into_inner());
+    }
+    some
 }
 
 /// The work ahead of a submission, taken.
-pub(crate) struct Taken(Batch);
+pub(crate) struct Taken(Batch, Ticket);
 
 impl Taken {
     pub(crate) fn cb(&self) -> vk::CommandBuffer {
@@ -284,13 +338,15 @@ impl Taken {
     }
 
     /// Submitted with timeline `value`: freed once that is reached.
-    pub(crate) fn submitted(mut self, value: u64) {
-        if let Some((m, _)) = self.0.marks.take() {
+    pub(crate) fn submitted(self, value: u64) {
+        let Taken(mut b, ticket) = self;
+        if let Some((m, _)) = b.marks.take() {
             // (The profiled frame waits for each of its submissions.)
             super::record::wait_for(gpu_of(), value);
             m.read(gpu_of());
         }
-        RETIRED.lock().unwrap_or_else(|e| e.into_inner()).push_back((value, self.0));
+        RETIRED.lock().unwrap_or_else(|e| e.into_inner()).push_back((value, b));
+        drop(ticket);
     }
 }
 

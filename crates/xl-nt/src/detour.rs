@@ -56,6 +56,37 @@ const REACH: usize = 0x6000_0000;
 /// Our blocks and how much of each is used.
 static BLOCKS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
 
+/// For tests: `len` bytes of fresh read-write-execute memory, a stand-in
+/// for a title image, with nothing of anyone else's around it but other
+/// stand-ins and their detours' blocks. Mapped where the kernel picks, a stand-in lands among the test
+/// process's other mappings (thread stacks, the GPU's buffers, hundreds of
+/// MB each), and with many tests running these can fill every place
+/// [`new_block`] looks at near it: the detour then fails, no room. The
+/// title's image lies in its own space, with room near it.
+#[doc(hidden)]
+pub fn test_image(len: usize) -> usize {
+    // One after another from 16 TiB up (far from the title's space, the
+    // heap and the kernel's mapping area), 64 MiB apart for the blocks:
+    // within 2 GiB of each other, as an image's functions are.
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let len = len.next_multiple_of(0x1000);
+    for _ in 0..64 {
+        let place = (1usize << 44) + NEXT.fetch_add(len.next_multiple_of(64 << 20) + (64 << 20), Ordering::Relaxed);
+        // SAFETY: a new mapping at a free place, or none.
+        let got = unsafe {
+            libc::mmap(place as *mut _, len, libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED_NOREPLACE, -1, 0)
+        };
+        if got as usize == place {
+            return place;
+        }
+        if got != libc::MAP_FAILED {
+            // SAFETY: the mapping just made, elsewhere (an old kernel).
+            unsafe { libc::munmap(got, len) };
+        }
+    }
+    panic!("no free place for a test image");
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DetourError {
     /// A detour displaces 5 to 19 bytes, a patch as many as it replaces.
@@ -440,11 +471,10 @@ mod tests {
     /// `code` in fresh executable memory of ours, its address.
     fn function(code: &[u8]) -> usize {
         // SAFETY: a new private mapping.
-        let p = unsafe { libc::mmap(std::ptr::null_mut(), 0x1000, libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0) };
-        assert_ne!(p, libc::MAP_FAILED);
+        let p = test_image(0x1000);
         // SAFETY: our new mapping.
-        unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), p.cast::<u8>(), code.len()) };
-        p as usize
+        unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), p as *mut u8, code.len()) };
+        p
     }
 
     /// `mov eax, [rip+10] ; add eax, ecx ; ret`, 42 at +16: `x + 42`.

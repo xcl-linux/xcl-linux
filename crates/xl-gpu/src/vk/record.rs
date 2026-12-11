@@ -4329,7 +4329,14 @@ pub(crate) fn submit_alone(gpu: &Gpu, cb: vk::CommandBuffer) -> Result<u64> {
 /// Submits the work ahead of submissions alone (when something must see
 /// it before the next submission, such as a read back), and waits for it.
 pub(crate) fn flush_ahead(gpu: &Gpu) -> Result<()> {
-    let Some(ahead) = super::ahead::take(gpu) else { return Ok(()) };
+    let Some(ahead) = super::ahead::take(gpu) else {
+        // What another thread took and has not submitted yet is still
+        // ahead of us: waited for, submitted and run.
+        if super::ahead::taken_submitted() {
+            wait_for(gpu, SUBMITTED.load(std::sync::atomic::Ordering::Acquire));
+        }
+        return Ok(());
+    };
     let value;
     // SAFETY: the queue under its lock, the timeline's values in order.
     unsafe {
@@ -4340,7 +4347,9 @@ pub(crate) fn flush_ahead(gpu: &Gpu) -> Result<()> {
         SUBMITTED.store(value, std::sync::atomic::Ordering::Release);
     }
     ahead.submitted(value);
-    wait_for(gpu, value);
+    // (And what others took before it, submitted behind it maybe.)
+    let others = super::ahead::taken_submitted();
+    wait_for(gpu, if others { SUBMITTED.load(std::sync::atomic::Ordering::Acquire).max(value) } else { value });
     Ok(())
 }
 

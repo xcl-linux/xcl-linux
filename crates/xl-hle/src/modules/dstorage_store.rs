@@ -468,8 +468,11 @@ mod tests {
         assert!(s.total() <= 3 * entry);
         assert!(!s.path(&keys[1]).exists(), "the least used went");
         assert!(s.path(&keys[0]).exists() && s.path(&keys[2]).exists() && s.path(&keys[3]).exists());
-        // Too large for the store at all: not stored.
-        s.put(keys[4], bytes(3000, 4));
+        // Too large for the store at all: not stored. (3000 bytes and the
+        // head fit in the cap of three entries: queued, and written after
+        // the check, behind the next store's listing, whose trim never
+        // saw it.)
+        s.put(keys[4], bytes(4000, 4));
         assert!(!s.path(&keys[4]).exists());
         // Opened again with a smaller cap: trimmed at the start.
         let small = Store::open(dir.path().to_path_buf(), entry);

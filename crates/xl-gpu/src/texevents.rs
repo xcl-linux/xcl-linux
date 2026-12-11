@@ -116,11 +116,8 @@ mod tests {
         if let Err(e) = xl_vk::gpu() {
             return xl_vk::skip_test(name, e);
         }
-        if !crate::vk::texahead::on() {
-            return xl_vk::skip_test(name, "textures ahead off");
-        }
-        // Alone on the textures prepared ahead (another test drops what is
-        // not taken).
+        // Alone on the textures prepared ahead, which are on for it (another
+        // test drops what is not taken).
         let _one = crate::vk::heaps::tests::hold_ahead();
         ON.set(true);
         // SAFETY: a fresh private mapping of our own, never unmapped.

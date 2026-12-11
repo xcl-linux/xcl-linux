@@ -135,9 +135,8 @@ mod tests {
     #[test]
     fn the_announcements_are_heard_and_the_functions_run() {
         let len = 0x2000usize;
-        // SAFETY: a fresh private mapping.
-        let image = unsafe { libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0) } as usize;
-        assert_ne!(image, libc::MAP_FAILED as usize);
+        // A fresh private mapping, with room near it for the detours' block.
+        let image = xl_nt::detour::test_image(len);
         let (wb, flip, global) = (0x100usize, 0x800usize, 0x1000usize);
         // write-back: lea rax, [rdx+rcx-1] ; ret
         let put = |at: usize, code: &[u8]| {

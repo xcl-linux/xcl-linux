@@ -585,6 +585,9 @@ fn collect_at(gpu: &Gpu, now: u64) {
     // they were asked for (frames go by with no submission while the title
     // only presents): an image they write goes once that submission has
     // run. (Asked before the lock: a batch's closures may drop images.)
+    // (`None`: a batch taken and not yet submitted may use any of them,
+    // and will run after submissions not yet made: none is given its
+    // timeline value at this look.)
     let ahead = super::ahead::pending();
     // Read before `submitted`: a recording that ends between the two is
     // counted twice (one submission more to wait for), never missed.
@@ -596,7 +599,11 @@ fn collect_at(gpu: &Gpu, now: u64) {
     for mut g in gone.drain(..) {
         // (Not while a part recorded ahead by then is held: it may use it
         // and be submitted after the submissions counted now.)
-        if g.1.is_none() && now >= g.0 + 2 && super::record::oldest_held_frame().is_none_or(|f| f > g.0) {
+        if g.1.is_none()
+            && now >= g.0 + 2
+            && super::record::oldest_held_frame().is_none_or(|f| f > g.0)
+            && let Some(ahead) = ahead
+        {
             g.1 = Some(gone_after(submitted, ahead, recording));
         }
         match g.1 {
@@ -4983,13 +4990,28 @@ pub(crate) mod tests {
         }
         let mb = bytes as f64 / 1e6;
         let mut best = [f64::MAX; 5];
+        // The scratch reused against as before, in this thread's CPU time
+        // (both do all their work on it, in the calls), each round
+        // measured back to back: the best round's ratio. The wall time of
+        // each, best over all rounds, is what is printed; compared, it
+        // told the load of the other tests running alongside (a third
+        // either way at a load of 30), not the two ways.
+        let cpu = || {
+            let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+            // SAFETY: a clock read into our value.
+            unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut t) };
+            t.tv_sec as f64 * 1e3 + t.tv_nsec as f64 / 1e6
+        };
+        let mut reused = f64::MAX;
         // The first round makes the staging chunks.
-        for _round in 0..4 {
+        for round in 0..8 {
+            let mut this = [0f64; 2];
             // As before; in the call (`=0`); during a sync (the default);
             // later (`=1`).
             for mode in 0..4 {
                 LATER.store([0, 0, 2, 1][mode], Ordering::Relaxed);
                 let t = std::time::Instant::now();
+                let on_cpu = cpu();
                 let fills = (mode == 2).then(super::super::ahead::fills);
                 for (image, memory, layout) in &textures {
                     let va = memory.as_ptr() as u64;
@@ -5001,13 +5023,20 @@ pub(crate) mod tests {
                 }
                 drop(fills);
                 let calls = t.elapsed().as_secs_f64() * 1e3;
+                let on_cpu = cpu() - on_cpu;
                 super::super::ahead::wait_fills();
                 let all = t.elapsed().as_secs_f64() * 1e3;
                 best[mode] = best[mode].min(calls);
+                if mode < 2 {
+                    this[mode] = on_cpu;
+                }
                 if mode == 3 {
                     best[4] = best[4].min(all);
                 }
                 super::super::record::flush_ahead(gpu).expect("submitted");
+            }
+            if round > 0 {
+                reused = reused.min(this[1] / this[0]);
             }
         }
         LATER.store(-1, Ordering::Relaxed);
@@ -5021,7 +5050,7 @@ pub(crate) mod tests {
             best[3],
             best[4]
         );
-        assert!(best[1] < best[0] * 1.15, "reusing the scratch is no slower");
+        assert!(reused < 1.15, "reusing the scratch is no slower ({reused:.2} of as before's CPU time at best)");
     }
 
     /// An image the GPU writes is fingerprinted less and less often while
@@ -5222,13 +5251,10 @@ pub(crate) mod tests {
         if let Err(why) = crate::dirty::available() {
             return xl_vk::skip_test(name, why);
         }
-        if !super::super::texahead::on() {
-            return xl_vk::skip_test(name, "textures ahead off");
-        }
-        // Alone on the textures prepared ahead (another test drops what is
-        // not taken).
-        // Locks in one order everywhere (streamed SERIAL, then the
-        // textures-ahead lock, as `mip_tests`), each taken once.
+        // Alone on the textures prepared ahead, which are on for it (another
+        // test drops what is not taken). Locks in one order everywhere
+        // (streamed SERIAL, then the textures-ahead lock, as `mip_tests`),
+        // each taken once.
         let _serial = crate::streamed::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let _one = super::super::heaps::tests::hold_ahead();
         crate::streamed::tests::reset();
