@@ -86,7 +86,21 @@ pub fn hash(container: &[u8]) -> u64 {
 
 /// `XEL_HOST_RT=1`: the listed programs query host structures (default off).
 pub fn on() -> bool {
-    FORCED.with(|f| f.get()).unwrap_or_else(|| crate::envs::var("XEL_HOST_RT").is_ok_and(|v| v == "1"))
+    FORCED.with(|f| f.get()).unwrap_or_else(|| {
+        !NO_HOST_QUERIES.load(std::sync::atomic::Ordering::Relaxed)
+            && crate::envs::var("XEL_HOST_RT").is_ok_and(|v| v == "1")
+    })
+}
+
+/// Set when the host device has no ray queries (`xl-gpu` finds out): [`on`] is then off
+/// whatever `XEL_HOST_RT` says, so every program keeps its walks (and its cache key) rather
+/// than fail to make its pipeline.
+static NO_HOST_QUERIES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The host device has no ray queries: from now on [`on`] is off (not on threads that force
+/// it, [`with_host_rt`]).
+pub fn host_lacks_ray_queries() {
+    NO_HOST_QUERIES.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
 thread_local! {
@@ -494,8 +508,8 @@ mod tests {
 
     #[test]
     fn the_table_is_whole() {
-        assert_eq!(PROGRAMS, 7);
-        assert_eq!(sites_listed(), 31);
+        assert_eq!(PROGRAMS, 8);
+        assert_eq!(sites_listed(), 32);
         let mut ordinal = 0u32;
         for e in TABLE {
             assert!(listed(e.hash));
@@ -567,6 +581,15 @@ mod tests {
         let listed_hash = TABLE[0].hash;
         assert!(listed(listed_hash) && !listed(listed_hash ^ 1));
         assert!(revision().starts_with("xel host ray queries "));
+    }
+
+    #[test]
+    fn a_device_without_ray_queries_keeps_the_walks() {
+        // (process-wide; no test here turns the switch on by the environment)
+        host_lacks_ray_queries();
+        std::thread::spawn(|| assert!(!on())).join().unwrap();
+        // (a thread that forces it, a test or tool, still has it)
+        with_host_rt(true, || assert!(on()));
     }
 }
 

@@ -37,3 +37,22 @@ pub fn on() -> bool {
         on
     })
 }
+
+/// The trace programs' host ray queries (`xl_shader::emit::sites`) need the device's
+/// (`VK_KHR_ray_query`, turned on with the structures' extensions): on a device without them,
+/// or with `XEL_VK_RT=0`, every program keeps its walks though `XEL_HOST_RT=1`, rather than
+/// fail to make its pipeline. Called before a translation and its cache key: once the
+/// device is known, the answer stays.
+pub(crate) fn queries_or_walks() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static SEEN: AtomicBool = AtomicBool::new(false);
+    if SEEN.load(Ordering::Acquire) {
+        return;
+    }
+    let Some(gpu) = crate::vk::gpu() else { return };
+    SEEN.store(true, Ordering::Release);
+    if gpu.rt.is_none() && xl_shader::emit::sites::on() {
+        tracing::warn!("host ray tracing: the device has no ray queries; the trace programs keep their walks (XEL_HOST_RT=1 ignored for them)");
+        xl_shader::emit::sites::host_lacks_ray_queries();
+    }
+}

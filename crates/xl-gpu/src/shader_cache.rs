@@ -216,6 +216,7 @@ fn setup() {
 
 /// The translator itself; a panic in it is a failure of this shader only.
 fn translate(container: &[u8]) -> Result<HostShader, String> {
+    crate::rt::queries_or_walks();
     std::panic::catch_unwind(|| xl_shader::emit::translate(container))
         .map_err(|_| "the translator panicked".to_owned())?
         .map_err(|e| e.to_string())
@@ -287,6 +288,7 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
 }
 
 fn shader_input(build: &[u8; 32], container: &[u8]) -> Vec<u8> {
+    crate::rt::queries_or_walks();
     let mut key = *build;
     if xl_shader::emit::shadow_mask::applies_to(container) {
         key = blake3::derive_key(xl_shader::emit::shadow_mask::REVISION, build);
