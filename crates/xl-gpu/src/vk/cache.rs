@@ -478,8 +478,11 @@ pub(crate) fn prepare(gpu: &Gpu) {
 
 /// At the start of a submission's command buffer: what the CPU wrote to
 /// copied pages since the last one, copied up (the watches were scanned
-/// just before), then a barrier.
-pub(crate) fn record_updates(gpu: &Gpu, cb: vk::CommandBuffer) {
+/// just before), then a barrier. `held`: a part recorded ahead
+/// (`XEL_VK_OVERLAP`), submitted only later: the writes stay noted, so
+/// the next submission made meanwhile copies them up too (a copy up again
+/// is harmless: the PC's page is the truth).
+pub(crate) fn record_updates(gpu: &Gpu, cb: vk::CommandBuffer, held: bool) {
     if !on() {
         return;
     }
@@ -488,7 +491,7 @@ pub(crate) fn record_updates(gpu: &Gpu, cb: vk::CommandBuffer) {
         let Some(space) = crate::vk_memory::space() else { return };
         let pages: Vec<u64> = s.pages.iter().filter(|(_, e)| e.copy.is_some()).map(|(&p, _)| p).collect();
         for p in pages {
-            let written = s.pages.get(&p).and_then(|e| e.copy.as_ref()).map(|c| c.watch.take()).unwrap_or_default();
+            let written = s.pages.get(&p).and_then(|e| e.copy.as_ref()).map(|c| if held { c.watch.peek() } else { c.watch.take() }).unwrap_or_default();
             if written.is_empty() {
                 continue;
             }

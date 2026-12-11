@@ -3422,6 +3422,9 @@ fn write_back_async(gpu: &Gpu, due: &[(Arc<Image>, u64, ResourceDesc)]) -> Resul
     }
     let recording = std::time::Instant::now();
     let host = gpu.host_buffer(total, vk::BufferUsageFlags::TRANSFER_DST)?;
+    // Submitted and queued under the queue's lock: a page move
+    // ([`landed_before_moving`]) sees every batch submitted before it.
+    let mut q = LANDING.lock().unwrap_or_else(|e| e.into_inner());
     let d = &gpu.device;
     // SAFETY: our own pool and command buffer, recorded here, submitted
     // once, freed by the landing thread after the GPU has run it.
@@ -3458,7 +3461,6 @@ fn write_back_async(gpu: &Gpu, due: &[(Arc<Image>, u64, ResourceDesc)]) -> Resul
     // the landing thread holds while it lands): either after an earlier
     // batch of the same texture landed, or with that batch still queued
     // in front of this one, where it is not landed ([`landing`]).
-    let mut q = LANDING.lock().unwrap_or_else(|e| e.into_inner());
     if texback_guard() {
         for back in &mut backs {
             back.before = Some(title_bytes(&back.texture, back.va));
@@ -3471,6 +3473,40 @@ fn write_back_async(gpu: &Gpu, due: &[(Arc<Image>, u64, ResourceDesc)]) -> Resul
     LANDING_MOVED.notify_all();
     Ok(())
 }
+
+/// Runs `moving` (the title's page moves at `ranges`, `(va, bytes)`, and
+/// the queueing of their GPU binds) once every batch copied back before it
+/// whose texture lies there has landed: those copies belong to the work
+/// before the moves, and land in the pages that were there, not the ones
+/// moved in. The lane waits for the GPU only for such batches; the others
+/// land later as ever. No batch is submitted meanwhile. True if it waited.
+pub(crate) fn landed_before_moving<R>(gpu: &Gpu, ranges: &[(u64, u64)], moving: impl FnOnce() -> R) -> (R, bool) {
+    let overlaps = |b: &Back| {
+        let len = b.texture.planes.iter().map(|p| p.offset + p.layout.size).max().unwrap_or(0);
+        ranges.iter().any(|&(at, n)| b.va < at + n && at < b.va + len)
+    };
+    let mut waited = false;
+    loop {
+        let q = LANDING.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(upto) = q.iter().filter(|b| b.backs.iter().any(overlaps)).map(|b| b.value).max() else {
+            // Under the lock: no batch is submitted until the moves are made.
+            let r = moving();
+            drop(q);
+            return (r, waited);
+        };
+        drop(q);
+        waited = true;
+        MOVES_WAITED.fetch_add(1, Ordering::Relaxed);
+        super::record::wait_for(gpu, upto);
+        let mut q = LANDING.lock().unwrap_or_else(|e| e.into_inner());
+        while q.front().is_some_and(|b| b.value <= upto) {
+            q = LANDING_MOVED.wait(q).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+/// Page moves that waited for a texture copied back to land first.
+pub(crate) static MOVES_WAITED: AtomicU64 = AtomicU64::new(0);
 
 fn start_landing() {
     static STARTED: std::sync::Once = std::sync::Once::new();
@@ -4256,6 +4292,86 @@ pub(crate) mod tests {
         let before = title_bytes(&texture, room4);
         assert!(tile_over(&texture, room4, &linear, 64 * 8, linear.len(), Some(&before)), "unchanged: landed");
         assert!(mem(4).iter().any(|&b| b != 0x5a), "landed");
+    }
+
+    /// A texture copied back asynchronously before a page move of the
+    /// title's (`lane::remap`) belongs to the work before it: it lands in
+    /// the page that was there when the copy was submitted, though the GPU
+    /// runs the copy only after the CPU's pages would have moved, and the
+    /// page moved in is left alone.
+    #[test]
+    fn a_texture_copied_back_before_a_page_move_lands_in_the_old_page() {
+        let name = "a_texture_copied_back_before_a_page_move_lands_in_the_old_page";
+        let gpu = match xl_vk::gpu() {
+            Ok(g) => g,
+            Err(e) => return xl_vk::skip_test(name, e),
+        };
+        if !crate::vk_memory::install() {
+            return xl_vk::skip_test(name, "no space");
+        }
+        use super::super::record::{Cmd, Recording};
+        use xl_nt::um::{self, GRANULE, SPACE};
+        let mut w = [0u32; 14];
+        // 2D, 64x64, one mip, R32G32_FLOAT: 32 KiB, inside one page.
+        w[0] = 3;
+        w[4] = 64;
+        w[6] = 64;
+        w[7] = 1 | 1 << 16;
+        w[8] = 16;
+        w[9] = 1;
+        let desc = crate::resource::ResourceDesc::from_words(&w);
+        let size = crate::resource::texture_layout(&desc).expect("a layout").planes[0].layout.size as usize;
+        assert!(size <= GRANULE);
+        // GPU work that takes a while, so that the copy runs late.
+        const BIG: u64 = 64 << 20;
+        let work = um::reserve(0, 2 * BIG as usize, GRANULE, um::HIGH, SPACE.1, 0x04, um::Kind::Private).unwrap() as u64;
+        assert!(um::commit(work as usize, 2 * BIG as usize, 0x04));
+        let slow = Recording {
+            cmds: (0..8).flat_map(|_| [Cmd::CopyMemory { dst: work + BIG, src: work, len: BIG }, Cmd::Barrier]).collect(),
+            pipeline: 0,
+        };
+        let page = |p: u32| um::page_ptr(p).expect("our view of the page");
+        for round in 0..2u32 {
+            // A window over two pages, the first (all 0x11) there, the
+            // second (all 0x22) to be moved in.
+            let pages = um::alloc_physical(2).expect("two pages");
+            for (k, &p) in pages.iter().enumerate() {
+                // SAFETY: our view of a whole page.
+                unsafe { std::ptr::write_bytes(page(p), 0x11 * (k as u8 + 1), GRANULE) };
+            }
+            let win = um::reserve(0, GRANULE, GRANULE, um::HIGH, SPACE.1, 0x04, um::Kind::Physical).expect("a window") as u64;
+            assert!(um::map_physical(win as usize, &[Some(pages[0])], 4));
+            let image = Arc::new(make(gpu, &desc, win).expect("an image"));
+            let range = vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::COLOR).level_count(1).layer_count(1);
+            super::super::record::flush_ahead(gpu).expect("ahead");
+            gpu.run_once(|cb| unsafe {
+                let v = 3.0 + round as f32;
+                gpu.device.cmd_clear_color_image(cb, image.image, vk::ImageLayout::GENERAL, &vk::ClearColorValue { float32: [v, -v, 0.0, 0.0] }, &[range]);
+                super::super::record::full_barrier(gpu, cb);
+            })
+            .expect("a run");
+            let queue = 0xb1 + round as usize;
+            super::super::lane::submit(gpu, queue, &[&slow]);
+            write_back_async(gpu, &[(image.clone(), win, desc)]).expect("submitted");
+            let new = pages[1];
+            super::super::lane::remap(
+                gpu,
+                queue,
+                vec![(win, GRANULE as u64)],
+                Box::new(move || {
+                    let (done, runs) = crate::vk_memory::binds_of(|| um::map_physical(win as usize, &[Some(new)], 4));
+                    assert!(done);
+                    runs
+                }),
+            );
+            super::super::lane::drain();
+            texback_settle();
+            // SAFETY: our views of whole pages.
+            let (old, moved) = unsafe { (std::slice::from_raw_parts(page(pages[0]), size), std::slice::from_raw_parts(page(pages[1]), GRANULE)) };
+            assert!(moved.iter().all(|&b| b == 0x22), "round {round}: the page moved in is left alone");
+            assert!(old.iter().any(|&b| b != 0x11), "round {round}: the texture landed in the page that was there");
+            um::free_physical(&pages);
+        }
     }
 
     /// A placed texture let go of and made again soon doubles the idle

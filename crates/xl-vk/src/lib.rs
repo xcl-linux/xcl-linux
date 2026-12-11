@@ -403,7 +403,18 @@ impl Gpu {
             let cbs = [cb];
             {
                 let q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
-                d.queue_submit(*q, &[vk::SubmitInfo::default().command_buffers(&cbs)], fence)?;
+                // Behind a bind of the title's pages still waiting for the
+                // work before it (`space::gate`).
+                let gate = space::gate(self);
+                let sems: Vec<vk::Semaphore> = gate.iter().map(|g| g.0).collect();
+                let values: Vec<u64> = gate.iter().map(|g| g.1).collect();
+                let stages = vec![vk::PipelineStageFlags::ALL_COMMANDS; sems.len()];
+                let mut timeline = vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&values);
+                let mut info = vk::SubmitInfo::default().command_buffers(&cbs);
+                if gate.is_some() {
+                    info = info.wait_semaphores(&sems).wait_dst_stage_mask(&stages).push_next(&mut timeline);
+                }
+                d.queue_submit(*q, &[info], fence)?;
             }
             d.wait_for_fences(&[fence], true, u64::MAX)?;
             d.destroy_fence(fence, None);

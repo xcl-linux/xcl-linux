@@ -586,11 +586,41 @@ impl Space {
     }
 
     /// Binds runs of pages: `(space offset, chunk, chunk offset, bytes)`, or
-    /// unbinds them when the chunk is `None`. All in one bind, waited for.
+    /// unbinds them when the chunk is `None`. All in one bind, waited for,
+    /// behind a bind still waiting on the GPU for the work before it
+    /// ([`gate`]).
     pub fn bind(&self, gpu: &Gpu, runs: &[(u64, Option<usize>, u64, u64)]) -> Result<()> {
         if runs.is_empty() {
             return Ok(());
         }
+        let d = &gpu.device;
+        // SAFETY: a fence of our device, waited for and destroyed here.
+        unsafe {
+            let fence = d.create_fence(&vk::FenceCreateInfo::default(), None)?;
+            let bound = {
+                let q = gpu.queue.lock().unwrap_or_else(|e| e.into_inner());
+                let waits: Vec<(vk::Semaphore, u64)> = gate(gpu).into_iter().collect();
+                self.bind_on(gpu, *q, runs, &waits, &[], fence)
+            };
+            let waited = bound.and_then(|_| d.wait_for_fences(&[fence], true, u64::MAX).context("a bind's fence"));
+            d.destroy_fence(fence, None);
+            waited
+        }
+    }
+
+    /// Binds (or unbinds) `runs` on `queue`, which the caller holds locked,
+    /// once each of the timeline semaphores in `waits` has its value,
+    /// setting those in `signals` and `fence` (may be null) when done; does
+    /// not wait. Also with no runs (the waits and signals alone).
+    pub fn bind_on(
+        &self,
+        gpu: &Gpu,
+        queue: vk::Queue,
+        runs: &[(u64, Option<usize>, u64, u64)],
+        waits: &[(vk::Semaphore, u64)],
+        signals: &[(vk::Semaphore, u64)],
+        fence: vk::Fence,
+    ) -> Result<()> {
         let chunks = self.chunks.lock().unwrap_or_else(|e| e.into_inner());
         // By piece; a run over a piece's end is cut there.
         let mut binds: Vec<Vec<vk::SparseMemoryBind>> = vec![Vec::new(); self.pieces.len()];
@@ -615,20 +645,48 @@ impl Space {
             .filter(|(_, b)| !b.is_empty())
             .map(|(i, b)| vk::SparseBufferMemoryBindInfo::default().buffer(self.pieces[i]).binds(b))
             .collect();
-        let info = vk::BindSparseInfo::default().buffer_binds(&buffer_binds);
-        let d = &gpu.device;
-        // SAFETY: binds of our sparse buffer, on the queue under its lock.
-        unsafe {
-            let fence = d.create_fence(&vk::FenceCreateInfo::default(), None)?;
-            {
-                let q = gpu.queue.lock().unwrap_or_else(|e| e.into_inner());
-                d.queue_bind_sparse(*q, &[info], fence).context("vkQueueBindSparse")?;
-            }
-            d.wait_for_fences(&[fence], true, u64::MAX)?;
-            d.destroy_fence(fence, None);
+        let wait_sems: Vec<vk::Semaphore> = waits.iter().map(|w| w.0).collect();
+        let wait_values: Vec<u64> = waits.iter().map(|w| w.1).collect();
+        let signal_sems: Vec<vk::Semaphore> = signals.iter().map(|s| s.0).collect();
+        let signal_values: Vec<u64> = signals.iter().map(|s| s.1).collect();
+        let mut values = vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&wait_values).signal_semaphore_values(&signal_values);
+        let mut info = vk::BindSparseInfo::default().buffer_binds(&buffer_binds);
+        if !waits.is_empty() || !signals.is_empty() {
+            info = info.wait_semaphores(&wait_sems).signal_semaphores(&signal_sems).push_next(&mut values);
         }
+        // SAFETY: binds of our sparse buffers, on the queue the caller holds.
+        unsafe { gpu.device.queue_bind_sparse(queue, &[info], fence) }.context("vkQueueBindSparse")?;
         Ok(())
     }
+}
+
+/// A bind queued behind the work before it and not known to have run yet:
+/// the timeline semaphore it sets, and the value ([`set_gate`]).
+static GATE: Mutex<Option<(vk::Semaphore, u64)>> = Mutex::new(None);
+
+/// Says a bind of the space was queued (under the queue's lock) that sets
+/// `semaphore` to `value` once done: what is submitted after it waits for
+/// that ([`gate`]), so it sees the pages as the bind leaves them.
+pub fn set_gate(semaphore: vk::Semaphore, value: u64) {
+    let mut g = GATE.lock().unwrap_or_else(|e| e.into_inner());
+    if g.is_none_or(|(s, v)| s != semaphore || v < value) {
+        *g = Some((semaphore, value));
+    }
+}
+
+/// The wait a submission made now (under the queue's lock) must have: a
+/// bind queued before it and not yet run ([`set_gate`]); `None` once the
+/// GPU has run it.
+pub fn gate(gpu: &Gpu) -> Option<(vk::Semaphore, u64)> {
+    let mut g = GATE.lock().unwrap_or_else(|e| e.into_inner());
+    let (s, v) = (*g)?;
+    // SAFETY: a semaphore of our device.
+    let reached = unsafe { gpu.device.get_semaphore_counter_value(s) }.unwrap_or(0);
+    if reached >= v {
+        *g = None;
+        return None;
+    }
+    Some((s, v))
 }
 
 impl Space {

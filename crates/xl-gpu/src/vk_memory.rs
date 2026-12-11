@@ -96,7 +96,14 @@ fn listen(events: &[Event]) {
         }
     }
     drop(chunks);
-    if let Err(e) = s.space.bind(gpu, &runs) {
+    let collected = COLLECT.with(|c| match c.borrow_mut().as_mut() {
+        Some(all) => {
+            all.extend_from_slice(&runs);
+            true
+        }
+        None => false,
+    });
+    if !collected && let Err(e) = s.space.bind(gpu, &runs) {
         tracing::error!("binding title memory on the GPU: {e:#}");
     }
     // Card copies there are gone; pages shown again elsewhere give theirs up.
@@ -112,6 +119,26 @@ fn listen(events: &[Event]) {
     for &(va, len, _) in &rebound {
         crate::texevents::unmapped(va, len);
     }
+}
+
+/// A run of pages bound in the space: `(space offset, chunk, chunk offset,
+/// bytes)`, no chunk to unbind ([`Space::bind`]).
+pub(crate) type Run = (u64, Option<usize>, u64, u64);
+
+thread_local! {
+    /// The binds [`listen`] would make, collected instead ([`binds_of`]).
+    static COLLECT: std::cell::RefCell<Option<Vec<Run>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `f` (page moves of the title's, on this thread) with the GPU's
+/// binds of what it maps collected instead of made and waited for: they
+/// are returned, in order, for the caller to queue where they belong
+/// (`record::bind_in_order`). The CPU's mappings change in `f` as ever.
+pub(crate) fn binds_of<R>(f: impl FnOnce() -> R) -> (R, Vec<Run>) {
+    let outer = COLLECT.with(|c| c.borrow_mut().replace(Vec::new()));
+    let r = f();
+    let runs = COLLECT.with(|c| std::mem::replace(&mut *c.borrow_mut(), outer)).unwrap_or_default();
+    (r, runs)
 }
 
 /// Tells the translator what the host card is, as VIctoria does from its
