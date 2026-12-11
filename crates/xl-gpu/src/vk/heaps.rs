@@ -3460,12 +3460,12 @@ pub(crate) mod tests {
             Ok(g) => g,
             Err(e) => return xl_vk::skip_test(name, e),
         };
-        // The mirror is shared: alone on it (a texture test's records
-        // there are made in its syncs too).
-        let _one = AHEAD.lock().unwrap_or_else(|e| e.into_inner());
+        // A mirror of its own: on the texture tests' shared one, what they
+        // made before stayed in its maps (6 more records made, when one ran
+        // first), and a sync of either mirrored the other's slots.
         let records = test_records(3, 3, 3);
         let n = records.len() as u32;
-        let (m, start) = ahead_mirror(gpu);
+        let (m, start) = test_mirror(gpu, 64);
         put_records(start, 0, &records);
         assert_eq!(sync_all(gpu, &m), n);
         assert_eq!({ let s = m.slots.lock().unwrap(); s.made.now.len() + s.made_constants.now.len() }, n as usize, "each record made once");
