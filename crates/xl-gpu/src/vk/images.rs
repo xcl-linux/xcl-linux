@@ -5244,13 +5244,10 @@ pub(crate) mod tests {
         if let Err(why) = crate::dirty::available() {
             return xl_vk::skip_test(name, why);
         }
-        if !super::super::texahead::on() {
-            return xl_vk::skip_test(name, "textures ahead off");
-        }
-        // Alone on the textures prepared ahead (another test drops what is
-        // not taken).
-        // Locks in one order everywhere (streamed SERIAL, then the
-        // textures-ahead lock, as `mip_tests`), each taken once.
+        // Alone on the textures prepared ahead, which are on for it (another
+        // test drops what is not taken). Locks in one order everywhere
+        // (streamed SERIAL, then the textures-ahead lock, as `mip_tests`),
+        // each taken once.
         let _serial = crate::streamed::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let _one = super::super::heaps::tests::hold_ahead();
         crate::streamed::tests::reset();

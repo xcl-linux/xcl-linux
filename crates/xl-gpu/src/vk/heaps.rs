@@ -2961,8 +2961,23 @@ pub(crate) mod tests {
     /// [`AHEAD`] for the tests of other modules that prepare textures
     /// ahead: the prepared ones are one table, which a test here empties
     /// (`textures_prepared_and_not_taken_go` drops what is not taken).
-    pub(crate) fn hold_ahead() -> std::sync::MutexGuard<'static, ()> {
-        AHEAD.lock().unwrap_or_else(|e| e.into_inner())
+    ///
+    /// Textures are prepared ahead (`texahead`, off in tests) while it is
+    /// held, and no longer once it is let go of.
+    pub(crate) fn hold_ahead() -> AheadTurn {
+        let held = AHEAD.lock().unwrap_or_else(|e| e.into_inner());
+        super::super::texahead::set_for_test(true);
+        AheadTurn(held)
+    }
+
+    /// A test's turn at the textures prepared ahead ([`hold_ahead`]).
+    pub(crate) struct AheadTurn(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+
+    impl Drop for AheadTurn {
+        fn drop(&mut self) {
+            // Off again before the next test's turn.
+            super::super::texahead::set_for_test(false);
+        }
     }
 
     #[test]
@@ -5019,7 +5034,7 @@ void main(uint3 id : SV_DispatchThreadID, uint3 g : SV_GroupID) {
             Ok(g) => g,
             Err(e) => return xl_vk::skip_test(name, e),
         };
-        let _one = AHEAD.lock().unwrap_or_else(|e| e.into_inner());
+        let _one = hold_ahead();
         let n = KINDS.len() as u32;
         let (m, start) = ahead_mirror(gpu);
         let run = |ahead: bool| {
@@ -5099,7 +5114,7 @@ void main(uint3 id : SV_DispatchThreadID, uint3 g : SV_GroupID) {
             Ok(g) => g,
             Err(e) => return xl_vk::skip_test(name, e),
         };
-        let _one = AHEAD.lock().unwrap_or_else(|e| e.into_inner());
+        let _one = hold_ahead();
         let n = KINDS.len() as u32;
         let (m, start) = ahead_mirror(gpu);
         // What the title writes, after the textures were prepared.
@@ -5152,7 +5167,7 @@ void main(uint3 id : SV_DispatchThreadID, uint3 g : SV_GroupID) {
             Ok(g) => g,
             Err(e) => return xl_vk::skip_test(name, e),
         };
-        let _one = AHEAD.lock().unwrap_or_else(|e| e.into_inner());
+        let _one = hold_ahead();
         super::super::texahead::set_for_test(true);
         let (_, textures) = placed_textures(&KINDS[..2], 47);
         for (at, desc, _) in &textures {
@@ -5188,7 +5203,7 @@ void main(uint3 id : SV_DispatchThreadID, uint3 g : SV_GroupID) {
             Ok(g) => g,
             Err(e) => return xl_vk::skip_test(name, e),
         };
-        let _one = AHEAD.lock().unwrap_or_else(|e| e.into_inner());
+        let _one = hold_ahead();
         let mut kinds = Vec::new();
         kinds.extend(std::iter::repeat_n((2048u32, 2048u32, 1u32, 12u32, 98u32), 10));
         kinds.extend(std::iter::repeat_n((1024, 512, 1, 11, 98), 120));

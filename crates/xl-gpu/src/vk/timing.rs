@@ -25,6 +25,32 @@ const NAMES: [&str; PHASES] = ["textures", "descriptors", "record", "gpu wait", 
 
 static NANOS: [AtomicU64; PHASES] = [const { AtomicU64::new(0) }; PHASES];
 static SUBMITS: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+thread_local! {
+    /// A test thread's own phase times and submissions ([`counted_here`]):
+    /// [`add`], [`submitted`] and [`take`] on it count there, not in the
+    /// process's, which the other tests running add to meanwhile.
+    static HERE: std::cell::RefCell<Option<([u64; PHASES], u64)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The thread's own counts ([`HERE`]), if it keeps them.
+#[cfg(test)]
+fn here<R>(f: impl FnOnce(&mut ([u64; PHASES], u64)) -> R) -> Option<R> {
+    HERE.with_borrow_mut(|h| h.as_mut().map(f))
+}
+
+#[cfg(not(test))]
+fn here<R>(_: impl FnOnce(&mut ([u64; PHASES], u64)) -> R) -> Option<R> {
+    None
+}
+
+/// From now on this test thread counts its phase times and submissions
+/// apart from the other tests'.
+#[cfg(test)]
+pub(crate) fn counted_here() {
+    HERE.set(Some(([0; PHASES], 0)));
+}
 /// GPU time of title submissions (their timestamps), and of the waits
 /// charged to [`Phase::Wait`] those for memory values.
 static GPU_BUSY: AtomicU64 = AtomicU64::new(0);
@@ -267,7 +293,9 @@ pub(crate) fn value_wait(d: Duration) {
 }
 
 pub(crate) fn add(phase: Phase, d: Duration) {
-    NANOS[phase as usize].fetch_add(d.as_nanos() as u64, Relaxed);
+    if here(|h| h.0[phase as usize] += d.as_nanos() as u64).is_none() {
+        NANOS[phase as usize].fetch_add(d.as_nanos() as u64, Relaxed);
+    }
     if in_call() {
         TITLE_PHASES[phase as usize].fetch_add(d.as_nanos() as u64, Relaxed);
     }
@@ -465,15 +493,17 @@ fn counts_line(frames: u64) -> String {
 }
 
 pub(crate) fn submitted() {
-    SUBMITS.fetch_add(1, Relaxed);
+    if here(|h| h.1 += 1).is_none() {
+        SUBMITS.fetch_add(1, Relaxed);
+    }
 }
 
 /// The totals since the last take, as milliseconds per frame of `frames`,
 /// and submissions per frame; the counters start again.
 pub(crate) fn take(frames: u64) -> ([f64; PHASES], f64) {
     let f = frames.max(1) as f64;
-    let ms = std::array::from_fn(|i| NANOS[i].swap(0, Relaxed) as f64 / 1e6 / f);
-    (ms, SUBMITS.swap(0, Relaxed) as f64 / f)
+    let (nanos, submits) = here(std::mem::take).unwrap_or_else(|| (std::array::from_fn(|i| NANOS[i].swap(0, Relaxed)), SUBMITS.swap(0, Relaxed)));
+    (nanos.map(|n| n as f64 / 1e6 / f), submits as f64 / f)
 }
 
 /// One line: each phase's ms per frame, the sum, submissions per frame.
@@ -576,7 +606,8 @@ mod tests {
     /// the counters start again after a take.
     #[test]
     fn phases_come_out_per_frame() {
-        let _ = take(1);
+        // (Its own counts: other tests' submissions wait meanwhile.)
+        counted_here();
         add(Phase::Descriptors, Duration::from_millis(30));
         add(Phase::Wait, Duration::from_millis(10));
         add(Phase::Wait, Duration::from_millis(10));

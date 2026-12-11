@@ -51,8 +51,12 @@ pub(crate) type Key = (u64, [u32; 6]);
 /// Frames a prepared image waits to be taken.
 const KEEP: u64 = 8;
 
-/// -1: not read yet; else 0 or 1 (tests set it).
-static MODE: AtomicI8 = AtomicI8::new(-1);
+/// -1: not read yet; else 0 or 1 (tests set it). Off in tests but for
+/// those that hold `heaps::tests::hold_ahead`: the prepared textures and
+/// their counts are one table for the process, and with it on for all,
+/// any test's views and heaps offered textures into what those tests
+/// count.
+static MODE: AtomicI8 = AtomicI8::new(if cfg!(test) { 0 } else { -1 });
 
 /// `XEL_VK_TEX_AHEAD` (on unless `0`).
 pub(crate) fn on() -> bool {
