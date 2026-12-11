@@ -196,9 +196,18 @@ pub(crate) fn upload_later(
 }
 
 /// Whether work is recorded ahead of the next submission and not yet
-/// submitted (what it writes and reads must live until that has run).
-pub(crate) fn pending() -> bool {
-    PENDING.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+/// submitted (what it writes and reads must live until that has run);
+/// `None` while a batch taken by a thread ([`take`]) is not submitted yet.
+/// Such a batch goes in that thread's submission, not in the next one
+/// whatever thread makes it, so no timeline value is known by which it
+/// has run: what it may use is let go of at a later look.
+pub(crate) fn pending() -> Option<bool> {
+    let pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+    // (Taken under the same lock: none is between the two.)
+    if !TAKEN.lock().unwrap_or_else(|e| e.into_inner()).1.is_empty() {
+        return None;
+    }
+    Some(pending.is_some())
 }
 
 /// Waits for the fills of the pending batch (what [`take`] does before a

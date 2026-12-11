@@ -585,6 +585,9 @@ fn collect_at(gpu: &Gpu, now: u64) {
     // they were asked for (frames go by with no submission while the title
     // only presents): an image they write goes once that submission has
     // run. (Asked before the lock: a batch's closures may drop images.)
+    // (`None`: a batch taken and not yet submitted may use any of them,
+    // and will run after submissions not yet made: none is given its
+    // timeline value at this look.)
     let ahead = super::ahead::pending();
     // Read before `submitted`: a recording that ends between the two is
     // counted twice (one submission more to wait for), never missed.
@@ -596,7 +599,11 @@ fn collect_at(gpu: &Gpu, now: u64) {
     for mut g in gone.drain(..) {
         // (Not while a part recorded ahead by then is held: it may use it
         // and be submitted after the submissions counted now.)
-        if g.1.is_none() && now >= g.0 + 2 && super::record::oldest_held_frame().is_none_or(|f| f > g.0) {
+        if g.1.is_none()
+            && now >= g.0 + 2
+            && super::record::oldest_held_frame().is_none_or(|f| f > g.0)
+            && let Some(ahead) = ahead
+        {
             g.1 = Some(gone_after(submitted, ahead, recording));
         }
         match g.1 {
