@@ -686,6 +686,9 @@ struct Replay<'a> {
     /// The depth image of the pass begun, with twins ([`images::Image::twins`])
     /// given its contents when the pass ends: mip, first layer, layers.
     depth_twin: Option<(Arc<Image>, u32, u32, u32)>,
+    /// A draw of the pass begun may have written its depth target
+    /// ([`super::depthtwin`]): only then are the twins given its contents.
+    depth_drawn: bool,
     /// The group counts of the dispatch being recorded (`snap_roots`).
     snap_groups: [u32; 3],
     /// The bound targets: color formats, depth format, extent.
@@ -1442,7 +1445,11 @@ impl Replay<'_> {
             unsafe { self.d().cmd_end_rendering(self.cb) };
             self.rendering = false;
             if let Some((image, mip, first, count)) = self.depth_twin.take() {
-                self.to_twins(&image, Some((mip, first, count)));
+                if self.depth_drawn || !super::depthtwin::on() {
+                    self.to_twins(&image, Some((mip, first, count)));
+                } else {
+                    super::timing::counted("depth twin copies left out", 0);
+                }
             }
         }
     }
@@ -1886,6 +1893,7 @@ impl Replay<'_> {
                     super::profile::gap(gpu, self.cb, "+twins from, pass", || images::twin_copy(gpu, self.cb, &image, twins, false, Some(part)));
                 }
                 self.depth_twin = Some((image.clone(), part.0, part.1, part.2));
+                self.depth_drawn = false;
             }
             let e = mip_extent(&image, mip);
             extent.width = extent.width.min(e.width);
@@ -2820,6 +2828,7 @@ impl Replay<'_> {
         self.vertex_buffers(&pipe);
         self.push(&pipe, false, base_vertex);
         f(self.d(), self.cb);
+        self.depth_drawn |= super::depthtwin::writes_depth(&pipe.fixed);
         self.last = Work::Graphics;
         self.work += 1;
         if each() {
@@ -3839,6 +3848,7 @@ fn run_some(gpu: &Gpu, lists: &[&Recording], from: (usize, usize), hold: bool) -
             targets: (Vec::new(), None),
             rendering: false,
             depth_twin: None,
+            depth_drawn: false,
             snap_groups: [0; 3],
             formats: super::pipes::Targets { colors: Vec::new(), depth: vk::Format::UNDEFINED, rects: false, quad: false },
             work: 0,

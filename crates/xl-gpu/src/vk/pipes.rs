@@ -772,6 +772,24 @@ fn raw_bias() -> bool {
 /// replaces the stencil wrote 0 for the title's reference, so the title's
 /// people (0x41) read as plain world to the passes that tell them apart by
 /// stencil.
+/// The depth and stencil state of a pipeline with this fixed state, for a
+/// depth target of format `depth` (`UNDEFINED`: none).
+pub(crate) fn depth_stencil(state: &Fixed, depth: vk::Format) -> vk::PipelineDepthStencilStateCreateInfo<'static> {
+    let has_depth = depth != vk::Format::UNDEFINED;
+    let has_stencil = super::formats::has_stencil(depth);
+    let face = |f: &Face, masks: (u32, u32)| vk::StencilOpState::default().fail_op(f.fail).pass_op(f.pass).depth_fail_op(f.depth_fail).compare_op(f.compare).compare_mask(masks.0).write_mask(masks.1);
+    vk::PipelineDepthStencilStateCreateInfo::default()
+        .depth_test_enable(has_depth && state.depth_test)
+        .depth_write_enable(has_depth && state.depth_write)
+        .depth_compare_op(state.depth_compare)
+        .depth_bounds_test_enable(has_depth && state.depth_bounds)
+        .stencil_test_enable(has_stencil && state.stencil)
+        .front(face(&state.front_face, state.stencil_masks))
+        .back(face(&state.back_face, state.stencil_masks_back))
+        .min_depth_bounds(0.0)
+        .max_depth_bounds(1.0)
+}
+
 fn dynamic_states(mesh: bool, reference: bool) -> &'static [vk::DynamicState] {
     use vk::DynamicState as D;
     const ALL: [vk::DynamicState; 7] =
@@ -1221,19 +1239,7 @@ pub(crate) fn graphics(
         .depth_bias_clamp(bias.map_or(0.0, |b| b.1))
         .depth_bias_slope_factor(bias.map_or(0.0, |b| b.2))
         .line_width(1.0);
-    let has_depth = targets.depth != vk::Format::UNDEFINED;
-    let has_stencil = super::formats::has_stencil(targets.depth);
-    let face = |f: &Face, masks: (u32, u32)| vk::StencilOpState::default().fail_op(f.fail).pass_op(f.pass).depth_fail_op(f.depth_fail).compare_op(f.compare).compare_mask(masks.0).write_mask(masks.1);
-    let depth = vk::PipelineDepthStencilStateCreateInfo::default()
-        .depth_test_enable(has_depth && state.depth_test)
-        .depth_write_enable(has_depth && state.depth_write)
-        .depth_compare_op(state.depth_compare)
-        .depth_bounds_test_enable(has_depth && state.depth_bounds)
-        .stencil_test_enable(has_stencil && state.stencil)
-        .front(face(&state.front_face, state.stencil_masks))
-        .back(face(&state.back_face, state.stencil_masks_back))
-        .min_depth_bounds(0.0)
-        .max_depth_bounds(1.0);
+    let depth = depth_stencil(state, targets.depth);
     let attachments: Vec<_> = (0..targets.colors.len())
         .map(|t| {
             let b = &state.blend[t.min(7)];
@@ -1294,7 +1300,7 @@ pub(crate) fn graphics(
     let mut rendering = vk::PipelineRenderingCreateInfo::default()
         .color_attachment_formats(&targets.colors)
         .depth_attachment_format(targets.depth)
-        .stencil_attachment_format(if has_stencil { targets.depth } else { vk::Format::UNDEFINED });
+        .stencil_attachment_format(if super::formats::has_stencil(targets.depth) { targets.depth } else { vk::Format::UNDEFINED });
     let mut info = vk::GraphicsPipelineCreateInfo::default()
         .flags(vk::PipelineCreateFlags::DESCRIPTOR_BUFFER_EXT)
         .stages(&stages)
