@@ -102,6 +102,10 @@ pub(crate) struct Image {
     /// looked at (`crate::streamed`; 0: not final): left out of the
     /// background checks while set.
     final_gen: AtomicU64,
+    /// The title gave its memory back (`crate::mips`): out of our maps,
+    /// and slots showing it let go of it once it is not looked up
+    /// ([`stale_shown`]).
+    released: AtomicBool,
 }
 
 /// Frames an image counts as young.
@@ -850,6 +854,7 @@ fn slot_pass_every() -> u64 {
 
 fn evict_timed(gpu: &Gpu) {
     collect(gpu);
+    let_go_released(gpu);
     let live = LIVE.load(Ordering::Relaxed);
     let budget = budget(gpu);
     if live <= budget {
@@ -1122,6 +1127,7 @@ fn make_unready(gpu: &Gpu, desc: &ResourceDesc, source: u64) -> Result<Image> {
             slots: 0.into(),
             printed: 0.into(),
             final_gen: 0.into(),
+            released: AtomicBool::new(false),
         };
         Ok(i)
     }
@@ -1417,6 +1423,12 @@ pub(crate) fn of_resource(gpu: &Gpu, resource: This) -> Option<Arc<Image>> {
             None
         }
     }
+}
+
+/// Whether an image of a texture placed with `key` is in our maps (tests).
+#[cfg(test)]
+pub(crate) fn in_maps_for_test(key: &(u64, [u32; 6])) -> bool {
+    BY_ADDRESS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|m| m.contains_key(key))
 }
 
 /// Lets go of the images of textures placed at `address`, as [`evict`]
@@ -1850,6 +1862,10 @@ pub(crate) fn stale_shown(image: &Image, now: u64) -> bool {
         return false;
     }
     let idle = now.saturating_sub(image.used.load(Ordering::Relaxed));
+    // Of memory the title gave back (`crate::mips`).
+    if image.released.load(Ordering::Relaxed) && idle >= SLOT_IDLE {
+        return true;
+    }
     if slot_stale_on() {
         image.replaced.load(Ordering::Relaxed) && idle >= SLOT_IDLE
     } else {
@@ -1979,7 +1995,7 @@ fn gpu_writes_done(gpu: &Gpu) {
         #[cfg(not(windows))]
         crate::dirty::written(&ranges);
         // Final memory the GPU wrote is final no more.
-        let ended: Vec<(u64, u64)> = ranges.iter().copied().filter(|&(a, b)| crate::streamed::written(a, b.saturating_sub(a))).collect();
+        let ended: Vec<(u64, u64)> = ranges.iter().copied().filter(|&(a, b)| crate::streamed::written(a, b.saturating_sub(a)) | crate::mips::written(a, b.saturating_sub(a))).collect();
         if !ended.is_empty() {
             lapse_over(&ended);
         }
@@ -2241,7 +2257,7 @@ fn written_generation(va: u64, size: u64) -> Option<(u64, usize)> {
     #[cfg(not(windows))]
     {
         // Final from its placement (`crate::streamed`): not watched.
-        if let Some(g) = crate::streamed::final_over(va, size) {
+        if let Some(g) = final_over(va, size) {
             return Some((g, 0));
         }
         crate::dirty::available().ok()?;
@@ -2628,17 +2644,97 @@ pub(crate) fn note_copy(dst: u64, len: u64) {
     c.push_back((dst, len, crate::queue::frames_now()));
 }
 
+/// The generation of the final ranges `[at, at + size)` lies in: a
+/// streamed chunk's placement (`crate::streamed`) or a mip level set's
+/// swap-in (`crate::mips`).
+fn final_over(at: u64, size: u64) -> Option<u64> {
+    crate::streamed::final_over(at, size).or_else(|| crate::mips::final_over(at, size))
+}
+
+/// Images of memory the title gave back (`crate::mips::released`), still
+/// held by slots: those slots are let go of ([`stale_shown`]) at a pass
+/// over them every few frames while any is, under the budget too.
+static RELEASED: Mutex<Vec<std::sync::Weak<Image>>> = Mutex::new(Vec::new());
+
+/// Lets go of the images over mip memory the title released since the
+/// last call (`crate::mips::take_released`): out of our maps (a texture
+/// later at that memory is a new image) and of the textures prepared
+/// ahead; marked released, so slots showing them give them up once they
+/// are not looked up ([`stale_shown`]); their device memory goes with the
+/// last of those, after the work that used them ([`collect`]).
+fn let_go_released(gpu: &Gpu) {
+    let ranges = crate::mips::take_released();
+    let mut going: Vec<Arc<Image>> = Vec::new();
+    if !ranges.is_empty() {
+        {
+            let spans = SPANS.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(spans) = spans.as_ref() {
+                for &(a, b) in &ranges {
+                    // Only the images wholly in the released range: the
+                    // texture's own.
+                    going.extend(spans.over(a, b).into_iter().filter(|i| range_of(i).is_some_and(|(at, size, _)| at >= a && at + size <= b)));
+                }
+            }
+        }
+        going.sort_by_key(|i| Arc::as_ptr(i) as usize);
+        going.dedup_by(|x, y| Arc::ptr_eq(x, y));
+        for &(a, b) in &ranges {
+            super::texahead::forget_over(a, b);
+        }
+    }
+    if !going.is_empty() {
+        let ptrs: std::collections::HashSet<*const Image> = going.iter().map(Arc::as_ptr).collect();
+        {
+            let mut by_resource = BY_RESOURCE.lock().unwrap_or_else(|e| e.into_inner());
+            let mut by_address = BY_ADDRESS.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(m) = by_resource.as_mut() {
+                m.retain(|_, (_, i)| !ptrs.contains(&Arc::as_ptr(i)));
+            }
+            if let Some(m) = by_address.as_mut() {
+                m.retain(|_, i| !ptrs.contains(&Arc::as_ptr(i)));
+            }
+        }
+        if let Some(m) = BY_MEMORY.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            m.retain(|_, (_, w)| w.upgrade().is_none_or(|i| !ptrs.contains(&Arc::as_ptr(&i))));
+        }
+        let bytes: u64 = going.iter().map(|i| i.place.size).sum();
+        crate::mips::let_go(going.len() as u64, bytes);
+        let mut released = RELEASED.lock().unwrap_or_else(|e| e.into_inner());
+        for i in &going {
+            i.released.store(true, Ordering::Relaxed);
+            released.push(Arc::downgrade(i));
+        }
+    }
+    drop(going);
+    // Slots still showing released images: a pass over them now and then.
+    let now = crate::queue::frames_now();
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    if now < NEXT.load(Ordering::Relaxed) {
+        return;
+    }
+    let held = {
+        let mut released = RELEASED.lock().unwrap_or_else(|e| e.into_inner());
+        released.retain(|w| w.strong_count() > 0);
+        !released.is_empty()
+    };
+    if held {
+        NEXT.store(now + slot_pass_every(), Ordering::Relaxed);
+        let _ = gpu;
+        super::heaps::let_go_stale_slots(now);
+    }
+}
+
 /// The generation of the final ranges `image`'s memory lies in
 /// (`crate::streamed`), noted in the image; `None` if it is not final. An
 /// image whose memory stopped being final since it was last looked at
 /// (released, or written by us or the GPU) is loaded at this look as one
 /// never loaded, then watched or fingerprinted as before.
 fn final_now(image: &Image) -> Option<u64> {
-    if !crate::streamed::active() {
+    if !crate::streamed::active() && !crate::mips::active() {
         return None;
     }
     let (at, size, _) = range_of(image)?;
-    match crate::streamed::final_over(at, size) {
+    match final_over(at, size) {
         Some(g) => {
             image.final_gen.store(g, Ordering::Relaxed);
             Some(g)
@@ -2686,7 +2782,12 @@ fn check_final(gpu: &Gpu, image: &Image) -> bool {
 #[cfg(not(windows))]
 fn drop_final_watches(gpu: &Gpu) {
     static DROPPED: AtomicU64 = AtomicU64::new(0);
-    let placed = crate::streamed::take_placed();
+    // One at a time: a caller returns with the watches of every range
+    // made final before its call dropped, whoever took them.
+    static ONE: Mutex<()> = Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut placed = crate::streamed::take_placed();
+    placed.extend(crate::mips::take_placed());
     let mut images: Vec<Arc<Image>> = Vec::new();
     if !placed.is_empty() {
         let mut ids = Vec::new();
@@ -3647,6 +3748,10 @@ fn write_back_one(gpu: &Gpu, image: &Image, va: u64, desc: &ResourceDesc) -> Res
     host.destroy(gpu);
     ran
 }
+
+#[cfg(test)]
+#[path = "mip_tests.rs"]
+mod mip_tests;
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -4629,9 +4734,16 @@ pub(crate) mod tests {
             // (Another test's submission may have carried the upload.)
             assert!(waiting() || super::super::record::submitted() > before, "destroyed with its upload not yet submitted");
         }
-        super::super::record::flush_ahead(gpu).expect("submitted");
-        collect_at(gpu, now + 6);
-        collect_at(gpu, now + 7);
+        // Gone once what was submitted by then has run (other tests'
+        // submissions, recorded meanwhile, may count: they run too).
+        for frame in 6..30 {
+            super::super::record::flush_ahead(gpu).expect("submitted");
+            super::super::record::wait_for(gpu, super::super::record::submitted());
+            collect_at(gpu, now + frame);
+            if !waiting() {
+                break;
+            }
+        }
         assert!(!waiting(), "gone once the upload has run");
     }
 
@@ -4950,6 +5062,9 @@ pub(crate) mod tests {
         assert_eq!(written_generation(at, size), Some((g, 0)));
         // The GPU writes some of it: final no more, loaded at its next check.
         gpu_wrote(0, vec![(base + 0x100, base + 0x200)]);
+        // (The writes are handed over in order: other tests' queued ahead
+        // of this one are done first.)
+        super::super::record::wait_for(gpu, super::super::record::submitted());
         gpu_writes_done(gpu);
         assert_eq!(crate::streamed::final_over(at, size), None);
         load(gpu, &image);
@@ -4991,8 +5106,10 @@ pub(crate) mod tests {
         }
         // Alone on the textures prepared ahead (another test drops what is
         // not taken).
-        let _one = super::super::heaps::tests::hold_ahead();
+        // Locks in one order everywhere (streamed SERIAL, then the
+        // textures-ahead lock, as `mip_tests`), each taken once.
         let _serial = crate::streamed::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _one = super::super::heaps::tests::hold_ahead();
         crate::streamed::tests::reset();
         crate::streamed::tests::set_active(true);
         let one = crate::streamed::Windows { cpu: 0, size: 0, gpu: 0 };

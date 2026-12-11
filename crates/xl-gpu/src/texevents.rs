@@ -16,8 +16,8 @@
 //!   title's own functions detoured), and the title memory's pages taken
 //!   away or shown again from other pages ([`unmapped`]: `xl_nt::um`'s
 //!   bind events, the pager's unmap for us). LarpCity's third, a mip
-//!   handle's release, belongs to its own mip streaming, which we do not
-//!   have: the title's own mip changes come as new views and placements.
+//!   handle's release, is heard from the title's own mip functions with
+//!   `XEL_MIP_EVENTS=1` (`crate::mips`).
 //!
 //! `XEL_VIEW_EVENTS=0`: placed views are offered when their records are
 //! seen in the heap, as before.
@@ -74,7 +74,7 @@ pub(crate) fn placed_view(resource: &[u32; 14], desc: &[u32; 16]) {
 /// on (`xl_nt::um`'s events): what was final there no longer is.
 pub(crate) fn unmapped(va: u64, len: u64) {
     COUNTS[UNMAPS].fetch_add(1, Relaxed);
-    if crate::streamed::written(va, len) {
+    if crate::streamed::written(va, len) | crate::mips::written(va, len) {
         COUNTS[UNMAP_ENDED].fetch_add(1, Relaxed);
     }
 }

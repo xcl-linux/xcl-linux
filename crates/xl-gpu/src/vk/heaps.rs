@@ -4932,7 +4932,7 @@ void main(uint3 id : SV_DispatchThreadID, uint3 g : SV_GroupID) {
     /// The tests of textures prepared ahead, and every test on
     /// [`ahead_mirror`], one at a time (the mode is global, the mirror
     /// shared: hold it before taking the mirror).
-    static AHEAD: Mutex<()> = Mutex::new(());
+    use super::super::texahead::TEST_LOCK as AHEAD;
 
     /// Slots of [`ahead_mirror`]'s heap.
     const AHEAD_SLOTS: u32 = 64;
@@ -5120,15 +5120,19 @@ void main(uint3 id : SV_DispatchThreadID, uint3 g : SV_GroupID) {
         let _one = AHEAD.lock().unwrap_or_else(|e| e.into_inner());
         super::super::texahead::set_for_test(true);
         let (_, textures) = placed_textures(&KINDS[..2], 47);
-        let before = super::super::images::all_of_resources().len();
         for (at, desc, _) in &textures {
             super::super::texahead::offer(gpu, *at, desc);
         }
         super::super::texahead::settle();
-        assert_eq!(super::super::images::all_of_resources().len(), before, "prepared images are in no map");
+        // (Its own two: other tests make images and offer textures by
+        // their slot writes meanwhile, and the expiry drops theirs too.)
+        let keys: Vec<_> = textures.iter().map(|(at, desc, _)| (*at, super::super::images::shape_for_test(desc))).collect();
+        assert!(!keys.iter().any(super::super::images::in_maps_for_test), "prepared images are in no map");
+        assert!(keys.iter().all(super::super::texahead::holds), "both prepared and held");
         let dropped = super::super::texahead::COUNTS[4].load(std::sync::atomic::Ordering::Relaxed);
         super::super::texahead::expire(crate::queue::frames_now() + 100);
-        assert_eq!(super::super::texahead::COUNTS[4].load(std::sync::atomic::Ordering::Relaxed) - dropped, 2, "both dropped");
+        assert!(super::super::texahead::COUNTS[4].load(std::sync::atomic::Ordering::Relaxed) - dropped >= 2, "both dropped (counted)");
+        assert!(!keys.iter().any(super::super::texahead::holds), "both dropped");
         for (at, desc, _) in &textures {
             let key = (*at, super::super::images::shape_for_test(desc));
             assert!(super::super::texahead::take(&key).is_none(), "gone");

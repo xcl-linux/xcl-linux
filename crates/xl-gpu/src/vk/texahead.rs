@@ -66,6 +66,19 @@ pub(crate) fn on() -> bool {
     }
 }
 
+/// Tests that count textures prepared ahead, or the images in the maps,
+/// one at a time (the mode and the counts are global): those of
+/// `heaps`, and those of other modules that prepare or make textures
+/// while those run.
+#[cfg(test)]
+pub(crate) static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+/// Whether `key` is queued, being prepared or prepared (tests).
+#[cfg(test)]
+pub(crate) fn holds(key: &Key) -> bool {
+    table().as_ref().is_some_and(|t| t.map.contains_key(key))
+}
+
 #[cfg(test)]
 pub(crate) fn set_for_test(on: bool) {
     MODE.store(i8::from(on), Ordering::Relaxed);
@@ -340,6 +353,28 @@ pub(crate) fn expire(now: u64) {
             }
             if let Some(b) = t.sizes.remove(&k) {
                 t.bytes -= b;
+            }
+        }
+    }
+    COUNTS[DROPPED].fetch_add(gone.len() as u64, Ordering::Relaxed);
+    // (Out of the lock: an image let go of takes the images' lock.)
+    drop(gone);
+}
+
+/// Drops what was queued or prepared for memory in `[a, b)`: the title
+/// gave it back (`crate::mips`). One being prepared is left to its thread.
+pub(crate) fn forget_over(a: u64, b: u64) {
+    let mut gone = Vec::new();
+    {
+        let mut g = table();
+        let Some(t) = g.as_mut() else { return };
+        let over: Vec<Key> = t.map.iter().filter(|(k, s)| k.0 >= a && k.0 < b && !matches!(s, State::Working)).map(|(k, _)| *k).collect();
+        for k in over {
+            if let Some(State::Ready(p, _)) = t.map.remove(&k) {
+                gone.push(p);
+            }
+            if let Some(n) = t.sizes.remove(&k) {
+                t.bytes -= n;
             }
         }
     }
