@@ -473,12 +473,12 @@ mod tests {
         assert!(!s.path(&keys[4]).exists());
         // Opened again with a smaller cap: trimmed at the start.
         let small = Store::open(dir.path().to_path_buf(), entry);
+        // (The index lets go of an entry before its file is deleted.)
+        let on_disk = || -> u64 { keys.iter().filter_map(|k| std::fs::metadata(small.path(k)).ok()).map(|m| m.len()).sum() };
         let end = std::time::Instant::now() + Duration::from_secs(10);
-        while small.index.lock().unwrap().listed == false || small.total() > entry {
-            assert!(std::time::Instant::now() < end);
+        while !small.index.lock().unwrap().listed || small.total() > entry || on_disk() > entry {
+            assert!(std::time::Instant::now() < end, "trimmed to {} in 10 s", on_disk());
             std::thread::sleep(Duration::from_millis(1));
         }
-        let on_disk: u64 = keys.iter().filter_map(|k| std::fs::metadata(small.path(k)).ok()).map(|m| m.len()).sum();
-        assert!(on_disk <= entry, "{on_disk}");
     }
 }
