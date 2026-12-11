@@ -122,6 +122,8 @@ pub(crate) fn watches_dropped(n: u64) {
 /// A texture uploaded for its final generation (once after placement).
 pub(crate) fn uploaded_once() {
     count(UPLOADS, 1);
+    #[cfg(test)]
+    tests::UPLOADS_HERE.with(|n| n.set(n.get() + 1));
 }
 
 /// A look at a final texture that read none of its bytes (no fingerprint,
@@ -409,9 +411,16 @@ pub(crate) mod tests {
         HOOKED.store(on, Relaxed);
     }
 
-    /// Uploads once counted since the last line (not taken).
+    thread_local! {
+        /// Uploads once counted on this thread: a test's own (the
+        /// process's count has the other tests' loads too, the mip tests'
+        /// among them).
+        pub(super) static UPLOADS_HERE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+
+    /// Uploads once counted on this thread so far.
     pub(crate) fn uploads() -> u64 {
-        COUNTS[UPLOADS].load(Relaxed)
+        UPLOADS_HERE.get()
     }
 
     pub(crate) fn reset() {
