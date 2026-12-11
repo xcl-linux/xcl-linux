@@ -3259,6 +3259,17 @@ struct PendingWrite {
 /// order.
 static PENDING_WRITES: Mutex<Vec<PendingWrite>> = Mutex::new(Vec::new());
 
+/// The title's pages at `ranges` (`(va, bytes)`) are moving with value
+/// writes of submissions not yet run pending there: those land in the pages
+/// that were there, so they no longer tell what the memory will hold
+/// ([`met_by_order`]); a wait there is met only by what is in the memory.
+pub(crate) fn forget_writes_in(ranges: &[(u64, u64)]) {
+    PENDING_WRITES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|w| !ranges.iter().any(|&(at, n)| w.address < at + n && at < w.address + u64::from(w.bytes)));
+}
+
 /// `XEL_VK_WAIT_ORDER=0`: a list's wait for a memory value is waited for
 /// until the memory holds it, as before.
 fn wait_order() -> bool {
@@ -4703,6 +4714,7 @@ mod tests {
         super::super::lane::remap(
             gpu,
             queue,
+            vec![(win, GRANULE as u64)],
             Box::new(move || {
                 *seen.lock().unwrap() = Some((completed(gpu), submitted()));
                 let (done, runs) = crate::vk_memory::binds_of(|| um::map_physical(win as usize, &[Some(page)], 4));
@@ -4839,6 +4851,45 @@ mod tests {
             um::free_physical(&pages);
         }
         assert!(alongside >= 1, "a list after a page move was recorded while the GPU ran the work before it ({alongside} of 3)");
+    }
+
+    /// A value the GPU writes (`Cmd::Write`) in work before a page move
+    /// goes to the page that was there: a list after the move waiting for
+    /// that value at the address is not let through by the write's order
+    /// ([`met_by_order`]); it waits until the page moved in holds it.
+    #[test]
+    fn a_value_written_before_a_page_move_does_not_meet_a_wait_after_it() {
+        const BIG: u64 = 64 << 20;
+        let Some((gpu, va)) = title_memory("a_value_written_before_a_page_move_does_not_meet_a_wait_after_it", (2 * BIG + (1 << 20)) as usize) else { return };
+        let small = va + 2 * BIG;
+        for round in 0..2u64 {
+            let (win, pages) = page_window();
+            let out = small + 0x1000 * round;
+            put(out, &[0]);
+            let mut cmds = slow_work(va, BIG, 8);
+            cmds.push(Cmd::Write { address: win + 0x50, value: 7, bytes: 4 });
+            let before = Recording { cmds, pipeline: 0 };
+            let queue = 0xc1 + 2 * round as usize;
+            super::super::lane::submit(gpu, queue, &[&before]);
+            move_window(gpu, queue, win, pages[1], std::sync::Arc::new(Mutex::new(None)));
+            super::super::lane::drain();
+            // Another queue, after the move: waits for the 7 at the address.
+            let waiting = Recording {
+                cmds: vec![Cmd::WaitValue { address: win + 0x50, comparison: 3, reference: 7, wide: false }, Cmd::Write { address: out, value: 1, bytes: 4 }],
+                pipeline: 0,
+            };
+            super::super::lane::submit(gpu, queue + 1, &[&waiting]);
+            wait_for(gpu, submitted());
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            wait_for(gpu, submitted());
+            assert_eq!(page_word(pages[0], 0x50), 7, "round {round}: the value went to the page that was there");
+            assert_eq!(get(out, 1), [0], "round {round}: the wait after the move is not met by it");
+            put(win + 0x50, &[7]);
+            super::super::lane::drain();
+            wait_for(gpu, submitted());
+            assert_eq!(get(out, 1), [1], "round {round}: met once the page moved in holds it");
+            um::free_physical(&pages);
+        }
     }
 
     /// The lane's time per page move with the GPU busy (some 50-100 ms of

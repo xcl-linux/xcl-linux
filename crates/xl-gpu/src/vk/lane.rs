@@ -34,7 +34,8 @@ enum Work {
     /// The title's page moves on the GPU's timeline ([`remap`]): the CPU's
     /// mappings change when its turn comes; the GPU's binds, which the
     /// closure returns, are queued behind the work submitted before them.
-    Remap(Box<dyn FnOnce() -> Vec<crate::vk_memory::Run> + Send>),
+    /// `ranges`: the title addresses that move, `(va, bytes)`.
+    Remap { ranges: Vec<(u64, u64)>, f: Box<dyn FnOnce() -> Vec<crate::vk_memory::Run> + Send> },
     /// A present, once everything given before it has been submitted
     /// (but queues held behind a value not there yet).
     Present(Box<dyn FnOnce() + Send>),
@@ -185,7 +186,7 @@ impl Lane {
         for j in &self.jobs {
             match &j.work {
                 // (Until it has run: its moves change what is read.)
-                Work::Call(_) | Work::Remap(_) => return None,
+                Work::Call(_) | Work::Remap { .. } => return None,
                 Work::Run { lists, from, ahead, .. } if ahead.on && !ahead.all && self.busy != Some(j.queue) => {
                     return Some((ahead.id, lists.clone(), *from));
                 }
@@ -308,7 +309,14 @@ pub(crate) fn pagemap_full() -> bool {
 /// timeline behind every submission made so far, and every later
 /// submission waits for them (`record::bind_in_order`). The work before
 /// them reads the pages as they were; the work after, as they are now.
-pub(crate) fn remap(gpu: &'static Gpu, queue: usize, f: Box<dyn FnOnce() -> Vec<crate::vk_memory::Run> + Send>) {
+///
+/// The CPU's writes that belong to the work before them and land once the
+/// GPU has run it go first: textures copied back there land in the old
+/// pages (the lane waits for those alone, [`super::images::landed_before_moving`]),
+/// and value writes pending there no longer count for waits
+/// ([`super::record::forget_writes_in`]). `ranges`: the title addresses
+/// that move, `(va, bytes)`.
+pub(crate) fn remap(gpu: &'static Gpu, queue: usize, ranges: Vec<(u64, u64)>, f: Box<dyn FnOnce() -> Vec<crate::vk_memory::Run> + Send>) {
     #[cfg(test)]
     if broken_order() {
         // The moves made at the call, out of the queue's order.
@@ -317,7 +325,7 @@ pub(crate) fn remap(gpu: &'static Gpu, queue: usize, f: Box<dyn FnOnce() -> Vec<
         return;
     }
     start(gpu);
-    lane().jobs.push_back(Job { queue, work: Work::Remap(f) });
+    lane().jobs.push_back(Job { queue, work: Work::Remap { ranges, f } });
     WAKE.notify_all();
 }
 
@@ -488,16 +496,23 @@ fn serve(gpu: &'static Gpu) {
                 super::timing::event("lane: a call ends, queue", queue as u64, 0);
                 moved(began.elapsed(), true);
             }
-            Work::Remap(f) => {
+            Work::Remap { ranges, f } => {
                 let began = std::time::Instant::now();
                 super::timing::event("lane: page moves begin, queue", queue as u64, 0);
-                let runs = f();
-                if !runs.is_empty()
-                    && let Err(e) = super::record::bind_in_order(gpu, &runs)
-                {
-                    tracing::error!("binding title memory on the GPU: {e:#}");
+                let (n, waited) = super::images::landed_before_moving(gpu, &ranges, || {
+                    super::record::forget_writes_in(&ranges);
+                    let runs = f();
+                    if !runs.is_empty()
+                        && let Err(e) = super::record::bind_in_order(gpu, &runs)
+                    {
+                        tracing::error!("binding title memory on the GPU: {e:#}");
+                    }
+                    runs.len()
+                });
+                if waited {
+                    super::timing::event("lane: page moves waited for textures copied back there, queue", queue as u64, 0);
                 }
-                super::timing::event("lane: page moves end, queue, runs", queue as u64, runs.len() as u64);
+                super::timing::event("lane: page moves end, queue, runs", queue as u64, n as u64);
                 moved(began.elapsed(), false);
             }
             Work::Present(f) => {

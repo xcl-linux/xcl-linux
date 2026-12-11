@@ -889,9 +889,11 @@ extern "win64" fn copy_page_mappings(
     if let Some(gpu) = crate::vk::gpu() {
         crate::vk::timing::event("title: CopyPageMappings, queue, batches", this as u64, u64::from(count));
         if !crate::vk::lane::pagemap_full() && crate::host::host().is_none() && crate::vk_memory::space().is_some() {
+            let ranges = gathered.iter().map(|&(to, _, len)| (to, len)).collect();
             crate::vk::lane::remap(
                 gpu,
                 this as usize,
+                ranges,
                 Box::new(move || {
                     let (done, runs) = crate::vk_memory::binds_of(planned);
                     mapped(done);
