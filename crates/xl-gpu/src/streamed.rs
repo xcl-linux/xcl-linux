@@ -506,9 +506,8 @@ pub(crate) mod tests {
         // An "image": the three functions at their offsets' low 16 bits
         // apart, the window globals after them.
         let len = 0x1_0000usize;
-        // SAFETY: a fresh private mapping.
-        let image = unsafe { libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0) } as usize;
-        assert_ne!(image, libc::MAP_FAILED as usize);
+        // A fresh private mapping, with room near it for the detours' block.
+        let image = xl_nt::detour::test_image(len);
         let (place, release, release_map, globals) = (0x1000usize, 0x2000usize, 0x3000usize, 0x8000usize);
         let put = |at: usize, code: &[u8]| {
             // SAFETY: our mapping.

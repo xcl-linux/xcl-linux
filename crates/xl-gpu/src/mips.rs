@@ -761,9 +761,8 @@ pub(crate) mod tests {
         let _s = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         reset();
         let len = 0x1_0000usize;
-        // SAFETY: a fresh private mapping.
-        let image = unsafe { libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0) } as usize;
-        assert_ne!(image, libc::MAP_FAILED as usize);
+        // A fresh private mapping, with room near it for the detours' block.
+        let image = xl_nt::detour::test_image(len);
         let put = |at: usize, code: &[u8]| {
             // SAFETY: our mapping.
             unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), (image + at) as *mut u8, code.len()) }
