@@ -8,6 +8,7 @@ pub(crate) mod bink;
 pub mod audio;
 pub(crate) mod d3d12x;
 pub(crate) mod dstorage;
+pub mod dstorage_store;
 pub(crate) mod display;
 pub(crate) mod dsp;
 pub(crate) mod gameinput;

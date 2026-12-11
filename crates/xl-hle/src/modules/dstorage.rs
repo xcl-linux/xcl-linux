@@ -763,6 +763,7 @@ impl Lanes {
                 reading_workers = format_args!("{:.2}", reading / elapsed.as_secs_f64()),
                 staging_waits = std::mem::take(&mut self.refused),
                 bcpack_mb = self.bcpack.0 / 1_000_000,
+                bcpack_store = format_args!("{:?}", super::dstorage_store::counts_since()),
                 bcpack_workers =
                     format_args!("{:.2}", self.bcpack.1.as_secs_f64() / elapsed.as_secs_f64()),
                 waiting,
@@ -1364,6 +1365,22 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
         None
     };
     let source = read_source(request).map_err(|hr| fail(hr, "reading the source"))?;
+    // A BCPack result decoded before, by the source's bytes
+    // (`XEL_BCPACK_STORE=1`, `super::dstorage_store`): copied, not decoded.
+    let stored = (bc != 0)
+        .then(super::dstorage_store::store)
+        .flatten()
+        .map(|s| (s, super::dstorage_store::key(options & (ZLIB | BCPACK), request.intermediate_size, request.destination_size, &source)));
+    if let Some((s, key)) = &stored
+        && let Some(bytes) = s.get(key, size)
+    {
+        return into_destination(request, size, |out| {
+            out.copy_from_slice(&bytes[..out.len()]);
+            Ok(out.len())
+        })
+        .map_err(|hr| fail(hr, "writing a stored result"));
+    }
+    let mut decoded: Option<Vec<u8>> = None;
     // The console's order: zlib first, then BCPack.
     let source = if bc != 0 && options & ZLIB != 0 {
         let mut packed = vec![0; request.intermediate_size as usize];
@@ -1375,10 +1392,20 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
     };
     into_destination(request, size, |out| match tables {
         Some(tables) => bcpack::decode(bc, &source, out, tables)
-            .map(|()| out.len())
+            .map(|()| {
+                if stored.is_some() {
+                    decoded = Some(out.to_vec());
+                }
+                out.len()
+            })
             .map_err(|e| fail(INVALID_DATA, &e.to_string())),
         None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
     })?;
+    if let (Some((s, key)), Some(bytes)) = (stored, decoded)
+        && bytes.len() == size
+    {
+        s.put(key, bytes);
+    }
     tracing::trace!(
         options = format_args!("{options:#x}"),
         offset = request.offset,
@@ -2202,6 +2229,46 @@ mod tests {
         void(queue, 0x30);
         assert_eq!(wait(array, 0), S_OK);
         assert_eq!(out, bc4_blocks());
+    }
+
+    /// With the store (`XEL_BCPACK_STORE=1`): the first request decodes and
+    /// stores, the same bytes again are served from the store, a damaged
+    /// entry is decoded again; the destination holds the same each time.
+    #[test]
+    fn bcpack_results_are_stored_and_served() {
+        use super::super::dstorage_store as store;
+        with_test_tables();
+        let s = store::for_test();
+        // Bytes no other test sends (the key is the source's content).
+        let mut contents = pattern(37);
+        contents.extend_from_slice(&BC4_STREAM);
+        let (_dir, file) = file_with(&contents);
+        let run = || {
+            let (queue, array) = (new_queue(0), status_array(1));
+            let mut out = [0u8; 16];
+            enqueue(queue, &request(4 << 1, out.as_mut_ptr().cast(), 16, file, 37, 88));
+            enqueue_status(queue, array, 0);
+            void(queue, 0x30);
+            assert_eq!(wait(array, 0), S_OK);
+            out
+        };
+        let key = store::key(4 << 1, 0, 16, &BC4_STREAM);
+        let hits = || store::COUNTS[store::HITS].load(Ordering::Relaxed);
+        let _ = std::fs::remove_file(s.path(&key));
+        assert_eq!(run(), bc4_blocks(), "decoded");
+        s.wait_stored(&key);
+        let before = hits();
+        assert_eq!(run(), bc4_blocks(), "served");
+        assert!(hits() > before, "from the store");
+        // Damaged: decoded again, and stored again.
+        let mut f = std::fs::read(s.path(&key)).unwrap();
+        f[store::HEAD] ^= 0xff;
+        std::fs::write(s.path(&key), f).unwrap();
+        let bad = store::COUNTS[store::BAD].load(Ordering::Relaxed);
+        assert_eq!(run(), bc4_blocks(), "decoded again");
+        assert!(store::COUNTS[store::BAD].load(Ordering::Relaxed) > bad);
+        s.wait_stored(&key);
+        assert_eq!(s.get(&key, 16).as_deref(), Some(&bc4_blocks()[..]));
     }
 
     #[test]

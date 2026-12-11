@@ -790,6 +790,7 @@ dependencies = [
 name = "xl-hle"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "libc",
  "opus-pure",
  "tempfile",
